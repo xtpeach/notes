@@ -20,14 +20,22 @@
 
 <!-- 在下面按样例格式追加新任务卡 -->
 
-### [ ] T1 —（样例）任务标题：一句话概括要做什么
+### [ ] T1 — 合并 tiny 系列仓库为 tiny 集群 monorepo
 
-- **背景**：为什么要做这件事，现状是什么，问题出在哪里。给 agent 足够的上下文判断，但不要假设它读过历史对话。
+- **背景**：GitHub 用户 xtpeach 下有 8 个 tiny- 开头的独立仓库（tiny-basics / tiny-file / tiny-file-vue / tiny-id / tiny-java / tiny-python / tiny-setup / tiny-vue）。项目理念是「tiny 集群」：每个模块功能极小，通过集群化部署组合成庞大系统（类比 Dota 英雄 Tiny——从小石头人不断成长、后期输出爆炸）。需要把这些仓库合并为一个 monorepo，统一品牌形象。
 - **要做**：
-  1. 第一步：具体操作，含涉及的目录或文件路径；
-  2. 第二步：需要用户确认的节点在这里标出（如「对照表先给用户确认」）；
-  3. 第三步：收尾动作（同步 readme、验证链接等）。
-- **验收**：可客观检验的完成标准，逐条列出（如「readme 链接 100% 可解析」「git log 显示为 rename」）。
+  1. **调研阶段**：用 GitHub API 逐个读取 8 个仓库的 README、目录结构、默认分支与最近提交，摸清每个项目的技术栈、构建方式与相互依赖（如 tiny-file-vue 依赖 tiny-file）；输出一份「仓库现状对照表」。
+  2. **合并方案确认（需用户确认）**：基于对照表给出 monorepo 结构提案（建议根目录为 `tiny/`，每个原仓库作为子目录，如 `tiny/basics/`、`tiny/file/`、`tiny/file/前端` 或 `tiny/file-vue/`、`tiny/id/`、`tiny/java/`、`tiny/python/`、`tiny/setup/`、`tiny/vue/`），并列出保留哪些 git 历史（`git subtree` / `git filter-repo` 合并 vs 重新开始）。**方案先给用户确认再动手**。
+  3. **执行合并**：按确认的方案创建新仓库 `tiny`（或用户指定的名字），将 8 个仓库内容迁入；保留各自历史时注意提交消息原样保留。
+  4. **统一 README**：编写 monorepo 根 README，阐述「tiny 集群」理念——模块做小、集群做大；包含架构总览（各模块一句话定位 + 相互关系）、快速开始。
+  5. **设置项目图标**：头像已下载到本仓库 `agent/tiny-assets/tiny.png`（方形）与 `tiny_full.png`（竖版），选用方形 `tiny.png` 作为 monorepo 仓库头像（用户在 GitHub 仓库 Settings 手动上传，或 agent 提示用户操作），并在 README 中引用该图展示品牌形象。
+  6. **收尾**：确认新仓库 CI / 构建可跑通后，原 8 个仓库如何处置（归档 archive 还是删除）由用户决定，agent 不得自行删除。
+- **验收**：
+  - 新 monorepo 包含全部 8 个模块，目录结构与确认的方案一致；
+  - 根 README 含「tiny 集群」理念、架构总览与各模块说明，图片正常显示；
+  - 仓库头像为 Dota Tiny 头像；
+  - 若保留历史：`git log --follow` 能追溯到原仓库的提交；
+  - 原仓库处置（归档/保留/删除）经用户确认，agent 未擅自删除。
 - **状态**：未开始
 
 ---
