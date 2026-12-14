@@ -211,8 +211,8 @@ Relumin 的每个运维动作都有对应的官方命令。熟悉这层映射关
 
 ## 相关笔记
 
-- [redis-redis 命令](redis-redis%20%E5%91%BD%E4%BB%A4.md)
-- [redis-redis 的 lua 脚本编程](redis-redis%20%E7%9A%84%20lua%20%E8%84%9A%E6%9C%AC%E7%BC%96%E7%A8%8B.md)
-- [redis-介绍](redis-%E4%BB%8B%E7%BB%8D.md)
-- [redis-使用 redis 构建 web 应用](redis-%E4%BD%BF%E7%94%A8%20redis%20%E6%9E%84%E5%BB%BA%20web%20%E5%BA%94%E7%94%A8.md)
-- [redis-使用 redis 构建应用程序组件](redis-%E4%BD%BF%E7%94%A8%20redis%20%E6%9E%84%E5%BB%BA%E5%BA%94%E7%94%A8%E7%A8%8B%E5%BA%8F%E7%BB%84%E4%BB%B6.md)
+- [redis-redis 命令](redis-commands.md)
+- [redis-redis 的 lua 脚本编程](redis-lua-scripting.md)
+- [redis-介绍](redis-introduction.md)
+- [redis-使用 redis 构建 web 应用](redis-build-web-app.md)
+- [redis-使用 redis 构建应用程序组件](redis-build-app-components.md)

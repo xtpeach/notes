@@ -349,7 +349,7 @@ ws.onclose   = () => console.log("closed");
 ## 相关笔记
 
 - [netty-bytebuf](netty-bytebuf.md)
-- [netty-介绍](netty-%E4%BB%8B%E7%BB%8D.md)
-- [netty-传输](netty-%E4%BC%A0%E8%BE%93.md)
-- [netty-异步和事件驱动](netty-%E5%BC%82%E6%AD%A5%E5%92%8C%E4%BA%8B%E4%BB%B6%E9%A9%B1%E5%8A%A8.md)
-- [netty-第一款 netty 应用程序](netty-%E7%AC%AC%E4%B8%80%E6%AC%BE%20netty%20%E5%BA%94%E7%94%A8%E7%A8%8B%E5%BA%8F.md)
+- [netty-介绍](netty-introduction.md)
+- [netty-传输](netty-transport.md)
+- [netty-异步和事件驱动](netty-async-event-driven.md)
+- [netty-第一款 netty 应用程序](netty-first-application.md)

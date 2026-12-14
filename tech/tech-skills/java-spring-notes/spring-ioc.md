@@ -241,8 +241,8 @@ You can always use fully qualified resource locations instead of relative paths:
 
 ## 相关笔记
 
-- [https-mp.weixin.qq.com-s-krzj7hbrpkgw2h2ncdbyea](https-mp.weixin.qq.com-s-krzj7hbrpkgw2h2ncdbyea.md)
+- [https-mp.weixin.qq.com-s-krzj7hbrpkgw2h2ncdbyea](https-mp-weixin-article.md)
 - [jpa](jpa.md)
 - [spring-framework](spring-framework.md)
-- [spring核心概念](spring%E6%A0%B8%E5%BF%83%E6%A6%82%E5%BF%B5.md)
-- [jvm-远程监控](../java-notes/jvm-%E8%BF%9C%E7%A8%8B%E7%9B%91%E6%8E%A7.md)
+- [spring核心概念](spring-core-concepts.md)
+- [jvm-远程监控](../java-notes/jvm-remote-monitoring.md)

@@ -465,8 +465,8 @@ cp ./objs/nginx /usr/local/nginx/sbin/
 
 ## 相关笔记
 
-- [nginx-linux安装配置](nginx-linux%E5%AE%89%E8%A3%85%E9%85%8D%E7%BD%AE.md)
-- [nginx-为什么选择 nginx](nginx-%E4%B8%BA%E4%BB%80%E4%B9%88%E9%80%89%E6%8B%A9%20nginx.md)
-- [nginx-介绍](nginx-%E4%BB%8B%E7%BB%8D.md)
-- [nginx-配置](nginx-%E9%85%8D%E7%BD%AE.md)
-- [nginx-配置文件详解](nginx-%E9%85%8D%E7%BD%AE%E6%96%87%E4%BB%B6%E8%AF%A6%E8%A7%A3.md)
+- [nginx-linux安装配置](nginx-linux-install-config.md)
+- [nginx-为什么选择 nginx](nginx-why-choose-nginx.md)
+- [nginx-介绍](nginx-introduction.md)
+- [nginx-配置](nginx-configuration.md)
+- [nginx-配置文件详解](nginx-config-file-explained.md)

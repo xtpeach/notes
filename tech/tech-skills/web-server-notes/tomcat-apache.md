@@ -259,7 +259,7 @@ upstream tomcat_cluster {
 ## 相关笔记
 
 - [tomcat-filter](tomcat-filter.md)
-- [tomcat-server.xml](tomcat-server.xml.md)
-- [tomcat-server处理一个http请求的过程](tomcat-server%E5%A4%84%E7%90%86%E4%B8%80%E4%B8%AAhttp%E8%AF%B7%E6%B1%82%E7%9A%84%E8%BF%87%E7%A8%8B.md)
-- [tomcat-启动过程](tomcat-%E5%90%AF%E5%8A%A8%E8%BF%87%E7%A8%8B.md)
-- [tomcat-部署方式](tomcat-%E9%83%A8%E7%BD%B2%E6%96%B9%E5%BC%8F.md)
+- [tomcat-server.xml](tomcat-server-xml.md)
+- [tomcat-server处理一个http请求的过程](tomcat-http-request-processing.md)
+- [tomcat-启动过程](tomcat-startup-process.md)
+- [tomcat-部署方式](tomcat-deployment-methods.md)

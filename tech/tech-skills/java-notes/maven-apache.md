@@ -761,8 +761,8 @@ mvn -B clean deploy -Pprod
 
 ## 相关笔记
 
-- [gradle 下载](gradle%20%E4%B8%8B%E8%BD%BD.md)
-- [gradle环境变量配置](gradle%E7%8E%AF%E5%A2%83%E5%8F%98%E9%87%8F%E9%85%8D%E7%BD%AE.md)
-- [intellij idea-快捷键](intellij%20idea-%E5%BF%AB%E6%8D%B7%E9%94%AE.md)
-- [intellij idea-简介](intellij%20idea-%E7%AE%80%E4%BB%8B.md)
-- [java-jvm 内存模型](java-jvm%20%E5%86%85%E5%AD%98%E6%A8%A1%E5%9E%8B.md)
+- [gradle 下载](gradle-download.md)
+- [gradle环境变量配置](gradle-env-variables.md)
+- [intellij idea-快捷键](intellij-idea-shortcuts.md)
+- [intellij idea-简介](intellij-idea-introduction.md)
+- [java-jvm 内存模型](java-jvm-memory-model.md)

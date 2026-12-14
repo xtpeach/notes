@@ -249,6 +249,6 @@ class OrderServiceFactory implements FactoryInterface
 
 ## 相关笔记
 
-- [php-appserv安装](php-appserv%E5%AE%89%E8%A3%85.md)
-- [php-linux 环境安装](php-linux%20%E7%8E%AF%E5%A2%83%E5%AE%89%E8%A3%85.md)
-- [php-项目安装](php-%E9%A1%B9%E7%9B%AE%E5%AE%89%E8%A3%85.md)
+- [php-appserv安装](php-appserv-install.md)
+- [php-linux 环境安装](php-install-linux.md)
+- [php-项目安装](php-project-install.md)

@@ -782,8 +782,8 @@ history.go("http://www.wrox.com"); // 跳到最近一次访问过的该地址（
 
 ## 相关笔记
 
-- [javascript-ajax 与 comet](javascript-ajax%20%E4%B8%8E%20comet.md)
-- [javascript-dom 扩展](javascript-dom%20%E6%89%A9%E5%B1%95.md)
+- [javascript-ajax 与 comet](javascript-ajax-and-comet.md)
+- [javascript-dom 扩展](javascript-dom-extensions.md)
 - [javascript-dom](javascript-dom.md)
-- [javascript-dom2 和 dom3](javascript-dom2%20%E5%92%8C%20dom3.md)
+- [javascript-dom2 和 dom3](javascript-dom2-and-dom3.md)
 - [javascript-e4xa](javascript-e4xa.md)
