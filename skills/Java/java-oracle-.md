@@ -9,6 +9,8 @@ source: OneNote 本地全文索引导出
 
 Java<Oracle>
 
+## 一、Java 是什么
+
 Java 是由Sun Microsystems公司于1995年5月推出的高级程序设计语言。
 
 Java可运行于多个平台，如Windows, Mac OS，及其他多种UNIX版本的系统。
@@ -17,39 +19,35 @@ Sun 公司于2009年04月20日，以74亿美元，被Oracle公司收购。
 
 Java语言之父-詹姆斯•高斯林
 
-Java 的标准划分
+补充几个基础事实：
 
---------------------------------------------------------------------------------
+- **Java 不只是一门语言**，它由三部分组成：**Java 语言规范（Language Specification）**、**Java 虚拟机（JVM）** 与 **Java 类库 API**。其中 JVM 是「一次编写，到处运行（Write Once, Run Anywhere）」的技术基础——编译器把源码编译成与平台无关的字节码（`.class`），由各平台的 JVM 负责解释/编译执行。
+- **Java 商标与规范归属**：Java 商标归 Oracle 所有；语言与平台的演进由 **JCP（Java Community Process）** 通过 JSR（Java Specification Request）流程管理，Oracle 是主导者但并非唯一参与者。
+- **OpenJDK**：自 JDK 7 起，Sun/Oracle 逐步开源 JDK，OpenJDK 成为事实上的参考实现；如今主流发行版（Oracle JDK、Eclipse Temurin、Amazon Corretto、Azul Zulu 等）大多基于 OpenJDK 源码。
+
+## 二、Java 的标准划分
 
 Java 的版本演进到 Java2，根据不同层面的应用进行了细化，Java 2平台被分为三种版本。
 
-版本
+| 版本 | 描述 | 其他 |
+| --- | --- | --- |
+| J2EE | 企业版，适用于服务器，目前已成为企业运算、电子商务等领域的热门技术 | Enterprise edition |
+| J2SE | 标准版，适用于一般计算机，开发PC机上的应用软件 | Standard edition |
+| J2ME | 微信版，适用于手持设备，如手机游戏、名片管理等 | Micro edition |
 
-描述
+> 注：表中「微信版」应为「微型版」的笔误；另外「J2EE/J2SE/J2ME」这一命名在 JDK 6 起已被 **Java EE / Java SE / Java ME** 取代（见下文历史部分），而 Java EE 规范后来又更名为 **Jakarta EE**（由 Eclipse 基金会接管，命名空间从 `javax.*` 迁到 `jakarta.*`，以具体版本为准）。
 
-其他
+三者的定位与今天的对应关系：
 
-J2EE
+| 名称 | 面向场景 | 典型 API / 生态 | 现状 |
+| --- | --- | --- | --- |
+| Java SE（标准版） | 通用桌面与基础库 | 集合、并发、I/O、NIO、JVM 语言特性 | 所有 Java 项目的基石，JDK 主体 |
+| Java EE / Jakarta EE（企业版） | 服务器端企业应用 | Servlet、JSP、JPA、EJB、CDI 等 | 规范由 Eclipse 基金会 Jakarta EE 维护 |
+| Java ME（微型版） | 嵌入式/功能机 | CLDC、MIDP 等 | 已被 Android 等移动平台取代，存在感很低 |
 
-企业版，适用于服务器，目前已成为企业运算、电子商务等领域的热门技术
+## 三、Java 的历史：从 Green 计划到 Java
 
-Enterprise edition
-
-J2SE
-
-标准版，适用于一般计算机，开发PC机上的应用软件
-
-Standard edition
-
-J2ME
-
-微信版，适用于手持设备，如手机游戏、名片管理等
-
-Micro edition
-
-Java历史
-
---------------------------------------------------------------------------------
+### 1. 起源：内部项目与 Oak
 
 Java 平台和语言最开始只是SUN公司在1990年12月开始研究的一个内部项目。SUN公司的一个叫做帕特里克·诺顿的工程师被自己开发的C和C语言编译器搞得焦头烂额，因为其中的API极其难用。帕特里克决定改用 NeXT，同时他也获得了研究公司的一个叫做“stealth 计划”的项目的机会。
 
@@ -59,17 +57,21 @@ Java 平台和语言最开始只是SUN公司在1990年12月开始研究的一个
 
 根据可用的资金，比尔·乔伊决定开发一种集 C 语言和 Mesa 语言搭成的新语言，在一份报告上，乔伊把它叫做“未来”，他提议 SUN 公司的工程师应该在 C 的基础上，开发一种面向对象的环境。最初，高斯林试图修改和扩展 C 的功能，他自己称对这种新语言为 C-，但是后来他放弃了。他将要创造出一种全新的语言，被他命名为“Oak”（橡树），以他的办公室外的树而命名。
 
+### 2. 转向：机顶盒与失败
+
 就像很多开发新技术的秘密的工程一样，工作小组没日没夜地工作到了1992年的夏天，他们能够演示新平台的一部分了，包括Green操作系统，Oak的程序设计语言，类库，和其硬件。最初的尝试时面向一种类PDA设备，被命名为Star7，这种设备有鲜艳的图形界面和被称为“Duke”的智能代理来帮助用户。1992年12月3日，这台设备进行了展示。
 
 同年11月，Green 计划被转化成了“FirstPerson 有限公司”，一个SUN公司的全资子公司，团队也被重新安排到了帕洛阿尔托。FirstPerson 团队对建造一种高度互动的设备感兴趣，当时代华纳发布了一个关于电视机盒的征求提议书时（Request for proposal），FirstPerson改变了他们的目标，作为对征求意见书的响应，提出了一个机顶盒平台的提议。但是有线电视业界觉得 FirstPerson 的平台给予用户过多地控制权，因此FirstPerson的投标败给了SGI。与3DO公司的另外一笔关于机顶盒的交易也没有成功，由于他们的平台不能在电视工业产生任何效益，公司再并回SUN公司。
+
+### 3. 转折：万维网与 Java 之名
 
 Java应用1994年6月、7月间，在经历了一场历时三天的头脑风暴的讨论之后，约翰·盖吉、詹姆斯·高斯林、比尔·乔伊、帕特里克·诺顿、韦恩·罗斯因和埃里克·斯库米，团队决定再一次改变努力的目标，这次他们决定将该技术应用于万维网。他们认为随着 Mosaic 浏览器的到来，因特网正在向同样的高度互动的远景演变，而这一远景正是他们在有线电视网中看到的。作为原型，帕特里克·诺顿写了一个小型万维网浏览器，WebRunner，后来改名为 HotJava。同年，Oak 改名为 Java。商标搜索显示 Oak 已被一家显卡制造商注册，因此团队找到了一个新名字。这个名字是在很多成员常去的本地咖啡店中杜撰出来的。名字是不是首字母缩写还不清楚，很大程度上来说不是。虽然有人声称是开发人员名字的组合：James Gosling（詹姆斯·高斯林）Arthur Van Hoff（阿瑟·凡·霍夫）Andy Bechtolsheim（安迪·贝克托克姆），或“Just Another Vague Acronym”（只是另外一个含糊的缩写）。还有一种比较可信的说法是这个名字出于对咖啡的喜爱，所以以Java咖啡来命名。类文件的前四个字节如果用十六进制阅读的话，分别为CA FE BA BE，就会拼出两个单词“CAFF BABE”（咖啡宝贝）。
 
 1994年10月，HotJava和Java平台为公司高层进行演示。1994年，Java 1.0a版本已经可以提供下载，但是 Java 和 HotJava 浏览器的第一次公开发布却是在1995年5月23日 SunWorld 大会上进行的。SUN公司的科学家指导约翰·盖吉宣告 Java 技术。这个发布是与网景公司的执行副总裁马克·安德森的惊人发布一起进行的，宣布网景将在其浏览器中包含对 Java 的支持。1996年1月，SUN 公司成立了 Java 业务集团，专门开发 Java 技术。
 
-Java 发展历史事件
+> 小贴士：用十六进制查看任意 `.class` 文件的前 4 个字节，都能看到 `CA FE BA BE`（Java 虚拟机的魔数 `0xCAFEBABE`），这是判断一个文件是否为 class 文件的最快方式。
 
---------------------------------------------------------------------------------
+## 四、Java 发展历史事件（详细）
 
 Java ：由于 Sun Microsystems 公司于1995年5月推出的 Java 程序设计语言和 Java 平台的总称。Java 语言是一种可以撰写跨平台应用软件的面向对象的程序设计语言，由当时任职太阳微系统的詹姆斯·高斯林（James Gosling）等人于1990年代初开发，它最初被命名为 Oak。Java 伴随着互联网的迅猛发展而发展，逐渐成为重要的网络编程语言。
 
@@ -92,6 +94,8 @@ Java 从第一个版本诞生到现在已经有十九年的时间了。时间若
 直到1999年4月8日，JDK 1.1一共发布了1.1.0 ~ 1.1.8九个版本。从1.1.4之后，每个 JDK  版本都有一个自己的名字（工程代号），分别为：JDK 1.1.4 - Sparkler（宝石）、JDK 1.1.5 - Pumpkin（南瓜）、JDK 1.1.6 - Abigail（阿比盖尔，女子名）、JDK 1.1.7 - Brutus（布鲁图，古罗马政治家和将军）和 JDK 1.1.8 - Chelsea（切尔西，城市名）。
 
 1998年12月4日，JDK 迎来了一个里程碑式的版本 JDK 1.2，工程代号为 Playground（竞技场），Sun 在这个版本中把 Java 技术体系拆分为3个方向，分别是面向桌面应用开发的 J2SR（Java 2 Platform, Standard Edition）、面向企业级开发的 J2EE（Java 2 Platform, Enterprise Edition）和面向手机等移动终端开发的 J2ME（Java 2 Platform, Micro Edition）。在这个版本中出现的代表性技术非常多，如 EJB、Java Plug-in、Java IDL、Swing 等，并且这个版本中Java虚拟机第一次内置了 JIT（Just In Time）编译器（JDK 1.2中曾并存过3个虚拟机，Classic VM、HotSpot VM 和 Exact VM，其中 Exact VM 只在 Solaris 平台出现过；后面两个虚拟机都是内置JIT编译器的，而之前版本所带的 Classic VM 只能以外挂的形式使用 JIT 编译器）。在语言和 API 级别上，Java 添加了 strictfp 关键字与现在 Java 编码之中极为常用的一系列 Collections 集合类。
+
+> 注：上文中「J2SR」为原文笔误，对应英文已给出的是 Standard Edition，即 **J2SE**。
 
 在1999年3月和7月，分别有 JDK 1.2.1和 JDK 1.2.2两个小版本发布。
 
@@ -131,110 +135,134 @@ JDK 1.6发布以后，由于代码复杂性的增加、JDK开源、开发JavaFX�
 
 2014年3月18日，Oracle公司发表Java SE 1.8
 
-Java语言有下面一些特点 :简单、面向对象、分布式、解释执行、鲁棒、安全、体系结构中立、可移植、高性能、多线程以及动态性。
+## 五、时间线一览表
 
 最后来看张表格：
 
-版本
+| 时间 | 事件 |
+| --- | --- |
+| 1991年1月 | Sun公司成立了Green项目小组,专攻智能家电的嵌入式控制系统 |
+| 1991年2月 | 放弃C++,开发新语言，命名为“Oak” |
+| 1991年6月 | JamesGosling开发了Oak的解释器 |
+| 1992年1月 | Green完成了Green操作系统、Oak语言、类库等开发 |
+| 1992年11月 | Green计划转化成“FirstPerson”，一个Sun公司的全资母公司 |
+| 1993年2月 | 获得时代华纳的电视机顶盒交互系统的订单，于是开发的重心从家庭消费电子产品转到了电视盒机顶盒的相关平台上 |
+| 1994年6月 | FirstPerson公司倒闭，员工都合并到Sun公司。Liveoak计划启动了，目标是使用Oak语言设计出一个操作系统 |
+| 1994年7月 | 第一个Java语言的Web浏览器WebRunner（后来改名为HotJava），Oak更名为Java |
+| 1994年10月 | VanHoff编写的Java编译器用于Java语言 |
+| 1995年3月 | 在SunWorld大会，Sun公司正式介绍了Java和HotJava |
+| 1996年1月 | JDK1.0发布 |
+| 1997年2月 | J2SE1.1发布 |
+| 1998年12月 | J2SE1.2发布 |
+| 1999年6月 | 发布Java的三个版本：J2SE、J2EE、J2ME |
+| 2000年5月 | J2SE1.3发布 |
+| 2001年9月 | J2EE1.3发布 |
+| 2002年2月 | J2SE1.4发布 |
+| 2004年9月 | J2SE1.5发布，将J2SE1.5改名JavaSE5.0 |
+| 2005年6月 | JavaSE6.0发布,J2EE更名为JavaEE，J2SE更名为JavaSE，J2ME更名为JavaME |
+| 2006年12月 | JRE6.0发布 |
+| 2006年12月 | JavaSE6发布 |
+| 2009年12月 | JavaEE6发布 |
+| 2009年4月 | Oracle收购Sun |
+| 2011年7月 | JavaSE7发布 |
+| 2014年3月 | JavaSE8发布 |
 
-描述
+> 注：本表是原笔记整理的版本，其中个别日期（如「2005年6月 JavaSE6.0发布」）与上文正文的「2006年12月11日 JDK 1.6 发布」不一致，属于不同资料来源造成的差异，**以官方发布公告为准**；此外「JavaEE6发布」的年份在多数资料中为 2009 年 12 月，与表中一致。
 
-1991年1月
+## 六、Java 语言的特点
 
-Sun公司成立了Green项目小组,专攻智能家电的嵌入式控制系统
+Java语言有下面一些特点 :简单、面向对象、分布式、解释执行、鲁棒、安全、体系结构中立、可移植、高性能、多线程以及动态性。
 
-1991年2月
+逐项展开：
 
-放弃C++,开发新语言，命名为“Oak”
+| 特点 | 含义 | 支撑机制 |
+| --- | --- | --- |
+| 简单 | 语法接近 C/C++，去掉指针、多重继承、运算符重载等易错特性 | 引用代替指针、接口代替多继承、GC 自动回收 |
+| 面向对象 | 一切皆对象（基本类型有包装类） | 类/对象/封装/继承/多态、接口 |
+| 分布式 | 天然支持网络编程与远程方法调用 | Socket、HTTP 客户端、RMI、JNDI 等 |
+| 解释执行 | 源码先编译为字节码，再由 JVM 解释/编译执行 | 类加载器 + 解释器 + JIT |
+| 鲁棒（健壮） | 强类型、编译期检查、异常处理、自动内存管理 | 编译器类型检查、GC、异常机制 |
+| 安全 | 字节码校验、沙箱、权限控制 | 类文件校验器、`SecurityManager`（在新版本中已逐步废弃） |
+| 体系结构中立 | 字节码与硬件/操作系统无关 | `.class` 文件格式、JVM 规范 |
+| 可移植 | 「一次编写，到处运行」 | 平台无关的类型定义（如 `int` 恒为 32 位） |
+| 高性能 | JIT 即时编译、逃逸分析、内联等优化 | HotSpot 的 C1/C2 编译器、运行时优化 |
+| 多线程 | 语言内置线程与同步原语 | `Thread`、`synchronized`、`java.util.concurrent` |
+| 动态性 | 运行时加载/反射/动态代理/字节码生成 | 反射、ClassLoader、`java.lang.invoke` |
 
-1991年6月
+## 七、Oracle 之后：现代 Java 的演进（版本敏感）
 
-JamesGosling开发了Oak的解释器
+上面历史写到 Java 8（2014 年 3 月）。此后 Java 的发布节奏与授权方式都发生了重大变化，以下要点**以具体版本的官方说明为准**：
 
-1992年1月
+- **发布节奏改为「六个月一次」**：从 2017 年的 Java 9 开始，Java 采用时间驱动的发布模型，每年 3 月、9 月各发布一个特性版本（Java 9、10、11…），并指定 **LTS（Long Term Support，长期支持）** 版本，常被提及的 LTS 包括 **Java 8、Java 11、Java 17、Java 21**（后续 LTS 依次每两年一个，具体以官方路线图为准）。
+- **模块化（Jigsaw）**：Java 9 引入模块系统（`module-info.java`、`jlink`），JDK 自身被拆成 `java.base`、`java.sql` 等模块。
+- **重要特性里程碑**：
+  - Java 8：Lambda 表达式、Stream API、默认方法、新的日期时间 API（`java.time`）；
+  - Java 9：模块系统、JShell、接口私有方法；
+  - Java 11（LTS）：`var` 已在 Java 10 引入，HTTP Client 标准化、移除部分废弃模块；
+  - Java 17（LTS）：密封类（sealed classes）、record、模式匹配（switch 模式匹配的正式化在后续版本）、文本块等；
+  - Java 21（LTS）：虚拟线程（Virtual Threads）、记录模式与 switch 模式匹配等。
+  以上特性分布**请以对应版本的发行说明为准**。
+- **GC 的演进**：G1 成为默认收集器之后，ZGC、Shenandoah 等低延迟收集器逐步成熟；具体默认收集器与可用参数以具体版本为准。
+- **授权**：Oracle JDK 的授权条款（BCL、OTN、NFTC 等）多次调整，个人学习与商业生产使用的条件不同；**生产环境务必核对当前官方条款**，或改用 OpenJDK 发行版（Temurin、Corretto、Zulu 等，GPLv2 + Classpath Exception）。
+- **Java EE → Jakarta EE**：2017 年 Oracle 将 Java EE 捐赠给 Eclipse 基金会，2019 年 Jakarta EE 8 起使用 `jakarta.*` 命名空间，升级老项目时需注意 `javax.*` → `jakarta.*` 的迁移。
 
-Green完成了Green操作系统、Oak语言、类库等开发
+## 八、典型示例：安装与验证
 
-1992年11月
+```bash
+# Linux / macOS：解压安装包后配置环境变量
+tar -xzf jdk-17_linux-x64_bin.tar.gz -C /opt
+export JAVA_HOME=/opt/jdk-17
+export PATH=$PATH:$JAVA_HOME/bin
 
-Green计划转化成“FirstPerson”，一个Sun公司的全资母公司
+# 验证
+java -version      # 运行 java 程序所需
+javac -version     # 编译所需（JRE 中没有 javac，JDK 才有）
+```
 
-1993年2月
+输出示例（版本号以实际安装为准）：
 
-获得时代华纳的电视机顶盒交互系统的订单，于是开发的重心从家庭消费电子产品转到了电视盒机顶盒的相关平台上。
+```text
+openjdk version "17.0.x" 202x-xx-xx
+OpenJDK Runtime Environment (build 17.0.x+xx)
+OpenJDK 64-Bit Server VM (build 17.0.x+xx, mixed mode, sharing)
+```
 
-1994年6月
+理解三个概念：
 
-FirstPerson公司倒闭，员工都合并到Sun公司。Liveoak计划启动了，目标是使用Oak语言设计出一个操作系统。
+- **JVM（Java Virtual Machine）**：执行字节码的虚拟机，是 JRE 的核心；
+- **JRE（Java Runtime Environment）** = JVM + 核心类库，**只能运行** Java 程序；
+- **JDK（Java Development Kit）** = JRE + 编译器（`javac`）与开发工具（`jar`、`javadoc`、`jcmd`、`jstack` 等）。
 
-1994年7月
+一个最小的「一次编写，到处运行」示例：
 
-第一个Java语言的Web浏览器WebRunner（后来改名为HotJava），Oak更名为Java。
+```java
+// Hello.java
+public class Hello {
+    public static void main(String[] args) {
+        System.out.println("Hello, Java!");
+    }
+}
+```
 
-1994年10月
+```bash
+javac Hello.java     # 编译：生成 Hello.class（字节码）
+java Hello           # 运行：由 JVM 解释/编译执行
+# 输出：Hello, Java!
+```
 
-VanHoff编写的Java编译器用于Java语言
+说明：`javac` 产生的是与平台无关的 `.class` 文件，把它拷到任何装有对应 JRE/JDK 的平台（Windows、macOS、Linux）都能直接 `java Hello` 运行，这就是「Write Once, Run Anywhere」的落地形态。
 
-1995年3月
+## 九、常见问题与注意事项
 
-在SunWorld大会，Sun公司正式介绍了Java和HotJava。
+1. **JDK 与 JRE 分不清**：开发机必须装 JDK（`javac` 只在 JDK 里）；服务器只跑程序时 JRE 足够，但现代 JDK 发行版通常直接提供完整 JDK。
+2. **多版本共存**：用 `JAVA_HOME` 切换，不要只改 `PATH`；可用 `update-alternatives`（Debian 系）或手动改软链接。
+3. **`java -version` 与 `javac -version` 不一致**：说明 `PATH` 里混了多个 JDK，检查 `which java`、`which javac`。
+4. **升级到新版本后编译失败**：常见原因是模块化后 `javax.*` 缺失、`Unsafe`/`SecurityManager` 等内部 API 受限、旧字节码版本不被接受（可用 `--release` 指定目标版本，具体参数以版本为准）。
+5. **`javax` 与 `jakarta`**：Spring Boot 2.x 之前用 `javax`，Spring Boot 3.x / Jakarta EE 9+ 用 `jakarta`，迁移时不要混用。
+6. **授权风险**：生产环境使用 Oracle JDK 前必须确认当前条款；需要长期免费方案优先选 OpenJDK 发行版。
+7. **历史时间点存在出入**：不同资料对 JDK 6 发布年份、JavaEE 6 发布时间等记载不一，**以官方公告为准**。
+8. **不要把「Java 版本」与「Servlet/Jakarta EE 版本」混为一谈**：前者是语言平台，后者是规范；JDK 17 上跑 Jakarta EE 9 应用是常见组合。
 
-1996年1月
+## 十、小结
 
-JDK1.0发布
-
-1997年2月
-
-J2SE1.1发布
-
-1998年12月
-
-J2SE1.2发布
-
-1999年6月
-
-发布Java的三个版本：J2SE、J2EE、J2ME
-
-2000年5月
-
-J2SE1.3发布
-
-2001年9月
-
-J2EE1.3发布
-
-2002年2月
-
-J2SE1.4发布
-
-2004年9月
-
-J2SE1.5发布，将J2SE1.5改名JavaSE5.0
-
-2005年6月
-
-JavaSE6.0发布,J2EE更名为JavaEE，J2SE更名为JavaSE，J2ME更名为JavaME
-
-2006年12月
-
-JRE6.0发布
-
-2006年12月
-
-JavaSE6发布
-
-2009年12月
-
-JavaEE6发布
-
-2009年4月
-
-Oracle收购Sun
-
-2011年7月
-
-JavaSE7发布
-
-2014年3月
-
-JavaSE8发布
+Java 起源于 1990 年底 Sun 的内部项目（Green 计划），最初为智能家电设计，语言前身是 **Oak**；因机顶盒等商业化尝试失败，1994 年团队转向万维网，Oak 更名 **Java**，1995 年 5 月 23 日在 SunWorld 大会正式发布 Java 1.0，并提出 **Write Once, Run Anywhere**。1996 年 JDK 1.0、1997 年 JDK 1.1（JAR/JDBC/JavaBeans/RMI）、1998 年 JDK 1.2（J2SE/J2EE/J2ME 拆分、内置 JIT）、2000 年 JDK 1.3、2002 年 JDK 1.4（NIO、正则、日志）、2004 年 JDK 1.5（泛型、注解、枚举、并发包）、2006 年 JDK 1.6（改名 Java SE 6，并启动 OpenJDK 开源）、2011 年 JDK 1.7（G1、「B 计划」裁剪）、2014 年 JDK 1.8（Lambda、Stream）——这条主线构成了 Java 的技术积累。**2009 年 4 月 20 日 Oracle 以 74 亿美元收购 Sun**，Java 商标归 Oracle，语言与平台则由 JCP 通过 JSR 流程管理。此后 Java 转为六个月一次的发布节奏，并以 LTS 版本（8、11、17、21 等）作为长期支持节点，模块化、Lambda、record、虚拟线程等特性持续演进。理解这段历史，能帮我们解释今天 Java 的很多「怪现象」：为什么有 `javax` 与 `jakarta` 两套命名空间、为什么存在永久代与元空间的差异、为什么 Oracle JDK 的授权条款会反复调整。

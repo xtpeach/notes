@@ -7,382 +7,844 @@ source: OneNote 本地全文索引导出
 
 # Git使用教程
 
-Git使用教程
+## 一、Git 是什么？
 
-一：Git是什么？
+Git 是目前世界上最先进的**分布式版本控制系统**（Distributed Version Control System）。
 
-Git是目前世界上最先进的分布式版本控制系统。
+它的工作原理可以概括为四个区域之间的数据流动：
 
-工作原理 / 流程：
+```text
+  工作区            暂存区           本地仓库            远程仓库
+ Workspace  ──add──▶  Index   ──commit──▶  Repository  ──push──▶  Remote
+     ▲                   │                    │                     │
+     └────── checkout / restore ─────────────┘◀──── fetch / pull ──┘
+```
 
-Workspace：工作区
+- **Workspace（工作区）**：你在电脑上看到、编辑的目录（不含 `.git`）。
+- **Index / Stage（暂存区）**：存放在 `.git/index`，是“下一次提交的候选清单”。
+- **Repository（仓库区 / 本地仓库）**：`.git` 目录里的对象库与引用，保存全部历史。
+- **Remote（远程仓库）**：托管在 GitHub / GitLab / Gitee 等平台上的另一份完整仓库。
 
-Index / Stage：暂存区
+（另有一个容易混淆的概念 **stash**：用来临时“藏起”未提交的工作现场，见第八节。）
 
-Repository：仓库区（或本地仓库）
+---
 
-Remote：远程仓库
+## 二、SVN 与 Git 最主要的区别
 
-二：SVN与Git的最主要的区别？
+**SVN 是集中式版本控制系统**。版本库集中放在中央服务器上。干活的时候用的是自己的电脑，所以首先要从中央服务器得到最新的版本，然后干活，干完后需要把自己做完的活推送到中央服务器。集中式版本控制系统**必须联网才能工作**：局域网内带宽够大、速度够快还好，在互联网下网速慢就很难受。
 
-SVN是集中式版本控制系统，版本库是集中放在中央服务器的，而干活的时候，用的都是自己的电脑，所以首先要从中央服务器哪里得到最新的版本，然后干活，干完后，需要把自己做完的活推送到中央服务器。集中式版本控制系统是必须联网才能工作，如果在局域网还可以，带宽够大，速度够快，如果在互联网下，如果网速慢的话，就纳闷了。
+**Git 是分布式版本控制系统**，没有中央服务器，每个人的电脑就是一个**完整的版本库**。工作的时候不需要联网，因为版本都在自己电脑上。既然每个人电脑上都有完整版本库，多人如何协作？比如自己在电脑上改了文件 A，其他人也在电脑上改了文件 A，这时双方只需把各自的修改推送给对方，就能互相看到对方的修改了。
 
-Git是分布式版本控制系统，那么它就没有中央服务器的，每个人的电脑就是一个完整的版本库，这样，工作的时候就不需要联网了，因为版本都是在自己的电脑上。既然每个人的电脑都有一个完整的版本库，那多个人如何协作呢？比如说自己在电脑上改了文件A，其他人也在电脑上改了文件A，这时，你们两之间只需把各自的修改推送给对方，就可以互相看到对方的修改了。
+对比表：
 
-三、在windows上如何安装Git？
+| 维度 | SVN（集中式） | Git（分布式） |
+| --- | --- | --- |
+| 版本库位置 | 只在中央服务器 | 每个克隆都是完整仓库 |
+| 离线工作 | 基本不行 | 完全可行（提交、查看历史、分支都本地完成） |
+| 分支 | 目录拷贝，代价大 | 指针操作，轻量、秒级 |
+| 历史 | 线性，依赖服务器 | 本地完整历史，可任意回退 |
+| 风险 | 服务器损坏可能丢历史 | 任意一份克隆都可作为备份 |
+| 协作 | 依赖中央服务器在线 | 可通过远程仓库同步，也可点对点 |
 
-msysgit是 windows版的Git,如下：
+---
 
-需要从网上下载一个，然后进行默认安装即可。安装完成后，在开始菜单里面找到 "Git --> Git Bash",如下：
+## 三、在 Windows 上如何安装 Git
 
-会弹出一个类似的命令窗口的东西，就说明Git安装成功。如下：
+`msysgit` 是 Windows 版的 Git（现在的官方安装包通常叫 **Git for Windows**，其核心仍包含 MSYS2 运行环境与 Git Bash）。
 
-安装完成后，还需要最后一步设置，在命令行输入如下：
+做法：从网上下载安装包，一路默认安装即可。安装完成后，在开始菜单里找到 “Git --> Git Bash”，会弹出一个类似命令窗口的东西，就说明 Git 安装成功。
 
-因为Git是分布式版本控制系统，所以需要填写用户名和邮箱作为一个标识。
+安装完成后还需要最后一步设置。因为 Git 是分布式版本控制系统，需要填写用户名和邮箱作为一个标识：
 
-注意：git config --global 参数，有了这个参数，表示你这台机器上所有的Git仓库都会使用这个配置，当然你也可以对某个仓库指定的不同的用户名和邮箱。
+```bash
+git config --global user.name  "yourname"
+git config --global user.email "youremail@example.com"
+```
 
-四：如何操作？
+注意：`git config --global` 参数表示**你这台机器上所有的 Git 仓库都会使用这个配置**；当然你也可以对某个仓库指定不同的用户名和邮箱（去掉 `--global`，即为仓库级配置，写入 `.git/config`）。
 
-一：创建版本库。
+验证：
 
-什么是版本库？版本库又名仓库，英文名repository,你可以简单的理解一个目录，这个目录里面的所有文件都可以被Git管理起来，每个文件的修改，删除，Git都能跟踪，以便任何时刻都可以追踪历史，或者在将来某个时刻还可以将文件”还原”。
+```bash
+git config --list
+git config user.name
+```
 
-所以创建一个版本库也非常简单，如下我是D盘 –> www下 目录下新建一个testgit版本库。
+---
 
-通过命令 git init 把这个目录变成git可以管理的仓库，如下：
+## 四、如何操作
 
-这时候你当前testgit目录下会多了一个.git的目录，这个目录是Git来跟踪管理版本的，没事千万不要手动乱改这个目录里面的文件，否则，会把git仓库给破坏了。如下：
+### 4.1 创建版本库
 
-把文件添加到版本库中。
-首先要明确下，所有的版本控制系统，只能跟踪文本文件的改动，比如txt文件，网页，所有程序的代码等，Git也不列外，版本控制系统可以告诉你每次的改动，但是图片，视频这些二进制文件，虽能也能由版本控制系统管理，但没法跟踪文件的变化，只能把二进制文件每次改动串起来，也就是知道图片从1kb变成2kb，但是到底改了啥，版本控制也不知道。
-下面先看下demo如下演示：
-我在版本库testgit目录下新建一个记事本文件 readme.txt 内容如下：11111111
-第一步：使用命令 git add readme.txt添加到暂存区里面去。如下：
+**什么是版本库？** 版本库又名仓库，英文名 repository。你可以简单理解为一个目录：这个目录里的所有文件都可以被 Git 管理起来，每个文件的修改、删除，Git 都能跟踪，以便任何时刻都可以追踪历史，或者在将来某个时刻把文件“还原”。
 
-如果和上面一样，没有任何提示，说明已经添加成功了。
-第二步：用命令 git commit告诉Git，把文件提交到仓库。
+所以创建一个版本库非常简单。原文示例是在 `D:\www` 下新建一个 `testgit` 目录，然后：
 
-现在我们已经提交了一个readme.txt文件了，我们下面可以通过命令git status来查看是否还有文件未提交，如下：
+```bash
+cd D:/www/testgit
+git init
+# 输出：Initialized empty Git repository in D:/www/testgit/.git/
+```
 
-说明没有任何文件未提交，但是我现在继续来改下readme.txt内容，比如我在下面添加一行2222222222内容，继续使用git status来查看下结果，如下：
+这时候 `testgit` 目录下会多出一个 `.git` 目录，这个目录是 Git 用来跟踪管理版本的。**没事千万不要手动乱改这个目录里的文件**，否则会把 git 仓库破坏掉。
 
-上面的命令告诉我们 readme.txt文件已被修改，但是未被提交的修改。
+### 4.2 把文件添加到版本库
 
-pwd 命令是用于显示当前的目录。
+首先要明确一点：**所有的版本控制系统只能跟踪文本文件的改动**，比如 txt 文件、网页、所有程序的代码等，Git 也不例外。版本控制系统可以告诉你每次的改动；但图片、视频这类二进制文件，虽然也能由版本控制系统管理，却**没法跟踪文件的变化**，只能把二进制文件的每次改动串起来——也就是知道图片从 1kb 变成 2kb，但到底改了啥，版本控制也不知道。
 
-接下来我想看下readme.txt文件到底改了什么内容，如何查看呢？可以使用如下命令：
+演示：在 `testgit` 目录下新建记事本文件 `readme.txt`，内容为 `11111111`。
 
-git diff readme.txt 如下：
+**第一步**：使用 `git add readme.txt` 添加到暂存区。
 
-如上可以看到，readme.txt文件内容从一行11111111改成 二行 添加了一行22222222内容。
+```bash
+$ git add readme.txt
+# 没有任何提示，说明已经添加成功（Git 的设计哲学：没有消息就是好消息）
+```
 
-知道了对readme.txt文件做了什么修改后，我们可以放心的提交到仓库了，提交修改和提交文件是一样的2步(第一步是git add 第二步是：git commit)。
+**第二步**：用 `git commit` 告诉 Git，把文件提交到仓库。
 
-如下：
+```bash
+$ git commit -m "添加 readme.txt"
+[master (root-commit) 6fcfc89] 添加 readme.txt
+ 1 file changed, 1 insertion(+)
+ create mode 100644 readme.txt
+```
 
-二：版本回退：
+### 4.3 查看状态与差异
 
-如上，我们已经学会了修改文件，现在我继续对readme.txt文件进行修改，再增加一行
+已经提交了 `readme.txt`，可以通过 `git status` 查看是否还有文件未提交：
 
-内容为33333333333333.继续执行命令如下：
+```bash
+$ git status
+On branch master
+nothing to commit, working tree clean
+```
 
-现在我已经对readme.txt文件做了三次修改了，那么我现在想查看下历史记录，如何查呢？我们现在可以使用命令 git log 演示如下所示：
+现在继续改 `readme.txt`，在下面添加一行 `2222222222`，再用 `git status` 查看：
 
-git log命令显示从最近到最远的显示日志，我们可以看到最近三次提交，最近的一次是,增加内容为333333.上一次是添加内容222222，第一次默认是 111111.如果嫌上面显示的信息太多的话，我们可以使用命令 git log –pretty=oneline 演示如下：
+```bash
+$ git status
+On branch master
+Changes not staged for commit:
+  (use "git add <file>..." to update what will be committed)
+  (use "git restore <file>..." to discard changes in working directory)
+        modified:   readme.txt
 
-现在我想使用版本回退操作，我想把当前的版本回退到上一个版本，要使用什么命令呢？可以使用如下2种命令，第一种是：git reset --hard HEAD^ 那么如果要回退到上上个版本只需把HEAD^ 改成 HEAD^^ 以此类推。那如果要回退到前100个版本的话，使用上面的方法肯定不方便，我们可以使用下面的简便命令操作：git reset --hard HEAD~100 即可。未回退之前的readme.txt内容如下：
+no changes added to commit (use "git add" and/or "git commit -a")
+```
 
-如果想回退到上一个版本的命令如下操作：
+上面的命令告诉我们：`readme.txt` 文件已被修改，但修改尚未提交。
 
-再来查看下 readme.txt内容如下：通过命令cat readme.txt查看
+`pwd` 命令用于显示当前所在的目录。
 
-可以看到，内容已经回退到上一个版本了。我们可以继续使用git log 来查看下历史记录信息，如下：
+接下来想看 `readme.txt` 到底改了什么内容：
 
-我们看到 增加333333 内容我们没有看到了，但是现在我想回退到最新的版本，如：有333333的内容要如何恢复呢？我们可以通过版本号回退，使用命令方法如下：
+```bash
+$ git diff readme.txt
+diff --git a/readme.txt b/readme.txt
+index 1f7391f..a30d1ee 100644
+--- a/readme.txt
++++ b/readme.txt
+@@ -1 +1,2 @@
+ 11111111
++2222222222
+```
 
-git reset --hard 版本号 ，但是现在的问题假如我已经关掉过一次命令行或者333内容的版本号我并不知道呢？要如何知道增加3333内容的版本号呢？可以通过如下命令即可获取到版本号：git reflog 演示如下：
+可以看到，`readme.txt` 内容从一行 `11111111` 变成两行，新增了一行 `22222222`。
 
-通过上面的显示我们可以知道，增加内容3333的版本号是 6fcfc89.我们现在可以命令
+知道了修改内容后，可以放心提交到仓库了。**提交修改和提交新文件是一样的两步**：第一步 `git add`，第二步 `git commit`。
 
-git reset --hard 6fcfc89来恢复了。演示如下：
+```bash
+git add readme.txt
+git commit -m "增加一行 22222222"
+```
 
-可以看到 目前已经是最新的版本了。
+---
 
-三：理解工作区与暂存区的区别？
+## 五、版本回退
 
-工作区：就是你在电脑上看到的目录，比如目录下testgit里的文件(.git隐藏目录版本库除外)。或者以后需要再新建的目录文件等等都属于工作区范畴。
+继续对 `readme.txt` 修改，再增加一行内容 `33333333333333`，并提交：
 
-版本库(Repository)：工作区有一个隐藏目录.git,这个不属于工作区，这是版本库。其中版本库里面存了很多东西，其中最重要的就是stage(暂存区)，还有Git为我们自动创建了第一个分支master,以及指向master的一个指针HEAD。
+```bash
+echo "33333333333333" >> readme.txt
+git add readme.txt
+git commit -m "增加内容 333333"
+```
 
-我们前面说过使用Git提交文件到版本库有两步：
+现在对 `readme.txt` 做了三次修改，想查看历史记录：
 
-第一步：是使用 git add 把文件添加进去，实际上就是把文件添加到暂存区。
+```bash
+$ git log
+commit 2b1e7c4 (HEAD -> master) 增加内容 333333
+commit a30d1ee 增加内容 222222
+commit 6fcfc89 添加 readme.txt
+```
 
-第二步：使用git commit提交更改，实际上就是把暂存区的所有内容提交到当前分支上。
+`git log` 命令**从最近到最远**显示日志，我们可以看到最近三次提交，最近的一次是“增加内容为 333333”，上一次是“添加内容 222222”，第一次默认是 111111。
 
-我们继续使用demo来演示下：
+如果嫌上面显示的信息太多，可以使用：
 
-我们在readme.txt再添加一行内容为4444444，接着在目录下新建一个文件为test.txt 内容为test，我们先用命令 git status来查看下状态，如下：
+```bash
+$ git log --pretty=oneline
+2b1e7c4d5f... 增加内容 333333
+a30d1ee9c1... 增加内容 222222
+6fcfc89a2b... 添加 readme.txt
+```
 
-现在我们先使用git add 命令把2个文件都添加到暂存区中，再使用git status来查看下状态，如下：
+### 5.1 回退到上一个版本
 
-接着我们可以使用git commit一次性提交到分支上，如下：
+```bash
+git reset --hard HEAD^
+```
 
-四：Git撤销修改和删除文件操作。
+要回退到上上个版本只需把 `HEAD^` 改成 `HEAD^^`，以此类推。
 
-一：撤销修改：
+如果要回退到前 100 个版本，用上面的方法肯定不方便，可以使用简便命令：
 
-比如我现在在readme.txt文件里面增加一行 内容为555555555555，我们先通过命令查看如下：
+```bash
+git reset --hard HEAD~100
+```
 
-在我未提交之前，我发现添加5555555555555内容有误，所以我得马上恢复以前的版本，现在我可以有如下几种方法可以做修改：
+回退后再用 `cat readme.txt` 查看内容：
 
-第一：如果我知道要删掉那些内容的话，直接手动更改去掉那些需要的文件，然后add添加到暂存区，最后commit掉。
+```bash
+$ cat readme.txt
+11111111
+2222222222
+```
 
-第二：我可以按以前的方法直接恢复到上一个版本。使用 git reset --hard HEAD^
+可以看到内容已经回退到上一个版本了。继续用 `git log` 查看历史记录，会发现“增加 333333 内容”的那条提交我们看不到了——`reset` 是移动分支指针，历史仍在对象库里，只是不再被当前分支引用。
 
-但是现在我不想使用上面的2种方法，我想直接想使用撤销命令该如何操作呢？首先在做撤销之前，我们可以先用 git status 查看下当前的状态。如下所示：
+### 5.2 回到“已经回退掉”的最新版本
 
-可以发现，Git会告诉你，git checkout -- file 可以丢弃工作区的修改，如下命令：
+现在想回到有 `333333` 内容的最新版本，怎么恢复？可以通过**版本号**回退：
 
-git checkout -- readme.txt,如下所示：
+```bash
+git reset --hard 版本号
+```
 
-命令 git checkout --readme.txt 意思就是，把readme.txt文件在工作区做的修改全部撤销，这里有2种情况，如下：
+但问题是：如果已经关掉过一次命令行，或者根本不知道 `333` 那条的版本号怎么办？可以用：
 
-1.readme.txt自动修改后，还没有放到暂存区，使用 撤销修改就回到和版本库一模一样的状态。
+```bash
+$ git reflog
+2b1e7c4 (HEAD@{0}) reset: moving to HEAD^
+6fcfc89 (HEAD@{1}) commit: 添加 readme.txt
+a30d1ee (HEAD@{2}) commit: 增加内容 222222
+2b1e7c4 (HEAD@{3}) commit: 增加内容 333333
+```
 
-2.另外一种是readme.txt已经放入暂存区了，接着又作了修改，撤销修改就回到添加暂存区后的状态。
+通过上面的显示我们可以知道，增加内容 3333 的版本号是 `6fcfc89`（示例中的提交号，实际以自己的为准）。于是：
 
-对于第二种情况，我想我们继续做demo来看下，假如现在我对readme.txt添加一行 内容为6666666666666，我git add 增加到暂存区后，接着添加内容7777777，我想通过撤销命令让其回到暂存区后的状态。如下所示：
+```bash
+git reset --hard 6fcfc89
+```
 
-注意：命令git checkout -- readme.txt 中的 -- 很重要，如果没有 -- 的话，那么命令变成创建分支了。
+可以看到目前已经是最新的版本了。
 
-二：删除文件。
+**要点**：`git reflog` 记录的是**本地 HEAD 的移动历史**，是“后悔药”。它只能救回本地操作过的提交，且受 `gc.reflogExpire`（默认 90 天）限制，**以具体版本与配置为准**。
 
-假如我现在版本库testgit目录添加一个文件b.txt,然后提交。如下：
+---
 
-如上：一般情况下，可以直接在文件目录中把文件删了，或者使用如上rm命令：rm b.txt ，如果我想彻底从版本库中删掉了此文件的话，可以再执行commit命令 提交掉，现在目录是这样的，
+## 六、理解工作区与暂存区的区别
 
-只要没有commit之前，如果我想在版本库中恢复此文件如何操作呢？
+**工作区**：就是你在电脑上看到的目录，比如 `testgit` 目录里的文件（`.git` 隐藏目录除外），或者以后需要再新建的目录文件等，都属于工作区范畴。
 
-可以使用如下命令 git checkout -- b.txt，如下所示：
+**版本库（Repository）**：工作区有一个隐藏目录 `.git`，这个不属于工作区，这是版本库。版本库里面存了很多东西，其中最重要的就是 **stage（暂存区）**，还有 Git 为我们自动创建的第一个分支 **master**，以及指向 master 的一个指针 **HEAD**。
 
-再来看看我们testgit目录，添加了3个文件了。如下所示：
+> 严格说，HEAD 指向当前分支（master），master 指向最新的提交。
 
-五：远程仓库。
+前面说过使用 Git 提交文件到版本库有两步：
 
-在了解之前，先注册github账号，由于你的本地Git仓库和github仓库之间的传输是通过SSH加密的，所以需要一点设置：
+- **第一步**：使用 `git add` 把文件添加进去，实际上就是把文件添加到**暂存区**。
+- **第二步**：使用 `git commit` 提交更改，实际上就是把**暂存区的所有内容**提交到当前分支上。
 
-第一步：创建SSH Key。在用户主目录下，看看有没有.ssh目录，如果有，再看看这个目录下有没有id_rsa和id_rsa.pub这两个文件，如果有的话，直接跳过此如下命令，如果没有的话，打开命令行，输入如下命令：
+演示：在 `readme.txt` 再添加一行内容 `4444444`，接着在目录下新建一个文件 `test.txt`，内容为 `test`，先用 `git status` 查看状态：
 
-ssh-keygen -t rsa –C “youremail@example.com”, 由于我本地此前运行过一次，所以本地有，如下所示：
+```bash
+$ git status
+On branch master
+Changes not staged for commit:
+        modified:   readme.txt
 
-id_rsa是私钥，不能泄露出去，id_rsa.pub是公钥，可以放心地告诉任何人。
+Untracked files:
+        test.txt
+```
 
-第二步：登录github,打开” settings”中的SSH Keys页面，然后点击“Add SSH Key”,填上任意title，在Key文本框里黏贴id_rsa.pub文件的内容。
+`modified` 表示“已跟踪但未暂存”，`Untracked files` 表示“从未被跟踪”。
 
-点击 Add Key，你就应该可以看到已经添加的key。
+先把两个文件都添加到暂存区，再查看状态：
 
-如何添加远程库？
+```bash
+$ git add readme.txt test.txt
+$ git status
+On branch master
+Changes to be committed:
+        new file:   test.txt
+        modified:   readme.txt
+```
 
-现在的情景是：我们已经在本地创建了一个Git仓库后，又想在github创建一个Git仓库，并且希望这两个仓库进行远程同步，这样github的仓库可以作为备份，又可以其他人通过该仓库来协作。
+接着可以一次性提交到分支上：
 
-首先，登录github上，然后在右上角找到“create a new repo”创建一个新的仓库。如下：
+```bash
+$ git commit -m "添加 test.txt 与 readme.txt 第四行"
+[master 0c9f1d2] 添加 test.txt 与 readme.txt 第四行
+ 2 files changed, 2 insertions(+)
+ create mode 100644 test.txt
+```
 
-在Repository name填入testgit，其他保持默认设置，点击“Create repository”按钮，就成功地创建了一个新的Git仓库：
+**关键区分**：`git diff` 看的是“工作区 vs 暂存区”，`git diff --cached`（或 `--staged`）看的是“暂存区 vs HEAD”。搞清这三个层次（HEAD / index / working tree），Git 的绝大部分行为都能解释得通。
 
-目前，在GitHub上的这个testgit仓库还是空的，GitHub告诉我们，可以从这个仓库克隆出新的仓库，也可以把一个已有的本地仓库与之关联，然后，把本地仓库的内容推送到GitHub仓库。
+---
 
-现在，我们根据GitHub的提示，在本地的testgit仓库下运行命令：
+## 七、撤销修改和删除文件
 
-git remote add origin https://github.com/tugenhua0707/testgit.git
+### 7.1 撤销修改
 
-所有的如下：
+比如现在在 `readme.txt` 里面增加一行内容 `555555555555`，先通过 `git status` 查看：
 
-把本地库的内容推送到远程，使用 git push命令，实际上是把当前分支master推送到远程。
+```text
+        modified:   readme.txt
+```
 
-由于远程库是空的，我们第一次推送master分支时，加上了 –u参数，Git不但会把本地的master分支内容推送的远程新的master分支，还会把本地的master分支和远程的master分支关联起来，在以后的推送或者拉取时就可以简化命令。推送成功后，可以立刻在github页面中看到远程库的内容已经和本地一模一样了，上面的要输入github的用户名和密码如下所示：
+在未提交之前，发现添加的 `5555555555555` 内容有误，需要马上恢复以前的版本。可以有如下几种方法：
 
-从现在起，只要本地作了提交，就可以通过如下命令：
+**第一**：如果我知道要删掉哪些内容，直接手动更改去掉那些需要删的内容，然后 `add` 添加到暂存区，最后 `commit` 掉。
 
+**第二**：按以前的方法直接恢复到上一个版本，使用 `git reset --hard HEAD^`。
+
+**第三**（更精细）：使用撤销命令。先用 `git status` 查看当前状态，Git 会提示：
+
+```text
+  (use "git restore <file>..." to discard changes in working directory)
+```
+
+也就是 `git checkout -- file` 可以丢弃工作区的修改：
+
+```bash
+git checkout -- readme.txt
+```
+
+命令 `git checkout -- readme.txt` 的意思就是，把 `readme.txt` 文件在**工作区**做的修改全部撤销。这里有 2 种情况：
+
+1. `readme.txt` 自动修改后，**还没有放到暂存区**，使用撤销修改就回到和版本库一模一样的状态。
+2. `readme.txt` **已经放入暂存区**，接着又作了修改，撤销修改就回到**添加到暂存区后的状态**。
+
+对于第二种情况，继续做 demo：现在对 `readme.txt` 添加一行内容 `6666666666666`，`git add` 增加到暂存区后，接着添加内容 `7777777`，想通过撤销命令让其回到**暂存区后的状态**：
+
+```bash
+$ git add readme.txt         # 6666666 已进暂存区
+# 再手工加上 7777777
+$ git checkout -- readme.txt # 丢弃 7777777 这一处工作区修改，保留暂存区里的 6666666
+$ git status
+On branch master
+Changes to be committed:
+        modified:   readme.txt   # 暂存区里的内容仍在
+```
+
+> **注意**：命令 `git checkout -- readme.txt` 中的 `--` 很重要。如果没有 `--`，命令就变成“创建/切换分支”了。（较新版本推荐用 `git restore readme.txt`，语义更明确，**以具体版本为准**。）
+
+### 7.2 删除文件
+
+假如现在版本库 `testgit` 目录添加一个文件 `b.txt`，然后提交：
+
+```bash
+echo "bbb" > b.txt
+git add b.txt
+git commit -m "添加 b.txt"
+```
+
+一般情况下，可以直接在文件目录中把文件删了，或者使用 `rm` 命令：
+
+```bash
+rm b.txt
+git status
+# Changes not staged for commit:
+#         deleted:    b.txt
+```
+
+如果想彻底从版本库中删掉此文件，可以再执行 `commit` 提交掉。
+
+只要**没有 commit 之前**，想在版本库中恢复此文件：
+
+```bash
+git checkout -- b.txt
+```
+
+再来看看 `testgit` 目录，文件又回来了（此时目录里有 3 个文件）。
+
+> 更推荐用 `git rm b.txt`：它同时删除工作区文件并把删除登记进暂存区，一步完成；`git rm --cached b.txt` 则只停止跟踪而不删文件。
+
+---
+
+## 八、远程仓库
+
+在了解之前，先注册 GitHub 账号。由于你的本地 Git 仓库和 GitHub 仓库之间的传输是通过 **SSH 加密**的，所以需要一点设置。
+
+### 8.1 第一步：创建 SSH Key
+
+在用户主目录下看看有没有 `.ssh` 目录，如果有，再看看这个目录下有没有 `id_rsa` 和 `id_rsa.pub` 这两个文件。如果有，直接跳过；没有的话，打开命令行输入：
+
+```bash
+ssh-keygen -t rsa -C "youremail@example.com"
+```
+
+（原文中的邮箱与引号写法有笔误，注意 `-C` 是半角减号，引号用英文双引号。）
+
+一路回车，会在 `~/.ssh` 下生成两个文件：
+
+- `id_rsa` 是**私钥**，不能泄露出去；
+- `id_rsa.pub` 是**公钥**，可以放心地告诉任何人。
+
+现代做法也可以用更安全的算法（**需较新 OpenSSH，以具体版本为准**）：
+
+```bash
+ssh-keygen -t ed25519 -C "youremail@example.com"
+```
+
+### 8.2 第二步：把公钥添加到 GitHub
+
+登录 GitHub，打开 “Settings” 中的 “SSH Keys” 页面，点击 “Add SSH Key”，填上任意 title，在 Key 文本框里粘贴 `id_rsa.pub` 文件的内容，点击 “Add Key”，就应该可以看到已经添加的 key。
+
+验证连通性：
+
+```bash
+ssh -T git@github.com
+# 首次会提示确认指纹，输入 yes
+```
+
+### 8.3 如何添加远程库
+
+现在的情景是：我们已经在本地创建了一个 Git 仓库，又想在 GitHub 创建一个 Git 仓库，并且希望这两个仓库进行远程同步。这样 GitHub 的仓库可以作为备份，其他人也可以通过该仓库来协作。
+
+首先，登录 GitHub，在右上角找到 “create a new repo” 创建一个新的仓库。在 Repository name 填入 `testgit`，其他保持默认设置，点击 “Create repository” 按钮，就成功地创建了一个新的 Git 仓库。
+
+目前，GitHub 上的这个 `testgit` 仓库还是空的。GitHub 告诉我们，可以从这个仓库克隆出新的仓库，也可以把一个已有的本地仓库与之关联，然后把本地仓库的内容推送到 GitHub 仓库。
+
+根据 GitHub 的提示，在本地的 `testgit` 仓库下运行命令：
+
+```bash
+git remote add origin https://github.com/tugenhua0707/testgit.git
+```
+
+把本地库的内容推送到远程，使用 `git push` 命令，实际上是把**当前分支 master** 推送到远程。
+
+由于远程库是空的，我们第一次推送 master 分支时，加上 `-u` 参数：
+
+```bash
+git push -u origin master
+```
+
+Git 不但会把本地的 master 分支内容推送到远程新的 master 分支，还会把本地的 master 分支和远程的 master 分支**关联（跟踪）**起来，在以后的推送或者拉取时就可以简化命令。推送成功后，可以立刻在 GitHub 页面中看到远程库的内容已经和本地一模一样了（此时会要求输入 GitHub 的用户名和密码）。
+
+从现在起，只要本地作了提交，就可以通过如下命令推送：
+
+```bash
 git push origin master
+```
 
-如何从远程库克隆？
-上面我们了解了先有本地库，后有远程库时候，如何关联远程库。
-现在我们想，假如远程库有新的内容了，我想克隆到本地来 如何克隆呢？
-首先，登录github，创建一个新的仓库，名字叫testgit2.如下：
+### 8.4 如何从远程库克隆
 
-把本地master分支的最新修改推送到github上了，现在你就拥有了真正的分布式版本库了。
+上面了解了“先有本地库，后有远程库”时如何关联远程库。现在反过来：假如远程库有新的内容，想克隆到本地来。
 
-如下，我们看到：
+首先，登录 GitHub，创建一个新的仓库，名字叫 `testgit2`。把本地 master 分支的最新修改推送到 GitHub 上，现在你就拥有了真正的分布式版本库了。
 
-现在，远程库已经准备好了，下一步是使用命令git clone克隆一个本地库了。如下所示：
+现在，远程库已经准备好了，下一步是使用 `git clone` 克隆一个本地库：
 
-接着在我本地目录下 生成testgit2目录了，如下所示：
+```bash
+git clone https://github.com/tugenhua0707/testgit2.git
+```
 
-六：创建与合并分支。
+接着在本地目录下会生成 `testgit2` 目录。
 
-在 版本回填退里，你已经知道，每次提交，Git都把它们串成一条时间线，这条时间线就是一个分支。截止到目前，只有一条时间线，在Git里，这个分支叫主分支，即master分支。HEAD严格来说不是指向提交，而是指向master，master才是指向提交的，所以，HEAD指向的就是当前分支。
+`git clone` 的完整形态（常用参数）：
 
-首先，我们来创建dev分支，然后切换到dev分支上。如下操作：
+```bash
+git clone <url>                 # 克隆到以仓库名命名的目录
+git clone <url> mydir           # 指定目录名
+git clone --depth 1 <url>       # 浅克隆，只要最近一次提交
+git clone -b <branch> <url>     # 克隆后直接检出指定分支
+git clone --recursive <url>     # 连同子模块一起克隆
+```
 
-git checkout 命令加上 –b参数表示创建并切换，相当于如下2条命令
+---
 
+## 九、创建与合并分支
+
+在版本回退里已经知道：每次提交，Git 都把它们串成一条时间线，这条时间线就是一个分支。截止到目前，只有一条时间线，在 Git 里这个分支叫**主分支**，即 `master` 分支。**HEAD 严格来说不是指向提交，而是指向 master，master 才是指向提交的**，所以 HEAD 指向的就是当前分支。
+
+### 9.1 创建并切换分支
+
+```bash
+git checkout -b dev
+```
+
+`git checkout` 命令加上 `-b` 参数表示**创建并切换**，相当于如下 2 条命令：
+
+```bash
 git branch dev
-
 git checkout dev
+```
 
-git branch查看分支，会列出所有的分支，当前分支前面会添加一个星号。然后我们在dev分支上继续做demo，比如我们现在在readme.txt再增加一行 7777777777777
+（较新版本推荐 `git switch -c dev`，语义更清晰，**以具体版本为准**。）
 
-首先我们先来查看下readme.txt内容，接着添加内容77777777，如下：
+`git branch` 查看分支，会列出所有的分支，**当前分支前面会添加一个星号**：
 
-现在dev分支工作已完成，现在我们切换到主分支master上，继续查看readme.txt内容如下：
+```bash
+$ git branch
+* dev
+  master
+```
 
-现在我们可以把dev分支上的内容合并到分支master上了，可以在master分支上，使用如下命令 git merge dev 如下所示：
+然后在 dev 分支上继续做 demo，比如在 `readme.txt` 再增加一行 `7777777777777`：
 
-git merge命令用于合并指定分支到当前分支上，合并后，再查看readme.txt内容，可以看到，和dev分支最新提交的是完全一样的。
+```bash
+cat readme.txt          # 先查看当前内容
+echo "7777777777777" >> readme.txt
+git add readme.txt
+git commit -m "dev 分支增加 77777777"
+```
 
-注意到上面的Fast-forward信息，Git告诉我们，这次合并是“快进模式”，也就是直接把master指向dev的当前提交，所以合并速度非常快。
+现在 dev 分支工作已完成，切换到主分支 master 上，继续查看 `readme.txt` 内容——会发现 `77777777` 那一行**不见了**，这正是分支隔离的效果：
 
-合并完成后，我们可以接着删除dev分支了，操作如下：
+```bash
+git checkout master
+cat readme.txt
+```
 
-总结创建与合并分支命令如下：
+### 9.2 合并分支
 
-查看分支：git branch
+把 dev 分支上的内容合并到 master 上，可以在 master 分支上使用：
 
-创建分支：git branch name
+```bash
+git merge dev
+```
 
-切换分支：git checkout name
+`git merge` 命令用于合并指定分支到**当前分支**上。合并后，再查看 `readme.txt` 内容，可以看到和 dev 分支最新提交的完全一样。
 
-创建+切换分支：git checkout –b name
+注意到上面的 `Fast-forward` 信息，Git 告诉我们这次合并是“**快进模式**”，也就是直接把 master 指向 dev 的当前提交，所以合并速度非常快。
 
-合并某分支到当前分支：git merge name
+合并完成后，可以接着删除 dev 分支：
 
-删除分支：git branch –d name
+```bash
+git branch -d dev
+```
 
-如何解决冲突？
+### 9.3 分支操作命令总结
 
-下面我们还是一步一步来，先新建一个新分支，比如名字叫fenzhi1，在readme.txt添加一行内容8888888，然后提交，如下所示：
+| 操作 | 命令 |
+| --- | --- |
+| 查看分支 | `git branch` |
+| 创建分支 | `git branch name` |
+| 切换分支 | `git checkout name` |
+| 创建 + 切换分支 | `git checkout -b name` |
+| 合并某分支到当前分支 | `git merge name` |
+| 删除分支 | `git branch -d name` |
 
-同样，我们现在切换到master分支上来，也在最后一行添加内容，内容为99999999，如下所示：
+补充：
 
-现在我们需要在master分支上来合并fenzhi1，如下操作：
+```bash
+git branch -a          # 含远程分支
+git branch -D name     # 强制删除未合并的分支
+git branch -m old new  # 重命名分支
+```
 
-Git用<<<<<<<，=======，>>>>>>>标记出不同分支的内容，其中<<<HEAD是指主分支修改的内容，>>>>>fenzhi1 是指fenzhi1上修改的内容，我们可以修改下如下后保存：
+### 9.4 如何解决冲突
 
-如果我想查看分支合并的情况的话，需要使用命令 git log.命令行演示如下：
+一步一步来：
 
-3.分支管理策略。
+1. 新建一个新分支 `fenzhi1`，在 `readme.txt` 添加一行内容 `8888888`，然后提交：
 
-通常合并分支时，git一般使用”Fast forward”模式，在这种模式下，删除分支后，会丢掉分支信息，现在我们来使用带参数 –no-ff来禁用”Fast forward”模式。首先我们来做demo演示下：
+```bash
+git checkout -b fenzhi1
+echo "8888888" >> readme.txt
+git add readme.txt && git commit -m "fenzhi1: 8888888"
+```
 
-创建一个dev分支。
+2. 切换到 master 分支，也在最后一行添加内容，内容为 `99999999`：
 
-修改readme.txt内容。
+```bash
+git checkout master
+echo "99999999" >> readme.txt
+git add readme.txt && git commit -m "master: 99999999"
+```
 
-添加到暂存区。
+3. 现在在 master 分支上合并 `fenzhi1`：
 
-切换回主分支(master)。
+```bash
+$ git merge fenzhi1
+Auto-merging readme.txt
+CONFLICT (content): Merge conflict in readme.txt
+Automatic merge failed; fix conflicts and then commit the result.
+```
 
-合并dev分支，使用命令 git merge –no-ff -m “注释” dev
+Git 用 `<<<<<<<`、`=======`、`>>>>>>>` 标记出不同分支的内容，其中 `<<<HEAD` 是指主分支修改的内容，`>>>fenzhi1` 是指 fenzhi1 上修改的内容：
 
-查看历史记录
+```text
+11111111
+2222222222
+33333333333333
+4444444
+<<<<<<< HEAD
+99999999
+=======
+8888888
+>>>>>>> fenzhi1
+```
 
-截图如下：
+我们把冲突内容手动改成想要的样子后保存，然后：
 
-分支策略：首先master主分支应该是非常稳定的，也就是用来发布新版本，一般情况下不允许在上面干活，干活一般情况下在新建的dev分支上干活，干完后，比如上要发布，或者说dev分支代码稳定后可以合并到主分支master上来。
+```bash
+git add readme.txt          # 标记冲突已解决
+git commit -m "解决 fenzhi1 合并冲突"
+```
 
-七：bug分支：
+如果想查看分支合并的情况，使用 `git log`：
 
-在开发中，会经常碰到bug问题，那么有了bug就需要修复，在Git中，分支是很强大的，每个bug都可以通过一个临时分支来修复，修复完成后，合并分支，然后将临时的分支删除掉。
+```bash
+git log --graph --pretty=oneline --abbrev-commit
+```
 
-比如我在开发中接到一个404 bug时候，我们可以创建一个404分支来修复它，但是，当前的dev分支上的工作还没有提交。比如如下：
+> 冲突时 Git 会停在“合并进行中”的状态；想放弃这次合并可以 `git merge --abort`（或 `git reset --hard`），**注意后者会丢弃工作区改动**。
 
-并不是我不想提交，而是工作进行到一半时候，我们还无法提交，比如我这个分支bug要2天完成，但是我issue-404 bug需要5个小时内完成。怎么办呢？还好，Git还提供了一个stash功能，可以把当前工作现场 ”隐藏起来”，等以后恢复现场后继续工作。如下：
+### 9.5 分支管理策略
 
-所以现在我可以通过创建issue-404分支来修复bug了。
+通常合并分支时，Git 一般使用 “Fast forward” 模式。在这种模式下，删除分支后**会丢掉分支信息**（从历史里看不出曾经有过一个分支）。现在使用带参数 `--no-ff` 来禁用 “Fast forward” 模式。demo 步骤如下：
 
-首先我们要确定在那个分支上修复bug，比如我现在是在主分支master上来修复的，现在我要在master分支上创建一个临时分支，演示如下：
+1. 创建一个 dev 分支；
+2. 修改 `readme.txt` 内容；
+3. 添加到暂存区（`git add`）；
+4. 切换回主分支（master）；
+5. 合并 dev 分支，使用命令：
 
-修复完成后，切换到master分支上，并完成合并，最后删除issue-404分支。演示如下：
+```bash
+git merge --no-ff -m "注释" dev
+```
 
-现在，我们回到dev分支上干活了。
+6. 查看历史记录。
 
-工作区是干净的，那么我们工作现场去哪里呢？我们可以使用命令 git stash list来查看下。如下：
+因为本次合并要创建一个新的 commit，所以 `-m` 后面要写提交说明。
 
-工作现场还在，Git把stash内容存在某个地方了，但是需要恢复一下，可以使用如下2个方法：
+**分支策略**：master 主分支应该是非常稳定的，也就是用来发布新版本，一般情况下**不允许在上面干活**；干活一般在新建的 dev 分支上进行，干完后，比如要发布、或者说 dev 分支代码稳定后，再合并到主分支 master 上来。
 
-1.git stash apply恢复，恢复后，stash内容并不删除，你需要使用命令git stash drop来删除。
+常见团队模型：`master`（稳定发布）← `dev`（集成）← `feature/*`（特性）、`release/*`（发布准备）、`hotfix/*`（线上紧急修复）。
 
-2.另一种方式是使用git stash pop,恢复的同时把stash内容也删除了。
+---
 
-演示如下
+## 十、bug 分支
 
-八：多人协作。
+在开发中会经常碰到 bug 问题，有了 bug 就需要修复。在 Git 中分支是很强大的，**每个 bug 都可以通过一个临时分支来修复**，修复完成后合并分支，然后将临时分支删除掉。
 
-当你从远程库克隆时候，实际上Git自动把本地的master分支和远程的master分支对应起来了，并且远程库的默认名称是origin。
+比如在开发中接到一个 404 bug，可以创建一个 404 分支来修复它，但是当前的 dev 分支上的工作还没有提交。并不是不想提交，而是工作进行到一半，比如这个分支的 bug 要 2 天完成，而 issue-404 的 bug 需要 5 小时内完成。怎么办呢？
 
-要查看远程库的信息 使用 git remote
+还好，Git 提供了一个 **stash** 功能，可以把当前工作现场“隐藏起来”，等以后恢复现场后继续工作：
 
-要查看远程库的详细信息 使用 git remote –v
+```bash
+$ git stash
+Saved working directory and index state WIP on dev: 0c9f1d2 添加 test.txt 与 readme.txt 第四行
+```
 
-如下演示：
+此时工作区是干净的，可以放心切换分支。所以现在可以通过创建 `issue-404` 分支来修复 bug 了。
 
-一：推送分支：
+首先确定在哪个分支上修复 bug，比如现在是在主分支 master 上修复，于是在 master 分支上创建一个临时分支：
 
-推送分支就是把该分支上所有本地提交到远程库中，推送时，要指定本地分支，这样，Git就会把该分支推送到远程库对应的远程分支上：
+```bash
+git checkout master
+git checkout -b issue-404
+# 修复 bug，然后提交
+git add readme.txt
+git commit -m "修复 404 bug"
+```
 
-使用命令 git push origin master
+修复完成后，切换到 master 分支上，并完成合并，最后删除 `issue-404` 分支：
 
-比如我现在的github上的readme.txt代码如下：
+```bash
+git checkout master
+git merge --no-ff -m "合并 issue-404" issue-404
+git branch -d issue-404
+```
 
-本地的readme.txt代码如下：
+现在，回到 dev 分支上干活：
 
-现在我想把本地更新的readme.txt代码推送到远程库中，使用命令如下：
+```bash
+git checkout dev
+git status
+# nothing to commit, working tree clean
+```
 
-我们可以看到如上，推送成功，我们可以继续来截图github上的readme.txt内容 如下：
+工作区是干净的，那么工作现场去哪里了？使用 `git stash list` 查看：
 
-可以看到 推送成功了，如果我们现在要推送到其他分支，比如dev分支上，我们还是那个命令 git push origin dev
+```bash
+$ git stash list
+stash@{0}: WIP on dev: 0c9f1d2 添加 test.txt 与 readme.txt 第四行
+```
 
-那么一般情况下，那些分支要推送呢？
+工作现场还在，Git 把 stash 内容存在某个地方了，需要恢复一下，可以使用如下 2 个方法：
 
-master分支是主分支，因此要时刻与远程同步。
+1. `git stash apply` 恢复，恢复后 stash 内容**并不删除**，你需要使用命令 `git stash drop` 来删除。
+2. 另一种方式是使用 `git stash pop`，**恢复的同时把 stash 内容也删除了**。
 
-一些修复bug分支不需要推送到远程去，可以先合并到主分支上，然后把主分支master推送到远程去。
+```bash
+$ git stash pop
+On branch dev
+Changes not staged for commit:
+        modified:   readme.txt
+Dropped refs/stash@{0} (2a5f0f1c...)
+```
 
-二：抓取分支：
+其他 stash 常用命令：
 
-多人协作时，大家都会往master分支上推送各自的修改。现在我们可以模拟另外一个同事，可以在另一台电脑上（注意要把SSH key添加到github上）或者同一台电脑上另外一个目录克隆，新建一个目录名字叫testgit2
+```bash
+git stash show -p        # 查看某个 stash 的具体改动
+git stash apply stash@{1}# 恢复指定 stash
+git stash clear          # 清空所有 stash（不可恢复，谨慎）
+git stash branch <name>  # 基于 stash 创建分支（常用于恢复冲突）
+```
 
-但是我首先要把dev分支也要推送到远程去，如下
+---
 
-接着进入testgit2目录，进行克隆远程的库到本地来，如下：
+## 十一、多人协作
 
-现在目录下生成有如下所示：
+当你从远程库克隆时候，实际上 Git 自动把本地的 master 分支和远程的 master 分支对应起来了，并且远程库的默认名称是 **origin**。
 
-现在我们的小伙伴要在dev分支上做开发，就必须把远程的origin的dev分支到本地来，于是可以使用命令创建本地dev分支：git checkout –b dev origin/dev
+```bash
+git remote        # 查看远程库信息，输出：origin
+git remote -v     # 查看远程库的详细信息
+```
 
-现在小伙伴们就可以在dev分支上做开发了，开发完成后把dev分支推送到远程库时。
+输出示例：
 
-如下：
+```text
+origin  https://github.com/tugenhua0707/testgit.git (fetch)
+origin  https://github.com/tugenhua0707/testgit.git (push)
+```
 
-小伙伴们已经向origin/dev分支上推送了提交，而我在我的目录文件下也对同样的文件同个地方作了修改，也试图推送到远程库时，如下：
+### 11.1 推送分支
 
-由上面可知：推送失败，因为我的小伙伴最新提交的和我试图推送的有冲突，解决的办法也很简单，上面已经提示我们，先用git pull把最新的提交从origin/dev抓下来，然后在本地合并，解决冲突，再推送。
+推送分支就是把该分支上所有本地提交推送到远程库中。推送时**要指定本地分支**，这样 Git 就会把该分支推送到远程库对应的远程分支上：
 
-git pull也失败了，原因是没有指定本地dev分支与远程origin/dev分支的链接，根据提示，设置dev和origin/dev的链接：如下：
+```bash
+git push origin master
+```
 
-这回git pull成功，但是合并有冲突，需要手动解决，解决的方法和分支管理中的 解决冲突完全一样。解决后，提交，再push：
+例如 GitHub 上的 `readme.txt` 与本地的 `readme.txt` 不同步，想把本地更新的 `readme.txt` 推送到远程库：
 
-我们可以先来看看readme.txt内容了。
+```bash
+git add readme.txt
+git commit -m "更新 readme.txt"
+git push origin master
+```
 
-现在手动已经解决完了，我接在需要再提交，再push到远程库里面去。如下所示：
+推送成功后可以在 GitHub 页面上看到内容已同步。如果要推送到其他分支，比如 dev 分支，还是那个命令：
 
-因此：多人协作工作模式一般是这样的：
+```bash
+git push origin dev
+```
 
-首先，可以试图用git push origin branch-name推送自己的修改.
+那么一般情况下，哪些分支要推送呢？
 
-如果推送失败，则因为远程分支比你的本地更新早，需要先用git pull试图合并。
+- **master 分支是主分支，因此要时刻与远程同步。**
+- **一些修复 bug 的分支不需要推送到远程**，可以先合并到主分支上，然后把主分支 master 推送到远程去。
+- 特性分支（feature）是否推送，取决于是否需要他人协作或作为备份。
 
-如果合并有冲突，则需要解决冲突，并在本地提交。再用git push origin branch-name推送。
+### 11.2 抓取分支
+
+多人协作时，大家都会往 master 分支上推送各自的修改。现在可以模拟另外一个同事：在另一台电脑上（注意要把 SSH key 添加到 GitHub 上），或者同一台电脑上另外一个目录克隆，新建一个目录名字叫 `testgit2`。
+
+但首先要把 dev 分支也推送到远程去：
+
+```bash
+git push origin dev
+```
+
+接着进入 `testgit2` 目录，克隆远程的库到本地：
+
+```bash
+git clone https://github.com/tugenhua0707/testgit.git testgit2
+cd testgit2
+```
+
+此时 `git branch` 只能看到本地的 master。小伙伴要在 dev 分支上做开发，就必须把远程 origin 的 dev 分支取到本地来，于是使用命令创建本地 dev 分支：
+
+```bash
+git checkout -b dev origin/dev
+```
+
+（等价：`git switch -c dev --track origin/dev`；或 `git branch --track dev origin/dev`。）
+
+现在小伙伴们就可以在 dev 分支上做开发了，开发完成后把 dev 分支推送到远程库。
+
+小伙伴们已经向 `origin/dev` 分支上推送了提交，而我在我的目录下也对同样的文件同一个地方作了修改，也试图推送到远程库时：
+
+```text
+$ git push origin dev
+To https://github.com/tugenhua0707/testgit.git
+ ! [rejected]        dev -> dev (fetch first)
+error: failed to push some refs to 'https://github.com/tugenhua0707/testgit.git'
+hint: Updates were rejected because the remote contains work that you do
+hint: not have locally. ...
+```
+
+推送失败，因为小伙伴最新提交的和我试图推送的有冲突。解决的办法很简单，上面已经提示我们：**先用 `git pull` 把最新的提交从 `origin/dev` 抓下来，然后在本地合并，解决冲突，再推送。**
+
+`git pull` 也可能失败，原因是**没有指定本地 dev 分支与远程 `origin/dev` 分支的链接**：
+
+```text
+There is no tracking information for the current branch.
+Please specify which branch you want to merge with.
+```
+
+根据提示，设置 dev 和 `origin/dev` 的链接：
+
+```bash
+git branch --set-upstream-to=origin/dev dev
+# 或（较新版本）：git branch -u origin/dev dev
+```
+
+这回 `git pull` 成功，但是合并有冲突，需要手动解决。解决的方法和分支管理中的“解决冲突”完全一样：改文件 → `git add` → `git commit` → 再 `push`：
+
+```bash
+# 手动改完 readme.txt 后
+git add readme.txt
+git commit -m "解决与同事的冲突"
+git push origin dev
+```
+
+> 补充：`git pull` 本质是 `git fetch` + `git merge`。想先看清楚再合并，可以分两步：`git fetch origin` → `git log origin/dev` → `git merge origin/dev`。
+
+### 11.3 多人协作工作模式
+
+因此，多人协作工作模式一般是这样的：
+
+1. 首先，可以试图用 `git push origin branch-name` 推送自己的修改。
+2. 如果推送失败，则因为远程分支比你的本地更新，需要先用 `git pull` 试图合并。
+3. 如果合并有冲突，则需要解决冲突，并在本地提交；再用 `git push origin branch-name` 推送。
+
+---
+
+## 十二、常见问题与注意事项
+
+1. **`--` 不能省**：`git checkout -- file` 中的 `--` 很重要，否则会被当成切换分支。
+2. **不要在 master 上直接干活**：按分支策略，master 保持稳定；一切改动走特性分支。
+3. **`git reset --hard` 会丢弃工作区改动**：不可逆（除非靠 reflog 救提交），执行前先 `git status` 确认。
+4. **`git reset` 与 `git revert` 的区别**：`reset` 改写历史（移动指针），**不要对已推送到公共分支的提交使用**；`revert` 生成一个反向提交，历史保持线性可追溯，适合公共分支。
+5. **Fast-forward 合并会丢失分支信息**：需要保留分支痕迹时用 `git merge --no-ff -m "注释" branch`。
+6. **未提交就切换分支**：Git 会拒绝或带着改动切换，容易混乱。养成“切换前 `git status` 是干净的”或“先 `git stash`”的习惯。
+7. **二进制文件无法 diff**：Git 只能跟踪大小变化。想比较图片/文档需要专门的 diff 工具或 LFS。
+8. **不要把密码、令牌、密钥提交进仓库**。误提交后仅 `git rm` 不够，**历史里仍然存在**，需要重写历史并轮换密钥。
+9. **大文件**：单文件过大（平台一般限制 100MB 左右，**以各平台规则为准**）会被拒绝推送，需要 Git LFS 或清理历史。
+10. **换行符问题**：Windows 与 Linux 混用时建议配置 `core.autocrlf` / `.gitattributes`，避免整文件 diff。
+11. **SSH 私钥权限**：Linux 上 `~/.ssh/id_rsa` 权限必须是 600，否则 OpenSSH 会拒绝使用。
+12. **版本差异**：`git switch` / `git restore` 需 2.23+；`git branch -u`、部分克隆等也都是较新特性，**以具体版本为准**。
+
+---
+
+## 十三、小结
+
+- Git 是分布式版本控制系统，**四个区域**：工作区、暂存区、本地仓库、远程仓库；**两步提交**：`git add`（进暂存区）→ `git commit`（进分支）。
+- 回退靠 `git reset --hard HEAD^` / `HEAD~N` / 版本号；救回“回退掉的提交”靠 `git reflog`。
+- 撤销工作区改动：`git checkout -- file`（或 `git restore file`）；`--` 不能省。
+- 远程协作：`git remote add origin <url>` → `git push -u origin master`；反向用 `git clone`。
+- 分支是 Git 的灵魂：创建/切换/合并/删除都很轻量；冲突用 `<<<<<<< ======= >>>>>>>` 标记，手改后 `add` + `commit`。
+- 用 `--no-ff` 保留分支历史；用 `git stash` / `git stash pop` 临时保存工作现场。
+- 多人协作三步：**push → 失败则 pull → 解决冲突后再 push**。
+- 所有命令行为都与 Git 版本相关，**以具体版本为准**；不确定时先 `git <cmd> -h` 看帮助。
