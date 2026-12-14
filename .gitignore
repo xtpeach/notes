@@ -1,0 +1,29 @@
+# ===== IDE / 编辑器 =====
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# ===== 操作系统垃圾文件 =====
+.DS_Store
+Thumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+
+# ===== 临时 / 备份文件 =====
+*.tmp
+*.bak
+*.log
+_*tmp*
+__pycache__/
+*.pyc
+
+# ===== 本仓库约定：辅助脚本产生的临时文件 =====
+agent/_*.txt
+
+# ===== 其他常见但与笔记无关的内容（预防性） =====
+node_modules/
+dist/
+build/
+target/
