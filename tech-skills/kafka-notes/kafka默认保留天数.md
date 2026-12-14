@@ -226,3 +226,11 @@ bin/kafka-run-class.sh kafka.tools.GetOffsetShell \
 - 消息删除与消费行为无关，只由保留策略（时间/大小/位移、delete/compact）决定，清理粒度是日志段。
 - 生产环境常见做法是把大流量日志类 Topic 的保留时间缩短到 **3 天左右**以控制磁盘成本，但必须结合消息量、副本数、回放与补数需求测算；需要长期保存的数据应外落到数仓或对象存储，而不是无限拉长 Kafka 保留期。
 - 配置优先级：Topic 级 `retention.ms`/`retention.bytes` 覆盖 broker 级 `log.retention.*`；改动后注意生效时机与磁盘释放延迟。涉及具体默认值时，应以所使用 Kafka 版本的官方配置文档为准。
+
+## 相关笔记
+
+- [kafka基础架构](kafka%E5%9F%BA%E7%A1%80%E6%9E%B6%E6%9E%84.md)
+- [kafka定义](kafka%E5%AE%9A%E4%B9%89.md)
+- [kafka消息队列模式](kafka%E6%B6%88%E6%81%AF%E9%98%9F%E5%88%97%E6%A8%A1%E5%BC%8F.md)
+- [rocketmq 安装与部署](../rocketmq-notes/rocketmq%20%E5%AE%89%E8%A3%85%E4%B8%8E%E9%83%A8%E7%BD%B2.md)
+- [windows下rocketmq安装部署](../rocketmq-notes/windows%E4%B8%8Brocketmq%E5%AE%89%E8%A3%85%E9%83%A8%E7%BD%B2.md)

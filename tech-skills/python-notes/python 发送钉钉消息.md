@@ -432,3 +432,10 @@ python ding_signed.py "订单同步失败，请及时处理"
 - 判断成功要看响应体里的 `errcode == 0`，而不是 HTTP 状态码。
 - 加签流程：毫秒时间戳 → 拼 `timestamp\nsecret` → HMAC-SHA256 → Base64 → URL 编码 → 拼到 URL。
 - 生产使用请：token 走环境变量、加超时、做重试、聚合告警、限制频率、保护密钥不外泄。
+
+## 相关笔记
+
+- [python-linux 环境升级-2](python-linux%20%E7%8E%AF%E5%A2%83%E5%8D%87%E7%BA%A7-2.md)
+- [python-linux 环境升级](python-linux%20%E7%8E%AF%E5%A2%83%E5%8D%87%E7%BA%A7.md)
+- [python-linux 环境配置](python-linux%20%E7%8E%AF%E5%A2%83%E9%85%8D%E7%BD%AE.md)
+- [python-windows 环境配置](python-windows%20%E7%8E%AF%E5%A2%83%E9%85%8D%E7%BD%AE.md)

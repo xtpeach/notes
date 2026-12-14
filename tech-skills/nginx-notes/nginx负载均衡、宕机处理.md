@@ -309,3 +309,11 @@ access_log logs/host.access.log main;
 - 三个 `proxy_*_timeout` 决定了"多久算挂"，超时值必须结合业务真实响应时间设置，不能盲目设成 1 秒。
 - `proxy_next_upstream` 决定什么算失败、是否重试；重试必须考虑幂等性，并用 `proxy_next_upstream_tries` / `proxy_next_upstream_timeout` 收敛风险。
 - 可观测性是前提：在 `log_format` 中加入 `$upstream_addr`、`$upstream_status`、`$upstream_response_time`，绝大多数负载均衡问题都能在日志里直接定位。
+
+## 相关笔记
+
+- [nginx-https](nginx-https.md)
+- [nginx-linux安装配置](nginx-linux%E5%AE%89%E8%A3%85%E9%85%8D%E7%BD%AE.md)
+- [nginx-为什么选择 nginx](nginx-%E4%B8%BA%E4%BB%80%E4%B9%88%E9%80%89%E6%8B%A9%20nginx.md)
+- [nginx-介绍](nginx-%E4%BB%8B%E7%BB%8D.md)
+- [nginx-配置](nginx-%E9%85%8D%E7%BD%AE.md)

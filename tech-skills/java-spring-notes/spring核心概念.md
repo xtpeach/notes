@@ -323,3 +323,11 @@ SpringApplication.run(App.class, args)
 ## 十一、小结
 
 Spring IoC 容器的核心抽象浓缩为三个角色：**BeanDefinition** 是 Bean 的图纸（class、scope、lazyInit、initMethodName、destroyMethodName 等全部装配元数据）；**BeanDefinitionReader** 负责把 XML/注解/配置类翻译成图纸并注册进 Registry；**BeanFactory** 是按图纸生产 Bean 的工厂，管理实例化、注入、init/destroy 生命周期与单例缓存，ApplicationContext 是它的功能增强封装。启动主线「配置 → Reader → BeanDefinition → refresh → 实例化与注入 → 就绪」贯穿所有 Spring 与 Spring Boot 应用；理解了这条主线与三级缓存、BeanPostProcessor 两个支线，读 Spring 源码就有了地图。
+
+## 相关笔记
+
+- [https-mp.weixin.qq.com-s-krzj7hbrpkgw2h2ncdbyea](https-mp.weixin.qq.com-s-krzj7hbrpkgw2h2ncdbyea.md)
+- [jpa](jpa.md)
+- [spring-framework](spring-framework.md)
+- [spring-ioc](spring-ioc.md)
+- [jvm-远程监控](../java-notes/jvm-%E8%BF%9C%E7%A8%8B%E7%9B%91%E6%8E%A7.md)

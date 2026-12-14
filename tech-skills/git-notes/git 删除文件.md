@@ -378,3 +378,11 @@ git push origin --delete branch-name
 | 找回误删 | `git restore <file>` / `git checkout HEAD~1 -- <file>` |
 
 一句话：**`git rm` = 工作区删除 + 索引登记**；`--cached` 把它退化成“只登记不删文件”；`commit` 才写进历史，`push` 才同步到远程。理解了这四层，删除操作就不会再出意外。
+
+## 相关笔记
+
+- [git clone 失败](git%20clone%20%E5%A4%B1%E8%B4%A5.md)
+- [git 环境安装(linux)](git%20%E7%8E%AF%E5%A2%83%E5%AE%89%E8%A3%85%28linux%29.md)
+- [git使用教程](git%E4%BD%BF%E7%94%A8%E6%95%99%E7%A8%8B.md)
+- [git工作常用命令](git%E5%B7%A5%E4%BD%9C%E5%B8%B8%E7%94%A8%E5%91%BD%E4%BB%A4.md)
+- [git常用命令](git%E5%B8%B8%E7%94%A8%E5%91%BD%E4%BB%A4.md)

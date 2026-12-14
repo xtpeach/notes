@@ -247,3 +247,10 @@ Chrome、Edge、Opera 共享 Blink 内核，渲染与脚本行为高度一致；
 ## 11. 小结
 
 Chrome 的技术底座可以概括为三点：**Blink 负责渲染，V8 负责脚本执行，多进程 + 站点隔离负责安全与稳定**。日常开发中，DevTools 的 Network、Sources、Performance、Memory、Application 五个面板覆盖了绝大多数前端排障场景；命令行参数与 `chrome://` 内部页面则提供了更底层的控制与观测能力。掌握这两条主线，基本就能应对 Chrome 相关的各种调试与优化问题。
+
+## 相关笔记
+
+- [firefox](firefox.md)
+- [ie](ie.md)
+- [opera](opera.md)
+- [safari](safari.md)

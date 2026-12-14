@@ -348,3 +348,11 @@ Kafka 的基础架构可以归纳为"**一个日志、两个角色、三个扩�
 - **三个扩展维度**：分区数扩展吞吐与并行度，副本数扩展可靠性，消费者组扩展消费能力。
 
 理解了这三件事，Kafka 的绝大多数配置项（`replication-factor`、`min.insync.replicas`、`acks`、分配策略、提交方式）就都能归到"可靠性 / 吞吐 / 有序性"这张三角权衡图上定位。生产落地时，建议先用默认 3 副本 + `acks=all` + 手动提交位移 + 幂等消费打底，再根据监控数据逐步调优吞吐参数。
+
+## 相关笔记
+
+- [kafka定义](kafka%E5%AE%9A%E4%B9%89.md)
+- [kafka消息队列模式](kafka%E6%B6%88%E6%81%AF%E9%98%9F%E5%88%97%E6%A8%A1%E5%BC%8F.md)
+- [kafka默认保留天数](kafka%E9%BB%98%E8%AE%A4%E4%BF%9D%E7%95%99%E5%A4%A9%E6%95%B0.md)
+- [rocketmq 安装与部署](../rocketmq-notes/rocketmq%20%E5%AE%89%E8%A3%85%E4%B8%8E%E9%83%A8%E7%BD%B2.md)
+- [windows下rocketmq安装部署](../rocketmq-notes/windows%E4%B8%8Brocketmq%E5%AE%89%E8%A3%85%E9%83%A8%E7%BD%B2.md)

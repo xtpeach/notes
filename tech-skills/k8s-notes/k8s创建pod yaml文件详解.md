@@ -527,3 +527,11 @@ kubectl delete pod web04-pod
 - **生命周期**：`postStart`（启动后异步执行）、`preStop`（终止前同步执行，配合优雅停机）。
 - **存储相关**：`volumes` 声明卷，`volumeMounts` 挂到容器路径，`name` 必须对应。
 - 遇到不确定的字段，**以 `kubectl explain` 与目标集群版本文档为准**；本篇对原文注释中不准确之处已在「勘误」中标明。
+
+## 相关笔记
+
+- [java api 版本兼容](java%20api%20%E7%89%88%E6%9C%AC%E5%85%BC%E5%AE%B9.md)
+- [k8s使用本地镜像-不拉取远程镜像](k8s%E4%BD%BF%E7%94%A8%E6%9C%AC%E5%9C%B0%E9%95%9C%E5%83%8F-%E4%B8%8D%E6%8B%89%E5%8F%96%E8%BF%9C%E7%A8%8B%E9%95%9C%E5%83%8F.md)
+- [k8s安装命令](k8s%E5%AE%89%E8%A3%85%E5%91%BD%E4%BB%A4.md)
+- [k8s核心组件](k8s%E6%A0%B8%E5%BF%83%E7%BB%84%E4%BB%B6.md)
+- [k8s部署nginx自动更新域名及解除后端依赖](k8s%E9%83%A8%E7%BD%B2nginx%E8%87%AA%E5%8A%A8%E6%9B%B4%E6%96%B0%E5%9F%9F%E5%90%8D%E5%8F%8A%E8%A7%A3%E9%99%A4%E5%90%8E%E7%AB%AF%E4%BE%9D%E8%B5%96.md)

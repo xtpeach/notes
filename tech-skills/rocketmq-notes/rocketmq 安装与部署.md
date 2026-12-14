@@ -398,3 +398,11 @@ public class QuickStart {
 - Windows 的特有坑是 `runbroker.cmd` 中 `%CLASSPATH%` 需要补双引号；Linux 的特有坑是三份脚本（runserver/runbroker/tools）默认 JVM 参数过大，小内存机器必须先改 `-Xms/-Xmx`。
 - 高频运行期错误集中在**地址与路由**：`connect to <ip>:10909 failed` 优先查多网卡/网桥注册 IP 与 VIP 通道（`setVipChannelEnabled(false)`）；`No route info of this topic` 依次查 Broker→Name Server 注册、Producer→Name Server 连接、自动建 Topic 开关。
 - 生产部署要点：多 Name Server + Broker 主从、`brokerIP1` 指定对外 IP、关闭自动建 Topic 并手工管理主题、下线节点先用 `mqadmin wipeWritePerm` 摘除写权限再 `mqshutdown`。具体参数与脚本细节随版本演进变化，部署前以所用版本的官方文档为准。
+
+## 相关笔记
+
+- [windows下rocketmq安装部署](windows%E4%B8%8Brocketmq%E5%AE%89%E8%A3%85%E9%83%A8%E7%BD%B2.md)
+- [kafka基础架构](../kafka-notes/kafka%E5%9F%BA%E7%A1%80%E6%9E%B6%E6%9E%84.md)
+- [kafka定义](../kafka-notes/kafka%E5%AE%9A%E4%B9%89.md)
+- [kafka消息队列模式](../kafka-notes/kafka%E6%B6%88%E6%81%AF%E9%98%9F%E5%88%97%E6%A8%A1%E5%BC%8F.md)
+- [kafka默认保留天数](../kafka-notes/kafka%E9%BB%98%E8%AE%A4%E4%BF%9D%E7%95%99%E5%A4%A9%E6%95%B0.md)

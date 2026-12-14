@@ -715,3 +715,11 @@ min-slaves-max-lag 10      # 且从节点延迟不超过 10 秒
 4. **运维要点**：实验重来要清干净哨兵状态文件；注意 quorum 与多数派；防脑裂要配 `min-replicas-to-write`；集群多 key 操作需要 hash tag；生产必须设密码、绑内网、开持久化。
 
 （本文原始内容整理自 <https://www.bbsmax.com/A/ke5jRyMj5r/>，在其基础上补充了原理说明、输出字段解释、版本差异与常见问题。）
+
+## 相关笔记
+
+- [redis-redis 命令](redis-redis%20%E5%91%BD%E4%BB%A4.md)
+- [redis-redis 的 lua 脚本编程](redis-redis%20%E7%9A%84%20lua%20%E8%84%9A%E6%9C%AC%E7%BC%96%E7%A8%8B.md)
+- [redis-relumin](redis-relumin.md)
+- [redis-介绍](redis-%E4%BB%8B%E7%BB%8D.md)
+- [redis-使用 redis 构建 web 应用](redis-%E4%BD%BF%E7%94%A8%20redis%20%E6%9E%84%E5%BB%BA%20web%20%E5%BA%94%E7%94%A8.md)

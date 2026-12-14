@@ -369,3 +369,11 @@ public class Demo {
 ## 八、小结
 
 Linux 下手动安装 RabbitMQ 的主线是两件事：**先 Erlang 后 RabbitMQ**——Erlang 走"装依赖 → wget 源码 → configure --prefix → make install → 配 PATH → erl 验证（halt(). 退出）"的编译流程；RabbitMQ 走"下载 generic-unix 的 tar.xz → xz/tar 两级解压 → 移动改名 → 配 PATH → mkdir /etc/rabbitmq"的免安装流程。装完后掌握三组命令就够日常使用：服务管理（`rabbitmq-server -detached` / `rabbitmqctl stop` / `rabbitmqctl status`）、插件管理（`rabbitmq-plugins enable rabbitmq_management`）、用户管理（`add_user` / `set_permissions` / `set_user_tags` / `delete_user`）。牢记三个易错点：Erlang 版本要匹配、guest 只能本机登录、5672 与 15672 端口职责不同。生产环境再补上持久化、确认机制、强密码与防火墙收敛，即可放心投入使用。
+
+## 相关笔记
+
+- [kafka基础架构](../kafka-notes/kafka%E5%9F%BA%E7%A1%80%E6%9E%B6%E6%9E%84.md)
+- [kafka定义](../kafka-notes/kafka%E5%AE%9A%E4%B9%89.md)
+- [kafka消息队列模式](../kafka-notes/kafka%E6%B6%88%E6%81%AF%E9%98%9F%E5%88%97%E6%A8%A1%E5%BC%8F.md)
+- [kafka默认保留天数](../kafka-notes/kafka%E9%BB%98%E8%AE%A4%E4%BF%9D%E7%95%99%E5%A4%A9%E6%95%B0.md)
+- [rocketmq 安装与部署](../rocketmq-notes/rocketmq%20%E5%AE%89%E8%A3%85%E4%B8%8E%E9%83%A8%E7%BD%B2.md)

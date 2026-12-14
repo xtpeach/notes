@@ -179,3 +179,10 @@ IE 时代的性能经验今天仍在低配终端上有效：
 ## 七、小结
 
 IE 的技术主线是 **Trident 内核 + 文档模式兼容体系**：渲染与脚本行为由 `document.documentMode` 一锤定音，兼容性问题的排查起点永远是「先看当前文档模式，再谈 CSS/JS 补丁」。F12 工具按 IE 11 的新面板体系使用（DOM 资源管理器/控制台/调试程序/网络/仿真），老版本 IE 则靠 `debugger;` 语句与禁用脚本调试开关兜底。代码层面的高频坑集中在 `attachEvent`、ActiveX AJAX、激进缓存、`console` 未定义与 ES6 白屏，条件注释与特性检测是主要的历史应对手段。IE 11 已停止支持，存量内网统一走 Edge IE mode 过渡；新项目不设 IE 兼容目标，但运维侧仍需掌握以上知识以支撑遗留系统。
+
+## 相关笔记
+
+- [chrome](chrome.md)
+- [firefox](firefox.md)
+- [opera](opera.md)
+- [safari](safari.md)

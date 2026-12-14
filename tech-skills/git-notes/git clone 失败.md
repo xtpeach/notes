@@ -335,3 +335,11 @@ GIT_TRACE=1 git ls-remote --symref https://host/group/target.git HEAD
 - 精准定位靠 **`git ls-remote` + `GIT_TRACE_CURL`**，先分清是“连不上”还是“传不完”。
 - 代理、证书、凭据、磁盘、路径长度是五大高频根因，按报错原文对症处理即可。
 - 一切参数与行为都与 Git 版本相关，**以具体版本为准**，不要照抄旧博客里的“偏方”。
+
+## 相关笔记
+
+- [git 删除文件](git%20%E5%88%A0%E9%99%A4%E6%96%87%E4%BB%B6.md)
+- [git 环境安装(linux)](git%20%E7%8E%AF%E5%A2%83%E5%AE%89%E8%A3%85%28linux%29.md)
+- [git使用教程](git%E4%BD%BF%E7%94%A8%E6%95%99%E7%A8%8B.md)
+- [git工作常用命令](git%E5%B7%A5%E4%BD%9C%E5%B8%B8%E7%94%A8%E5%91%BD%E4%BB%A4.md)
+- [git常用命令](git%E5%B8%B8%E7%94%A8%E5%91%BD%E4%BB%A4.md)

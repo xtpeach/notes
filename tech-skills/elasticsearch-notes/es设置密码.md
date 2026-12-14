@@ -269,3 +269,11 @@ curl -X POST "http://localhost:9200/_security/user/app_user" \
 ## 七、小结
 
 给 ES 设置密码的本质是启用 X-Pack Security：7.x 需要手工在 `elasticsearch.yml` 里打开 `xpack.security.enabled: true`，重启后用 `bin/elasticsearch-setup-passwords` 初始化内置用户密码，之后用 `curl -u user:pass` 或 REST API 管理；8.x 则默认开启，用 `bin/elasticsearch-reset-password` 重置。生产环境还必须配合 transport TLS、HTTPS、角色最小权限和防火墙白名单——认证只是安全体系的一环，不应单独依赖。
+
+## 相关笔记
+
+- [elasticsearch 环境安装(linux)](elasticsearch%20%E7%8E%AF%E5%A2%83%E5%AE%89%E8%A3%85%28linux%29.md)
+- [es对比关系型数据库](es%E5%AF%B9%E6%AF%94%E5%85%B3%E7%B3%BB%E5%9E%8B%E6%95%B0%E6%8D%AE%E5%BA%93.md)
+- [启动报错](%E5%90%AF%E5%8A%A8%E6%8A%A5%E9%94%99.md)
+- [mongodb-介绍](../web-service-notes/mongodb-%E4%BB%8B%E7%BB%8D.md)
+- [mongodb-安装](../web-service-notes/mongodb-%E5%AE%89%E8%A3%85.md)

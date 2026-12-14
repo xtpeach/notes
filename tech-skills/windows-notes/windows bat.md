@@ -841,3 +841,10 @@ echo 已生成 list.txt
 再加上 `call`/`start` 的程序调用、`choice` 的交互、`assoc`/`ftype` 的文件关联，就足以覆盖绝大多数日常自动化需求。写复杂脚本时最重要的一条经验是：**先想清楚变量展开时机（`%` 还是 `!`），再考虑路径和空格**，这两类问题占了批处理 bug 的大半。
 
 更复杂的任务（正则、对象、异常、JSON/XML 处理）建议直接转向 PowerShell，批处理只做它擅长的「胶水」工作。
+
+## 相关笔记
+
+- [win10设置共享文件夹](win10%E8%AE%BE%E7%BD%AE%E5%85%B1%E4%BA%AB%E6%96%87%E4%BB%B6%E5%A4%B9.md)
+- [windows-hotkey(热键)](windows-hotkey%28%E7%83%AD%E9%94%AE%29.md)
+- [修改文件名bat](%E4%BF%AE%E6%94%B9%E6%96%87%E4%BB%B6%E5%90%8Dbat.md)
+- [合并文件bat](%E5%90%88%E5%B9%B6%E6%96%87%E4%BB%B6bat.md)

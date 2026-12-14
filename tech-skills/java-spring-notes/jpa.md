@@ -601,3 +601,11 @@ javax.persistence.GeneratedValue → jakarta.persistence.GeneratedValue
   - 跨库可移植且不能依赖序列/自增 → `TABLE`。
 - **三个必须记住的坑**：`increment` 不能用于集群；`IDENTITY` 类策略会禁用批量插入；`allocationSize` 必须与序列 `INCREMENT BY` 一致。
 - **版本敏感**：Hibernate 6 起 `@GenericGenerator` 已 deprecated，部分策略行为有变；包名从 `javax.persistence` 迁移到 `jakarta.persistence`。**一切以具体版本为准。**
+
+## 相关笔记
+
+- [https-mp.weixin.qq.com-s-krzj7hbrpkgw2h2ncdbyea](https-mp.weixin.qq.com-s-krzj7hbrpkgw2h2ncdbyea.md)
+- [spring-framework](spring-framework.md)
+- [spring-ioc](spring-ioc.md)
+- [spring核心概念](spring%E6%A0%B8%E5%BF%83%E6%A6%82%E5%BF%B5.md)
+- [jvm-远程监控](../java-notes/jvm-%E8%BF%9C%E7%A8%8B%E7%9B%91%E6%8E%A7.md)

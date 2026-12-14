@@ -205,3 +205,11 @@ VisualVM 曾经是 JDK 自带工具（位于 `JAVA_HOME/bin/jvisualvm`），但�
 安装 Visual GC 插件的完整链路是：**确认 VisualVM 版本 → 从 https://visualvm.github.io/ 的 Plugins 页面找到匹配版本的更新中心地址 → 打开「工具 → 插件」，在「设置」中把 URL 改为该地址 → 「可用插件」列表刷新后勾选 Visual GC 安装 → 重启 VisualVM，出现 Visual GC 标签页**。
 
 核心原理只有一条：**插件与主程序版本严格对应**，地址错了就什么都装不上。装好之后，Visual GC 用来观察各分区的锯齿／单调趋势，配合 Heap Dump 做对象级定位，是 Java 内存问题排查里性价比最高的组合。
+
+## 相关笔记
+
+- [gradle 下载](gradle%20%E4%B8%8B%E8%BD%BD.md)
+- [gradle环境变量配置](gradle%E7%8E%AF%E5%A2%83%E5%8F%98%E9%87%8F%E9%85%8D%E7%BD%AE.md)
+- [intellij idea-快捷键](intellij%20idea-%E5%BF%AB%E6%8D%B7%E9%94%AE.md)
+- [intellij idea-简介](intellij%20idea-%E7%AE%80%E4%BB%8B.md)
+- [java-jvm 内存模型](java-jvm%20%E5%86%85%E5%AD%98%E6%A8%A1%E5%9E%8B.md)

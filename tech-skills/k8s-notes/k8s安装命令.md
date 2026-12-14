@@ -539,3 +539,11 @@ watch kubectl get pods -l app=nginx
 - 排错三板斧：`kubectl get pods -A`、`kubectl describe pod <name>`（看 Events）、`kubectl logs <pod> --previous`。
 - 日常操作：`get` / `describe` / `logs` / `exec` / `watch` 五类命令覆盖了绝大多数排查场景。
 - **版本敏感内容（yum 源地址、脚本路径、kubeadm 参数、端口范围）一律以目标版本的官方文档为准。**
+
+## 相关笔记
+
+- [java api 版本兼容](java%20api%20%E7%89%88%E6%9C%AC%E5%85%BC%E5%AE%B9.md)
+- [k8s使用本地镜像-不拉取远程镜像](k8s%E4%BD%BF%E7%94%A8%E6%9C%AC%E5%9C%B0%E9%95%9C%E5%83%8F-%E4%B8%8D%E6%8B%89%E5%8F%96%E8%BF%9C%E7%A8%8B%E9%95%9C%E5%83%8F.md)
+- [k8s创建pod yaml文件详解](k8s%E5%88%9B%E5%BB%BApod%20yaml%E6%96%87%E4%BB%B6%E8%AF%A6%E8%A7%A3.md)
+- [k8s核心组件](k8s%E6%A0%B8%E5%BF%83%E7%BB%84%E4%BB%B6.md)
+- [k8s部署nginx自动更新域名及解除后端依赖](k8s%E9%83%A8%E7%BD%B2nginx%E8%87%AA%E5%8A%A8%E6%9B%B4%E6%96%B0%E5%9F%9F%E5%90%8D%E5%8F%8A%E8%A7%A3%E9%99%A4%E5%90%8E%E7%AB%AF%E4%BE%9D%E8%B5%96.md)

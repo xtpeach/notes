@@ -361,3 +361,11 @@ gradle -g /tmp/gradle-home build
 ## 十四、小结
 
 Gradle 环境变量配置就三件事：**`GRADLE_HOME` 指向解压根目录**、**`GRADLE_USER_HOME` 指向缓存仓库目录**、**把 `bin` 目录加入 `Path`**。Windows 用图形界面或 PowerShell 设置后记得重开终端；Linux/macOS 把 `export PATH=$PATH:/opt/gradle/gradle-5.2.1/bin` 写入 `~/.bashrc`/`~/.zshrc` 并 `source`。配好后用 `gradle -v` 验证，再配合项目内 Wrapper 保证团队版本一致。
+
+## 相关笔记
+
+- [gradle 下载](gradle%20%E4%B8%8B%E8%BD%BD.md)
+- [intellij idea-快捷键](intellij%20idea-%E5%BF%AB%E6%8D%B7%E9%94%AE.md)
+- [intellij idea-简介](intellij%20idea-%E7%AE%80%E4%BB%8B.md)
+- [java-jvm 内存模型](java-jvm%20%E5%86%85%E5%AD%98%E6%A8%A1%E5%9E%8B.md)
+- [java-oracle](java-oracle.md)

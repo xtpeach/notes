@@ -401,3 +401,11 @@ docker cp web:/etc/nginx/nginx.conf ./nginx.conf.bak
 - 架构上 CLI → dockerd → containerd → runc 分层协作，容器由 runc 按 OCI 规范真正创建。
 - 持久化用 **Volume（推荐）/ Bind Mount / tmpfs**；多容器互通用**自定义桥接网络 + 容器名 DNS**，不要用 `--link`。
 - 实战中记住三件事：**主进程退出即容器退出**、**数据不放卷就会丢**、**生产配置必须固定 tag 并限制资源**。
+
+## 相关笔记
+
+- [docker run转 docker-compose](docker%20run%E8%BD%AC%20docker-compose.md)
+- [docker 安装(linux)](docker%20%E5%AE%89%E8%A3%85%28linux%29.md)
+- [docker 执行容器内命令](docker%20%E6%89%A7%E8%A1%8C%E5%AE%B9%E5%99%A8%E5%86%85%E5%91%BD%E4%BB%A4.md)
+- [docker 装 sonar](docker%20%E8%A3%85%20sonar.md)
+- [docker-compose 安装](docker-compose%20%E5%AE%89%E8%A3%85.md)

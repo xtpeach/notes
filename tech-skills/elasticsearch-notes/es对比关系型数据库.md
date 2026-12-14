@@ -192,3 +192,11 @@ ES 是 schema-on-read 倾向：mapping 可以由 ES 根据首条文档自动推�
 ## 九、小结
 
 对应关系可以速记为：**库≈索引集合、表≈索引、行≈文档、列≈字段、表结构≈mapping、SQL≈Query DSL**，但 ES 的 index 是数据容器而非加速结构，其索引机制是倒排索引而非 B+ 树。设计时要用「面向查询建模」的思路——先想清楚要按什么条件搜、按什么维度聚合、要不要排序，再决定字段类型、是否冗余、如何分片。记住两者的分工：关系库保证数据的正确性与权威性，ES 保证检索与分析的效率，二者互补而非替代。
+
+## 相关笔记
+
+- [elasticsearch 环境安装(linux)](elasticsearch%20%E7%8E%AF%E5%A2%83%E5%AE%89%E8%A3%85%28linux%29.md)
+- [es设置密码](es%E8%AE%BE%E7%BD%AE%E5%AF%86%E7%A0%81.md)
+- [启动报错](%E5%90%AF%E5%8A%A8%E6%8A%A5%E9%94%99.md)
+- [mongodb-介绍](../web-service-notes/mongodb-%E4%BB%8B%E7%BB%8D.md)
+- [mongodb-安装](../web-service-notes/mongodb-%E5%AE%89%E8%A3%85.md)

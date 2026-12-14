@@ -390,3 +390,11 @@ git stash list           # 有没有遗留的 stash
 | 同步远程分支信息 | `git fetch origin`（`--prune` 顺带清理） |
 
 一句话总结：**`git branch` 让你看清分支、`git clone` 把仓库拿下来、`git checkout -b tianjin origin/tianjin` 让你在远程分支上开工并自动建立上下游关系**。三条命令背后的关键概念是“远程跟踪分支”和“上游关系”，把这两点理清，日常协作中绝大多数“推不上去 / 拉不下来”的问题都能定位。所有参数与自动行为都与 Git 版本相关，**以具体版本为准**，不确定时用 `git <cmd> -h` 查帮助。
+
+## 相关笔记
+
+- [git clone 失败](git%20clone%20%E5%A4%B1%E8%B4%A5.md)
+- [git 删除文件](git%20%E5%88%A0%E9%99%A4%E6%96%87%E4%BB%B6.md)
+- [git 环境安装(linux)](git%20%E7%8E%AF%E5%A2%83%E5%AE%89%E8%A3%85%28linux%29.md)
+- [git使用教程](git%E4%BD%BF%E7%94%A8%E6%95%99%E7%A8%8B.md)
+- [git常用命令](git%E5%B8%B8%E7%94%A8%E5%91%BD%E4%BB%A4.md)

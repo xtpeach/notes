@@ -267,3 +267,11 @@ mysql -u root -p < init.sql
 - 用 `SHOW CREATE DATABASE` / `SHOW CREATE TABLE` 确认实际生效配置，用 4 字节字符（emoji）做插入验证；
 - 库名建议全小写、避免保留字；`DROP DATABASE` 前先备份；
 - 字符集、排序规则名称与默认值随版本变化（`utf8` 在 8.0 已是 `utf8mb3` 别名并弃用），**落地前以具体版本为准**。
+
+## 相关笔记
+
+- [mysql-创建用户](mysql-%E5%88%9B%E5%BB%BA%E7%94%A8%E6%88%B7.md)
+- [mysql-备份](mysql-%E5%A4%87%E4%BB%BD.md)
+- [mysql-密码过期](mysql-%E5%AF%86%E7%A0%81%E8%BF%87%E6%9C%9F.md)
+- [数据库引擎](%E6%95%B0%E6%8D%AE%E5%BA%93%E5%BC%95%E6%93%8E.md)
+- [redis-redis 命令](../redis-notes/redis-redis%20%E5%91%BD%E4%BB%A4.md)

@@ -568,3 +568,11 @@ git push origin --delete feature-login
 | 远程 | `git remote -v` / `git remote add` / `git fetch` / `git pull` / `git push` |
 
 一句话：**先用 `status` / `diff` / `log` 看清楚，再用 `add` / `commit` 落库；撤销分清“改写历史（reset/rebase）”与“追加反向提交（revert）”；远程操作先 `fetch` 看再 `merge`，公共分支绝不强推**。所有参数随版本演进，**以具体版本为准**，随时用 `git <命令> -h` 核对。
+
+## 相关笔记
+
+- [git clone 失败](git%20clone%20%E5%A4%B1%E8%B4%A5.md)
+- [git 删除文件](git%20%E5%88%A0%E9%99%A4%E6%96%87%E4%BB%B6.md)
+- [git 环境安装(linux)](git%20%E7%8E%AF%E5%A2%83%E5%AE%89%E8%A3%85%28linux%29.md)
+- [git使用教程](git%E4%BD%BF%E7%94%A8%E6%95%99%E7%A8%8B.md)
+- [git工作常用命令](git%E5%B7%A5%E4%BD%9C%E5%B8%B8%E7%94%A8%E5%91%BD%E4%BB%A4.md)

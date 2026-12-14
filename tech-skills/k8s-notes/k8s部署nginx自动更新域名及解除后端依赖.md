@@ -286,3 +286,11 @@ curl -i http://<nginx-svc>/api/a/b/c
 - **坑 2**：使用变量后 nginx **不再自动做 location 前缀替换**，必须自己 `rewrite ^/api/(.*)$ /$1 break;`，否则路径丢失、访问 404。
 - **工程建议**：`resolver` 优先写 CoreDNS 的 **ClusterIP**；配置用 ConfigMap 管理并明确 reload 策略；改动后用 `curl` + 后端日志验证实际转发路径；规模较大时优先考虑 Ingress Controller 替代自建 nginx。
 - nginx 的 URI 处理细节在不同版本下有差异，**具体行为以实际使用的 nginx 版本为准，务必实测验证**。
+
+## 相关笔记
+
+- [java api 版本兼容](java%20api%20%E7%89%88%E6%9C%AC%E5%85%BC%E5%AE%B9.md)
+- [k8s使用本地镜像-不拉取远程镜像](k8s%E4%BD%BF%E7%94%A8%E6%9C%AC%E5%9C%B0%E9%95%9C%E5%83%8F-%E4%B8%8D%E6%8B%89%E5%8F%96%E8%BF%9C%E7%A8%8B%E9%95%9C%E5%83%8F.md)
+- [k8s创建pod yaml文件详解](k8s%E5%88%9B%E5%BB%BApod%20yaml%E6%96%87%E4%BB%B6%E8%AF%A6%E8%A7%A3.md)
+- [k8s安装命令](k8s%E5%AE%89%E8%A3%85%E5%91%BD%E4%BB%A4.md)
+- [k8s核心组件](k8s%E6%A0%B8%E5%BF%83%E7%BB%84%E4%BB%B6.md)

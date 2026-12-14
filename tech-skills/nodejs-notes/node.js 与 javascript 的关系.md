@@ -299,3 +299,10 @@ for (let i = 0; i < 100; i++) {
 - 语法与语言特性在两端通用；DOM/BOM 是浏览器的能力，`fs`/`http`/`process` 是 Node.js 的能力。
 - Node.js 的高性能来自 libuv 事件循环与异步 I/O，代价是「主线程不能被阻塞」这条铁律。
 - 实践建议：用 LTS 版本、优先 async/await、避免同步阻塞 API、做 CPU 密集任务时考虑 worker 或子进程，跨端代码注意宿主差异。
+
+## 相关笔记
+
+- [chrome v8引擎介绍](chrome%20v8%E5%BC%95%E6%93%8E%E4%BB%8B%E7%BB%8D.md)
+- [node.js-npm install](node.js-npm%20install.md)
+- [node.js-windows安装](node.js-windows%E5%AE%89%E8%A3%85.md)
+- [node.js-环境配置](node.js-%E7%8E%AF%E5%A2%83%E9%85%8D%E7%BD%AE.md)

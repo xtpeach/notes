@@ -386,3 +386,11 @@ kubectl scale deployment/myapp --replicas=3 -n pro
 - 它是声明式、可逆、优雅的操作，不产生孤儿 Pod，也不丢失配置与历史版本；比删除 Deployment 更适合「临时停服/冷重启/让出资源」的场景。
 - 原文命令里的 `-n pro` 指定命名空间、`"$RESOURCE_NAME"` 支持脚本批量、`--timeout=360s` 给足优雅退出时间；建议显式写出资源类型以避免歧义。
 - 遇到「清不干净」先查 HPA 与其他控制器；遇到「清得太慢」查优雅退出与信号处理；遇到「流量报错」给摘流留缓冲。
+
+## 相关笔记
+
+- [java api 版本兼容](java%20api%20%E7%89%88%E6%9C%AC%E5%85%BC%E5%AE%B9.md)
+- [k8s使用本地镜像-不拉取远程镜像](k8s%E4%BD%BF%E7%94%A8%E6%9C%AC%E5%9C%B0%E9%95%9C%E5%83%8F-%E4%B8%8D%E6%8B%89%E5%8F%96%E8%BF%9C%E7%A8%8B%E9%95%9C%E5%83%8F.md)
+- [k8s创建pod yaml文件详解](k8s%E5%88%9B%E5%BB%BApod%20yaml%E6%96%87%E4%BB%B6%E8%AF%A6%E8%A7%A3.md)
+- [k8s安装命令](k8s%E5%AE%89%E8%A3%85%E5%91%BD%E4%BB%A4.md)
+- [k8s核心组件](k8s%E6%A0%B8%E5%BF%83%E7%BB%84%E4%BB%B6.md)

@@ -393,3 +393,11 @@ fi
 版权声明：本文为CSDN博主「wanwanmom」的原创文章，遵循 CC 4.0 BY-SA 版权协议，转载请附上原文出处链接及本声明。
 
 原文链接：https://blog.csdn.net/wanwanmom/article/details/80018882
+
+## 相关笔记
+
+- [linux-jdk 安装](linux-jdk%20%E5%AE%89%E8%A3%85.md)
+- [linux-nginx安装](linux-nginx%E5%AE%89%E8%A3%85.md)
+- [linux-redis安装和部署](linux-redis%E5%AE%89%E8%A3%85%E5%92%8C%E9%83%A8%E7%BD%B2.md)
+- [linux-svn 安装启动](linux-svn%20%E5%AE%89%E8%A3%85%E5%90%AF%E5%8A%A8.md)
+- [linux-yum离线包](linux-yum%E7%A6%BB%E7%BA%BF%E5%8C%85.md)

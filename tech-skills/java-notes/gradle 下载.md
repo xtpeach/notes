@@ -367,3 +367,11 @@ gradle hello
 ## 十四、小结
 
 Gradle 的获取方式有三条主线：官网 `https://gradle.org/releases/` 手动下载解压（最通用、版本最全）、包管理器安装（最省事）、项目内 Wrapper（团队协作最佳实践）。手工安装时优先选 `-bin.zip`，解压到不含空格与中文的路径，校验 SHA-256 后用 `gradle -v` 验证；正式项目一律用 `./gradlew` 保证「一个项目一个 Gradle 版本」，从而让本地与 CI 的构建结果保持一致。
+
+## 相关笔记
+
+- [gradle环境变量配置](gradle%E7%8E%AF%E5%A2%83%E5%8F%98%E9%87%8F%E9%85%8D%E7%BD%AE.md)
+- [intellij idea-快捷键](intellij%20idea-%E5%BF%AB%E6%8D%B7%E9%94%AE.md)
+- [intellij idea-简介](intellij%20idea-%E7%AE%80%E4%BB%8B.md)
+- [java-jvm 内存模型](java-jvm%20%E5%86%85%E5%AD%98%E6%A8%A1%E5%9E%8B.md)
+- [java-oracle](java-oracle.md)

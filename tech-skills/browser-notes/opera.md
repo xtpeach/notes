@@ -167,3 +167,10 @@ Opera Mini（含早期「欧朋」手机版）的设计目标是 2G/低配功能
 ## 八、小结
 
 Opera 的关键词是「自研 Presto → 拥抱 Chromium」：12.x 及以前是自研 Presto/Carakan 的极客浏览器（`window.opera`、`-o-` 前缀、Dragonfly 是它的时代印记），2013 年起全面切换为 Blink + V8，前端行为与 Chrome 对齐，调试直接用同一套 F12 DevTools 与 CDP 远程调试。现代 Opera 排障的要点是先排除内置广告拦截、省流量与 VPN 对请求链路的干扰，再按 Chromium 通用方法处理；维护存量时留意 12.x 经典版与 Opera Mini 服务端转码这两条特殊链路即可。
+
+## 相关笔记
+
+- [chrome](chrome.md)
+- [firefox](firefox.md)
+- [ie](ie.md)
+- [safari](safari.md)

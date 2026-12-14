@@ -577,3 +577,11 @@ df -h /boot
 - **判断特性是否可用**：查编译配置 + 查运行时接口，不要只看版本号。
 - **升级内核**：优先用发行版内核包；保留旧内核以便回滚；注意 `/boot` 空间、DKMS 模块重编译、GRUB 默认项设置。生产环境跨大版本升级需充分验证。
 - 容器共享宿主机内核，容器内 `uname -r` 反映的是宿主机。
+
+## 相关笔记
+
+- [curl 安装](curl%20%E5%AE%89%E8%A3%85.md)
+- [linux-jdk 安装](linux-jdk%20%E5%AE%89%E8%A3%85.md)
+- [linux-nginx安装](linux-nginx%E5%AE%89%E8%A3%85.md)
+- [linux-redis安装和部署](linux-redis%E5%AE%89%E8%A3%85%E5%92%8C%E9%83%A8%E7%BD%B2.md)
+- [linux-svn 安装启动](linux-svn%20%E5%AE%89%E8%A3%85%E5%90%AF%E5%8A%A8.md)

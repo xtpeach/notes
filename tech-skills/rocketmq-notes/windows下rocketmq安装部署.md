@@ -244,3 +244,11 @@ consumer.start();
 ## 七、小结
 
 在 Windows 上部署 RocketMQ 的主线可以压缩成四步：装 JDK → 配 `ROCKETMQ_HOME` → `start mqnamesrv.cmd` → `start mqbroker.cmd -n 127.0.0.1:9876 autoCreateTopicEnable=true`。记住四个要点：先 NameServer 后 Broker、日志窗口不能关、CLASSPATH 加引号可解大部分启动报错、用 tools.cmd 内置示例或控制台验证链路。再配一个 rocketmq-console 控制台，一个可用的本地开发环境就齐了；后续如需顺序消息、事务消息等进阶特性，在此环境上即可直接演练。
+
+## 相关笔记
+
+- [rocketmq 安装与部署](rocketmq%20%E5%AE%89%E8%A3%85%E4%B8%8E%E9%83%A8%E7%BD%B2.md)
+- [kafka基础架构](../kafka-notes/kafka%E5%9F%BA%E7%A1%80%E6%9E%B6%E6%9E%84.md)
+- [kafka定义](../kafka-notes/kafka%E5%AE%9A%E4%B9%89.md)
+- [kafka消息队列模式](../kafka-notes/kafka%E6%B6%88%E6%81%AF%E9%98%9F%E5%88%97%E6%A8%A1%E5%BC%8F.md)
+- [kafka默认保留天数](../kafka-notes/kafka%E9%BB%98%E8%AE%A4%E4%BF%9D%E7%95%99%E5%A4%A9%E6%95%B0.md)

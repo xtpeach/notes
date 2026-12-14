@@ -236,3 +236,10 @@ Win10 共享文件夹的本质是「**身份验证 + 两层权限取交集**」�
 排错时记住一句话：**能连上但打不开 → 查 NTFS 权限；连都连不上 → 查网络、防火墙、服务与共享名**。此外 IPv4 地址会变，做长期共享建议绑定静态 IP。
 
 > 参考来源：<https://jingyan.baidu.com/article/90895e0f3a14d664ed6b0b74.html>
+
+## 相关笔记
+
+- [windows bat](windows%20bat.md)
+- [windows-hotkey(热键)](windows-hotkey%28%E7%83%AD%E9%94%AE%29.md)
+- [修改文件名bat](%E4%BF%AE%E6%94%B9%E6%96%87%E4%BB%B6%E5%90%8Dbat.md)
+- [合并文件bat](%E5%90%88%E5%B9%B6%E6%96%87%E4%BB%B6bat.md)

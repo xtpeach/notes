@@ -259,3 +259,11 @@ WHERE hypertable_name = 'mon_warn_log_his';
 ## 七、小结
 
 TimescaleDB 时序历史表的维护是一条「写入 → 压缩 → 保留期删除」的生命周期管道：压缩用 `timescaledb.compress` + segment by/order by 把旧 chunk 列式存储，`drop_chunks(INTERVAL '5 days', '表名')` 按 chunk 粒度整块删除过期数据，效率与数据量无关且不产生膨胀。涉及时间边界时必须统一服务器时区，动手前用 `timescaledb_information.chunks` 预演删除范围，再用 pg_cron 或内置保留策略固化为每日任务。TimescaleDB 各版本的接口签名与默认行为差异较大，所有具体参数以所用版本文档为准。
+
+## 相关笔记
+
+- [locale-lc_ctype](locale-lc_ctype.md)
+- [修改字段长度](%E4%BF%AE%E6%94%B9%E5%AD%97%E6%AE%B5%E9%95%BF%E5%BA%A6.md)
+- [修改最大连接数](%E4%BF%AE%E6%94%B9%E6%9C%80%E5%A4%A7%E8%BF%9E%E6%8E%A5%E6%95%B0.md)
+- [外表修改](%E5%A4%96%E8%A1%A8%E4%BF%AE%E6%94%B9.md)
+- [常用命令](%E5%B8%B8%E7%94%A8%E5%91%BD%E4%BB%A4.md)

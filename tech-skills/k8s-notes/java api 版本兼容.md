@@ -226,3 +226,11 @@ kubectl api-resources --api-group=networking.k8s.io -o wide
 - 官方 Java 客户端的模型类由特定版本规范生成，**客户端版本与集群版本不是一一对应**，一个客户端版本一般覆盖相邻若干集群版本，权威对照表见 <https://github.com/kubernetes-client/java/wiki/2.-Versioning-and-Compatibility>。
 - 实践上：**先查 `kubectl api-versions` 确认集群支持什么，再选对应的 `XxxApi` 类与模型类，最后用 `ApiException` 的状态码与响应体定位问题**；升级集群或升级依赖前，务必在测试环境做一次全链路回归。
 - 版本敏感内容（方法签名、依赖坐标、API 移除清单）一律以具体版本为准，不要照抄旧笔记。
+
+## 相关笔记
+
+- [k8s使用本地镜像-不拉取远程镜像](k8s%E4%BD%BF%E7%94%A8%E6%9C%AC%E5%9C%B0%E9%95%9C%E5%83%8F-%E4%B8%8D%E6%8B%89%E5%8F%96%E8%BF%9C%E7%A8%8B%E9%95%9C%E5%83%8F.md)
+- [k8s创建pod yaml文件详解](k8s%E5%88%9B%E5%BB%BApod%20yaml%E6%96%87%E4%BB%B6%E8%AF%A6%E8%A7%A3.md)
+- [k8s安装命令](k8s%E5%AE%89%E8%A3%85%E5%91%BD%E4%BB%A4.md)
+- [k8s核心组件](k8s%E6%A0%B8%E5%BF%83%E7%BB%84%E4%BB%B6.md)
+- [k8s部署nginx自动更新域名及解除后端依赖](k8s%E9%83%A8%E7%BD%B2nginx%E8%87%AA%E5%8A%A8%E6%9B%B4%E6%96%B0%E5%9F%9F%E5%90%8D%E5%8F%8A%E8%A7%A3%E9%99%A4%E5%90%8E%E7%AB%AF%E4%BE%9D%E8%B5%96.md)

@@ -177,3 +177,10 @@ iOS 大版本升级后（每年秋季），按此清单回归存量页面：
 ## 八、小结
 
 Safari 的技术底座是苹果系共享的 **WebKit + JavaScriptCore**，且因 iOS 的审核规则成为「iPhone 上唯一内核」，其兼容性问题实为「iOS 版本」问题。调试主路径：开启「开发」菜单 → `Option+Cmd+I` 打开 Web Inspector；移动端用 Mac Safari 远程调试真机与模拟器。高频兼容性坑集中在 `-webkit-` 前缀、非 ISO 日期解析、`100vh` 与动态工具栏、软键盘与 fixed、自动播放限制、ITP 隐私策略这几处；把「真机/模拟器回归 + caniuse 的 Safari 两列」纳入交付流程，即可规避绝大多数「Chrome 正常、iPhone 出问题」的事故。
+
+## 相关笔记
+
+- [chrome](chrome.md)
+- [firefox](firefox.md)
+- [ie](ie.md)
+- [opera](opera.md)

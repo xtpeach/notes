@@ -288,3 +288,11 @@ Rancher 本身不带监控采集，需要额外安装基于 Prometheus/Grafana �
 - Docker 单容器方式（`docker pull` + `docker run --privileged ...`）适合快速体验，务必锁定版本、持久化 `/var/lib/rancher`；生产环境用 Helm 部署到高可用 K8s。
 - 常见坑集中在端口占用、Server URL 不可达、证书不受信任、`--privileged` 安全风险与升级路径上。
 - 版本差异较大，任何参数与行为都应「以具体版本为准」。
+
+## 相关笔记
+
+- [java api 版本兼容](java%20api%20%E7%89%88%E6%9C%AC%E5%85%BC%E5%AE%B9.md)
+- [k8s使用本地镜像-不拉取远程镜像](k8s%E4%BD%BF%E7%94%A8%E6%9C%AC%E5%9C%B0%E9%95%9C%E5%83%8F-%E4%B8%8D%E6%8B%89%E5%8F%96%E8%BF%9C%E7%A8%8B%E9%95%9C%E5%83%8F.md)
+- [k8s创建pod yaml文件详解](k8s%E5%88%9B%E5%BB%BApod%20yaml%E6%96%87%E4%BB%B6%E8%AF%A6%E8%A7%A3.md)
+- [k8s安装命令](k8s%E5%AE%89%E8%A3%85%E5%91%BD%E4%BB%A4.md)
+- [k8s核心组件](k8s%E6%A0%B8%E5%BF%83%E7%BB%84%E4%BB%B6.md)

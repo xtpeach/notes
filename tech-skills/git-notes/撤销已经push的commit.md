@@ -433,3 +433,11 @@ e5f6a7b (HEAD -> feature/order) feat: 新增订单列表
 - **敏感信息误提交**：先撤销凭据，再 `git rm --cached` + `.gitignore`，必要时用 `git filter-repo` 清历史。
 - **reflog 是最后一道保险**，但有时间窗口，且救不回未提交过的改动——**备份永远比补救便宜**。
 - 平台保护规则、IDEA 菜单文案、Git 选项可用性会随版本变化，**以具体版本为准**。
+
+## 相关笔记
+
+- [git clone 失败](git%20clone%20%E5%A4%B1%E8%B4%A5.md)
+- [git 删除文件](git%20%E5%88%A0%E9%99%A4%E6%96%87%E4%BB%B6.md)
+- [git 环境安装(linux)](git%20%E7%8E%AF%E5%A2%83%E5%AE%89%E8%A3%85%28linux%29.md)
+- [git使用教程](git%E4%BD%BF%E7%94%A8%E6%95%99%E7%A8%8B.md)
+- [git工作常用命令](git%E5%B7%A5%E4%BD%9C%E5%B8%B8%E7%94%A8%E5%91%BD%E4%BB%A4.md)

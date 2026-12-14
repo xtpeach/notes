@@ -1785,3 +1785,11 @@ mount -o remount,rw /
 - **新系统的对应关系**：`netstat`→`ss`、`ifconfig`→`ip`、`init`→`systemctl`、`yum`→`dnf`、`tree` 需单独安装。
 - **危险操作要谨慎**：`rm -rf`、`fuser -km`、`shutdown -r now`、`rpm -e --nodeps`、`/etc/fstab` 修改，每一项都应有确认与回滚预案。
 - 原文所有命令已完整保留；原文中存在笔误或已过时之处已在对应小节注明并给出正确写法。**涉及版本敏感的参数与行为，请以具体环境的 `man` 手册为准。**
+
+## 相关笔记
+
+- [curl 安装](curl%20%E5%AE%89%E8%A3%85.md)
+- [linux-jdk 安装](linux-jdk%20%E5%AE%89%E8%A3%85.md)
+- [linux-nginx安装](linux-nginx%E5%AE%89%E8%A3%85.md)
+- [linux-redis安装和部署](linux-redis%E5%AE%89%E8%A3%85%E5%92%8C%E9%83%A8%E7%BD%B2.md)
+- [linux-svn 安装启动](linux-svn%20%E5%AE%89%E8%A3%85%E5%90%AF%E5%8A%A8.md)

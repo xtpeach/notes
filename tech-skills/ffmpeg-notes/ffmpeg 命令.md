@@ -214,3 +214,7 @@ ffmpeg [[options][`-i' input_file]] {[options] output_file}
 -acodec 设定声音编解码器，未设定时则使用与输入流相同的编解码器，一般后面加copy表示拷贝
 
 -an 不处理音频
+
+## 相关笔记
+
+- [最常用命令](%E6%9C%80%E5%B8%B8%E7%94%A8%E5%91%BD%E4%BB%A4.md)

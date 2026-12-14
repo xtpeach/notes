@@ -323,3 +323,11 @@ docker-compose down
 - `curl` 必须带 `-L`；包名里的系统/架构由 `uname -s` / `uname -m` 决定，注意 v1 是 `Linux-x86_64`（大写），v2 是 `linux-x86_64`（小写）。
 - 验证用 `docker compose version` / `docker-compose --version`；用 `docker compose config` 校验文件、`up -d` / `ps` / `logs` / `down` 完成生命周期管理。
 - 版本敏感内容（插件目录、YAML 字段、`version:` 是否必需、可用版本号）**一律以官方安装文档与本机实际输出为准**。
+
+## 相关笔记
+
+- [docker run转 docker-compose](docker%20run%E8%BD%AC%20docker-compose.md)
+- [docker 基础概念](docker%20%E5%9F%BA%E7%A1%80%E6%A6%82%E5%BF%B5.md)
+- [docker 安装(linux)](docker%20%E5%AE%89%E8%A3%85%28linux%29.md)
+- [docker 执行容器内命令](docker%20%E6%89%A7%E8%A1%8C%E5%AE%B9%E5%99%A8%E5%86%85%E5%91%BD%E4%BB%A4.md)
+- [docker 装 sonar](docker%20%E8%A3%85%20sonar.md)

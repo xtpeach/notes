@@ -235,3 +235,10 @@ node --trace-gc app.js
 - 在浏览器里，渲染引擎负责把 HTML/CSS/JS 变成图像，WebKit 由操作系统、第三方库、WebCore、JavaScriptCore（或 V8）、WebKit Ports、嵌入式接口与测试用例构成；网页渲染分为「URL → DOM 树 → 绘图上下文 → 图像」三个阶段。
 - JS 引擎的执行链路是「源码 → AST → 字节码 → JIT → 本地代码」，V8 用 Ignition/Sparkplug/Maglev/TurboFan 分层编译，配合隐藏类、内联缓存与分代 GC 获得高性能。
 - 写高性能 JS 的核心原则是：**保持类型与对象形状稳定、减少长生命周期引用、热点逻辑才值得优化**，并且始终先测量再优化。
+
+## 相关笔记
+
+- [node.js 与 javascript 的关系](node.js%20%E4%B8%8E%20javascript%20%E7%9A%84%E5%85%B3%E7%B3%BB.md)
+- [node.js-npm install](node.js-npm%20install.md)
+- [node.js-windows安装](node.js-windows%E5%AE%89%E8%A3%85.md)
+- [node.js-环境配置](node.js-%E7%8E%AF%E5%A2%83%E9%85%8D%E7%BD%AE.md)

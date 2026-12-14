@@ -154,3 +154,10 @@ pause
 ## 小结
 
 `ren [Drive:][path] filename1 filename2` 是 Windows 自带的批量重命名命令，配合 `*`（多字符通配符）和 `?`（单字符通配符）可以一行实现"批量改扩展名"这类需求，如 `ren *.pdf *.mp4`；`?` 按"一个字符换一个字符"的位置规则参与新名字的构造。但要记住它的边界：只改名不搬目录、不做格式转换、不能递归子目录、对新名字的加工能力有限。简单的规律改名优先用 ren + 通配符，稍复杂的用 for 循环组合，再复杂交给 PowerShell 的 Rename-Item；写 bat 时处理好编码、引号，操作前小范围试跑并留下清单，就能放心地批量改名。
+
+## 相关笔记
+
+- [win10设置共享文件夹](win10%E8%AE%BE%E7%BD%AE%E5%85%B1%E4%BA%AB%E6%96%87%E4%BB%B6%E5%A4%B9.md)
+- [windows bat](windows%20bat.md)
+- [windows-hotkey(热键)](windows-hotkey%28%E7%83%AD%E9%94%AE%29.md)
+- [合并文件bat](%E5%90%88%E5%B9%B6%E6%96%87%E4%BB%B6bat.md)

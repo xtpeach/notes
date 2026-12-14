@@ -568,3 +568,11 @@ GC 参数设置可以归纳为四条主线：
 - **省内存**：`UseCompressedOops` / `UseCompressedClassPointers` 在 32 GB 堆以内默认生效，是 64 位 JVM 抵消内存膨胀的关键手段。
 
 调优的通用方法论始终是：**先定资源边界 → 打开日志 → 找出瓶颈（哪个区域在涨、停顿在哪）→ 一次只改一个参数 → 观察对比**。参数名与默认值在不同 JDK 版本间会变化，遇到版本敏感的内容，务必以目标 JDK 的 `-XX:+PrintFlagsFinal` 输出为准。
+
+## 相关笔记
+
+- [class文件中的各组成字段简单说明](class%E6%96%87%E4%BB%B6%E4%B8%AD%E7%9A%84%E5%90%84%E7%BB%84%E6%88%90%E5%AD%97%E6%AE%B5%E7%AE%80%E5%8D%95%E8%AF%B4%E6%98%8E.md)
+- [jvm内存划分](jvm%E5%86%85%E5%AD%98%E5%88%92%E5%88%86.md)
+- [jvm参数设置](jvm%E5%8F%82%E6%95%B0%E8%AE%BE%E7%BD%AE.md)
+- [jvm类运行机制](jvm%E7%B1%BB%E8%BF%90%E8%A1%8C%E6%9C%BA%E5%88%B6.md)
+- [jvm虚拟机20-内存区域详解(eden space、survivor space、old gen、code cache和perm gen)](jvm%E8%99%9A%E6%8B%9F%E6%9C%BA20-%E5%86%85%E5%AD%98%E5%8C%BA%E5%9F%9F%E8%AF%A6%E8%A7%A3%28eden%20space%E3%80%81survivor%20space%E3%80%81old%20gen%E3%80%81code%20cache%E5%92%8Cperm%20gen%29.md)

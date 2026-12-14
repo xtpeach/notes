@@ -330,3 +330,11 @@ K8s 内部有一套垃圾回收机制：带有 `ownerReferences` 的对象会在
 - 强制删除用 `kubectl delete pod <NAME> --force --grace-period=0`，本质是绕过 kubelet 确认直接删 API 对象，容器可能残留，**不能当成常规手段**。
 - 删除 namespace 强删要格外谨慎，优先清理 finalizer 并确认无残留。
 - 治本之道是资源配额、PDB、合理的 requests/limits 与监控告警，让异常 Pod 少产生。
+
+## 相关笔记
+
+- [java api 版本兼容](java%20api%20%E7%89%88%E6%9C%AC%E5%85%BC%E5%AE%B9.md)
+- [k8s使用本地镜像-不拉取远程镜像](k8s%E4%BD%BF%E7%94%A8%E6%9C%AC%E5%9C%B0%E9%95%9C%E5%83%8F-%E4%B8%8D%E6%8B%89%E5%8F%96%E8%BF%9C%E7%A8%8B%E9%95%9C%E5%83%8F.md)
+- [k8s创建pod yaml文件详解](k8s%E5%88%9B%E5%BB%BApod%20yaml%E6%96%87%E4%BB%B6%E8%AF%A6%E8%A7%A3.md)
+- [k8s安装命令](k8s%E5%AE%89%E8%A3%85%E5%91%BD%E4%BB%A4.md)
+- [k8s核心组件](k8s%E6%A0%B8%E5%BF%83%E7%BB%84%E4%BB%B6.md)

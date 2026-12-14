@@ -546,3 +546,11 @@ class 文件的格式可以概括为「**一次魔数校验 + 一个版本门禁
 - **属性表** 是扩展性的来源，`Code`、`LineNumberTable`、`LocalVariableTable`、`Signature`、`Annotations` 等关键信息都挂在属性上；未知属性被忽略，从而保证二进制向后兼容。
 
 掌握这套格式后，`javap -v` 的输出就不再是天书，类加载各阶段（验证、准备、解析）做什么、字节码工具（ASM、ByteBuddy）如何改写类、以及各种 `ClassFormatError`/`UnsupportedClassVersionError` 的成因，都能从这份结构图里直接推导出来。
+
+## 相关笔记
+
+- [gc 参数设置](gc%20%E5%8F%82%E6%95%B0%E8%AE%BE%E7%BD%AE.md)
+- [jvm内存划分](jvm%E5%86%85%E5%AD%98%E5%88%92%E5%88%86.md)
+- [jvm参数设置](jvm%E5%8F%82%E6%95%B0%E8%AE%BE%E7%BD%AE.md)
+- [jvm类运行机制](jvm%E7%B1%BB%E8%BF%90%E8%A1%8C%E6%9C%BA%E5%88%B6.md)
+- [jvm虚拟机20-内存区域详解(eden space、survivor space、old gen、code cache和perm gen)](jvm%E8%99%9A%E6%8B%9F%E6%9C%BA20-%E5%86%85%E5%AD%98%E5%8C%BA%E5%9F%9F%E8%AF%A6%E8%A7%A3%28eden%20space%E3%80%81survivor%20space%E3%80%81old%20gen%E3%80%81code%20cache%E5%92%8Cperm%20gen%29.md)

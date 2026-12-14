@@ -473,3 +473,11 @@ setsebool -P container_use_devices on    # -P 表示写入配置持久化
 - **修复**：临时用 `setenforce 0`；永久用 `/etc/selinux/config` 改 `SELINUX=disabled` 并重启（慎重）；更推荐保留 SELinux，通过 `selinux-enabled: false`、`container-selinux` 策略包或 `--security-opt label=disable` 让 runtime 与策略对齐。
 
 需要记住的两条经验：**离线 tar 安装 Docker 时，SELinux 策略包（`container-selinux`）要和二进制一起装**；以及**「镜像导入正常、容器处于 Created、报错出现在 runtime create 阶段」这一组合，几乎总是宿主机的 LSM / 安全模块在起作用，而不是镜像本身有问题**。
+
+## 相关笔记
+
+- [docker run转 docker-compose](docker%20run%E8%BD%AC%20docker-compose.md)
+- [docker 基础概念](docker%20%E5%9F%BA%E7%A1%80%E6%A6%82%E5%BF%B5.md)
+- [docker 安装(linux)](docker%20%E5%AE%89%E8%A3%85%28linux%29.md)
+- [docker 执行容器内命令](docker%20%E6%89%A7%E8%A1%8C%E5%AE%B9%E5%99%A8%E5%86%85%E5%91%BD%E4%BB%A4.md)
+- [docker 装 sonar](docker%20%E8%A3%85%20sonar.md)

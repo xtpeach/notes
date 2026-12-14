@@ -1020,3 +1020,11 @@ ls /usr/sbin/nodejs 2>/dev/null || echo "目录已删除"
 - **其他安装方式对比**：发行版包管理器版本偏旧；源码编译耗时易错；nvm 适合多版本开发场景。
 - **安全与运维要点**：选仍在维护期的 LTS 版本、不要用 root 跑服务、`npm install -g` 注意权限问题、用 systemd 托管服务、下载后校验哈希、升级前先在测试环境验证。
 - **版本敏感内容**（镜像地址、LTS 生命周期、glibc 要求、tar 参数支持）**请以官方文档与实际环境为准**，不要照搬旧笔记中的固定链接。
+
+## 相关笔记
+
+- [curl 安装](curl%20%E5%AE%89%E8%A3%85.md)
+- [linux-jdk 安装](linux-jdk%20%E5%AE%89%E8%A3%85.md)
+- [linux-nginx安装](linux-nginx%E5%AE%89%E8%A3%85.md)
+- [linux-redis安装和部署](linux-redis%E5%AE%89%E8%A3%85%E5%92%8C%E9%83%A8%E7%BD%B2.md)
+- [linux-svn 安装启动](linux-svn%20%E5%AE%89%E8%A3%85%E5%90%AF%E5%8A%A8.md)

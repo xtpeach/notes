@@ -312,3 +312,11 @@ docker compose config --quiet
 - `composerize` 可以把机械劳动自动化，但结果必须人工复核，特别是 `--link`→网络、`depends_on` 的就绪语义、资源限制这些它推断不了的部分。
 - 写完一定用 `docker compose config` 校验，用 `docker compose up -d` + `ps`/`logs` 验证行为与原命令一致。
 - 硬编码的值抽到 `.env`，敏感信息用 `env_file` 或 secret，镜像 tag 写死版本号——这三点是「专业配置」和「能跑的脚本」之间的分水岭。
+
+## 相关笔记
+
+- [docker 基础概念](docker%20%E5%9F%BA%E7%A1%80%E6%A6%82%E5%BF%B5.md)
+- [docker 安装(linux)](docker%20%E5%AE%89%E8%A3%85%28linux%29.md)
+- [docker 执行容器内命令](docker%20%E6%89%A7%E8%A1%8C%E5%AE%B9%E5%99%A8%E5%86%85%E5%91%BD%E4%BB%A4.md)
+- [docker 装 sonar](docker%20%E8%A3%85%20sonar.md)
+- [docker-compose 安装](docker-compose%20%E5%AE%89%E8%A3%85.md)

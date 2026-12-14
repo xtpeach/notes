@@ -242,3 +242,10 @@ Firefox 的「多账户容器（Multi-Account Containers）」把 Cookie 存储�
 ## 10. 小结
 
 Firefox 的技术关键词是 **Gecko + SpiderMonkey + 多进程 Quantum 架构 + Rust 化改造**；它的差异化优势在于独立内核与隐私保护能力，这也让它成为前端兼容性测试中不可跳过的一环。排查 Firefox 相关问题时，`about:support`、`about:performance`、`about:debugging` 与开发者工具的 Performance/Network/Inspector 面板是最常用的组合；而在调整 `about:config` 之前，务必先记录原值并理解其影响范围。
+
+## 相关笔记
+
+- [chrome](chrome.md)
+- [ie](ie.md)
+- [opera](opera.md)
+- [safari](safari.md)

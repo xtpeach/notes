@@ -483,3 +483,11 @@ cat /proc/$(cat /var/run/nginx.pid)/limits | grep "Max open files"
 6. **操作系统层**：文件描述符限制与 `sysctl` 内核参数。
 
 调优的顺序建议是：先做基线压测 → 定位瓶颈层 → 单点调整 → 再次压测对比。参数本身没有"最优值"，只有"适合当前机器与业务的值"，并且要随业务增长持续复盘。
+
+## 相关笔记
+
+- [nginx-https](nginx-https.md)
+- [nginx-linux安装配置](nginx-linux%E5%AE%89%E8%A3%85%E9%85%8D%E7%BD%AE.md)
+- [nginx-为什么选择 nginx](nginx-%E4%B8%BA%E4%BB%80%E4%B9%88%E9%80%89%E6%8B%A9%20nginx.md)
+- [nginx-介绍](nginx-%E4%BB%8B%E7%BB%8D.md)
+- [nginx-配置](nginx-%E9%85%8D%E7%BD%AE.md)

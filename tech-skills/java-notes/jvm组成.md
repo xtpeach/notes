@@ -323,3 +323,11 @@ JVM 由五大部件构成，各司其职：
 - **JNI 与本地方法库**：把 Java 的能力边界扩展到操作系统与原生生态。
 
 掌握这张结构图之后，遇到线上问题时就能快速定位"是内存区域的问题，还是执行引擎的问题，还是类加载的问题"，再配合 `jcmd`、`jstat`、`jmap`、`jstack` 等工具做定量分析，而不是盲目调参。**所有参数默认值与可用回收器都与 JDK 版本强相关，实际使用时请以具体版本为准。**
+
+## 相关笔记
+
+- [gradle 下载](gradle%20%E4%B8%8B%E8%BD%BD.md)
+- [gradle环境变量配置](gradle%E7%8E%AF%E5%A2%83%E5%8F%98%E9%87%8F%E9%85%8D%E7%BD%AE.md)
+- [intellij idea-快捷键](intellij%20idea-%E5%BF%AB%E6%8D%B7%E9%94%AE.md)
+- [intellij idea-简介](intellij%20idea-%E7%AE%80%E4%BB%8B.md)
+- [java-jvm 内存模型](java-jvm%20%E5%86%85%E5%AD%98%E6%A8%A1%E5%9E%8B.md)

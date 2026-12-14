@@ -405,3 +405,11 @@ docker top timescaledb -eo pid,ppid,cmd
 - 命令里含 `|`、`>`、`*`、`$VAR` 时必须用 `sh -c '...'` 包起来；精简镜像没有 `bash` 甚至没有 `sh`。
 - `exec` 会透传命令的退出码，可直接用于健康检查与 CI 判断；只想要进程列表时用 `docker top` 更轻量。
 - **exec 是运维手段，不是部署手段**：容器内的临时修改不持久化，初始化逻辑应写进 Dockerfile。
+
+## 相关笔记
+
+- [docker run转 docker-compose](docker%20run%E8%BD%AC%20docker-compose.md)
+- [docker 基础概念](docker%20%E5%9F%BA%E7%A1%80%E6%A6%82%E5%BF%B5.md)
+- [docker 安装(linux)](docker%20%E5%AE%89%E8%A3%85%28linux%29.md)
+- [docker 装 sonar](docker%20%E8%A3%85%20sonar.md)
+- [docker-compose 安装](docker-compose%20%E5%AE%89%E8%A3%85.md)

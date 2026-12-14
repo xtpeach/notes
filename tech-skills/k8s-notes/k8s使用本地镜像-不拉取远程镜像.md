@@ -209,3 +209,11 @@ containers:
 - 想让 K8s 只用本地镜像，显式设置 `imagePullPolicy: Never`（完全离线）或 `IfNotPresent`（本地优先），同时确保镜像**以一致的名称存在于 Pod 所在节点的容器运行时**中（containerd 用 `ctr -n k8s.io images import` 或 `crictl` 验证）。
 - 多节点集群要么批量分发镜像，要么用 `nodeSelector` / 亲和性固定节点；生产环境建议改用私有仓库 + `IfNotPresent`。
 - 调试三板斧：`kubectl get pods`、`kubectl describe pod`（看 Events）、`crictl images`（看节点实际镜像）。
+
+## 相关笔记
+
+- [java api 版本兼容](java%20api%20%E7%89%88%E6%9C%AC%E5%85%BC%E5%AE%B9.md)
+- [k8s创建pod yaml文件详解](k8s%E5%88%9B%E5%BB%BApod%20yaml%E6%96%87%E4%BB%B6%E8%AF%A6%E8%A7%A3.md)
+- [k8s安装命令](k8s%E5%AE%89%E8%A3%85%E5%91%BD%E4%BB%A4.md)
+- [k8s核心组件](k8s%E6%A0%B8%E5%BF%83%E7%BB%84%E4%BB%B6.md)
+- [k8s部署nginx自动更新域名及解除后端依赖](k8s%E9%83%A8%E7%BD%B2nginx%E8%87%AA%E5%8A%A8%E6%9B%B4%E6%96%B0%E5%9F%9F%E5%90%8D%E5%8F%8A%E8%A7%A3%E9%99%A4%E5%90%8E%E7%AB%AF%E4%BE%9D%E8%B5%96.md)

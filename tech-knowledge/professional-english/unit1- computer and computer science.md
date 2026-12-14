@@ -304,3 +304,7 @@ One important parallel-processing approach is the neural network, which mimics t
 There is also a greate deal of research into the possibility of "optical" computers-hardware that processes not pulses of electricity but much faster pulses of light.
 
 对“光学”计算机硬件的可能性也进行了大量的研究，这些硬件不仅可以处理电脉冲，而且可以处理更快的光脉冲。
+
+## 相关笔记
+
+- 无（本主题暂无其他笔记）

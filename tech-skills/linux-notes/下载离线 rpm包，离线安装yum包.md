@@ -356,3 +356,11 @@ systemctl status nginx
 5. 内网安装可 `rpm -ivh *.rpm --force --nodeps` 一把梭，但 `--force --nodeps` 有风险；更稳妥的是 `createrepo` 建本地仓库后 `yum install`。
 6. 关键保障：下载机与目标机**系统版本、架构一致**；最好在干净环境中下载；安装后用 `rpm -qa/-qi/-ql/-Va` 验证。
 7. 命令行参数与包名在不同发行版/版本间可能存在差异（如 yum 与 dnf、`yum-utils` 与 `dnf-utils`），**以具体版本为准**，使用前可用 `yumdownloader --help`、`repotrack --help` 核对。
+
+## 相关笔记
+
+- [curl 安装](curl%20%E5%AE%89%E8%A3%85.md)
+- [linux-jdk 安装](linux-jdk%20%E5%AE%89%E8%A3%85.md)
+- [linux-nginx安装](linux-nginx%E5%AE%89%E8%A3%85.md)
+- [linux-redis安装和部署](linux-redis%E5%AE%89%E8%A3%85%E5%92%8C%E9%83%A8%E7%BD%B2.md)
+- [linux-svn 安装启动](linux-svn%20%E5%AE%89%E8%A3%85%E5%90%AF%E5%8A%A8.md)

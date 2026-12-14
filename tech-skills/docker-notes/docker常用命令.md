@@ -604,3 +604,11 @@ docker run -it ubuntu:22.04 /bin/bash                        # 跑
 1. **`save`/`load` 面向镜像，`export`/`import` 面向容器**，前者保留元数据，后者不保留；搬运镜像永远用前者。
 2. **`load` 之后不需要重新打标签**，repository 与 tag 会随 tar 一起恢复；IMAGE ID 前后一致是内容没变的证据。
 3. **`docker run` 的参数分两段**，镜像名之前归 Docker，之后原样传给容器内进程；`-it` 用于交互、`-d` 用于后台。
+
+## 相关笔记
+
+- [docker run转 docker-compose](docker%20run%E8%BD%AC%20docker-compose.md)
+- [docker 基础概念](docker%20%E5%9F%BA%E7%A1%80%E6%A6%82%E5%BF%B5.md)
+- [docker 安装(linux)](docker%20%E5%AE%89%E8%A3%85%28linux%29.md)
+- [docker 执行容器内命令](docker%20%E6%89%A7%E8%A1%8C%E5%AE%B9%E5%99%A8%E5%86%85%E5%91%BD%E4%BB%A4.md)
+- [docker 装 sonar](docker%20%E8%A3%85%20sonar.md)

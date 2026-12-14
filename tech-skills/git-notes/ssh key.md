@@ -538,3 +538,11 @@ GitHub / GitLab 都支持给**单个仓库**配置 Deploy Key（部署密钥）�
 - `known_hosts` 记录主机指纹，变更时会拒绝连接；用 `ssh-keygen -R <host>` 精准清理，不要整体删除。
 - 排错三件套：`ssh -vT`（看握手细节）、`ssh-add -l`（看 agent）、`~/.ssh/config`（多密钥与别名）。
 - 各类平台支持的算法、菜单位置会随版本变化，**遇到与本文不一致时以具体平台和版本为准**。
+
+## 相关笔记
+
+- [git clone 失败](git%20clone%20%E5%A4%B1%E8%B4%A5.md)
+- [git 删除文件](git%20%E5%88%A0%E9%99%A4%E6%96%87%E4%BB%B6.md)
+- [git 环境安装(linux)](git%20%E7%8E%AF%E5%A2%83%E5%AE%89%E8%A3%85%28linux%29.md)
+- [git使用教程](git%E4%BD%BF%E7%94%A8%E6%95%99%E7%A8%8B.md)
+- [git工作常用命令](git%E5%B7%A5%E4%BD%9C%E5%B8%B8%E7%94%A8%E5%91%BD%E4%BB%A4.md)

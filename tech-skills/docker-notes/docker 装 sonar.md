@@ -371,3 +371,11 @@ docker network rm sonar-net       # 若用了自定义网络
 - 持久化必挂三个目录：`/opt/sonarqube/data`、`/opt/sonarqube/extensions`、`/opt/sonarqube/logs`，以及数据库的 `/var/lib/postgresql/data`。
 - `sysctl -w vm.max_map_count=262144` 只在当前内核生效，**必须写入 `/etc/sysctl.conf` 或 `/etc/sysctl.d/*.conf` 并 `sysctl -p`/`--system` 重载**。
 - 生产化要点：固定镜像 tag、不暴露数据库端口、密码走 secret、给足内存并限制容器资源、挂载目录权限按镜像 UID 授权、默认 `admin/admin` 登录后立即改密。
+
+## 相关笔记
+
+- [docker run转 docker-compose](docker%20run%E8%BD%AC%20docker-compose.md)
+- [docker 基础概念](docker%20%E5%9F%BA%E7%A1%80%E6%A6%82%E5%BF%B5.md)
+- [docker 安装(linux)](docker%20%E5%AE%89%E8%A3%85%28linux%29.md)
+- [docker 执行容器内命令](docker%20%E6%89%A7%E8%A1%8C%E5%AE%B9%E5%99%A8%E5%86%85%E5%91%BD%E4%BB%A4.md)
+- [docker-compose 安装](docker-compose%20%E5%AE%89%E8%A3%85.md)

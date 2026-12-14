@@ -397,3 +397,11 @@ docker push <目标仓库完整引用[:tag]>  # 只传远端缺失的层
 ```
 
 要记住的原理是：**镜像名里的主机部分决定推到哪，tag 只是可变的指针，层是内容寻址且增量同步的**。抓住这三点，`denied`、`insecure`、`manifest` 这几类报错都能快速定位。
+
+## 相关笔记
+
+- [docker run转 docker-compose](docker%20run%E8%BD%AC%20docker-compose.md)
+- [docker 基础概念](docker%20%E5%9F%BA%E7%A1%80%E6%A6%82%E5%BF%B5.md)
+- [docker 安装(linux)](docker%20%E5%AE%89%E8%A3%85%28linux%29.md)
+- [docker 执行容器内命令](docker%20%E6%89%A7%E8%A1%8C%E5%AE%B9%E5%99%A8%E5%86%85%E5%91%BD%E4%BB%A4.md)
+- [docker 装 sonar](docker%20%E8%A3%85%20sonar.md)

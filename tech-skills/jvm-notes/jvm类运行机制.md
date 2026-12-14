@@ -956,3 +956,11 @@ JVM 类运行机制可以归纳为一条链路和五个阶段：
 **使用与卸载**：实例与 `Class` 对象都被回收、**且 ClassLoader 被回收**后类才卸载。Bootstrap/Ext/App 加载器永不回收，所以它们的类永不卸载；只有自定义加载器加载的类才可能被卸载——这正是元空间 OOM 的关键所在。
 
 掌握这条链路后，`ClassNotFoundException` / `NoClassDefFoundError` / `NoSuchMethodError` / `IllegalAccessError` / `ClassCastException` 这些「看不明白的错误」都能定位到具体阶段；框架的热部署、SPI、类隔离机制也都变得可以推理。
+
+## 相关笔记
+
+- [class文件中的各组成字段简单说明](class%E6%96%87%E4%BB%B6%E4%B8%AD%E7%9A%84%E5%90%84%E7%BB%84%E6%88%90%E5%AD%97%E6%AE%B5%E7%AE%80%E5%8D%95%E8%AF%B4%E6%98%8E.md)
+- [gc 参数设置](gc%20%E5%8F%82%E6%95%B0%E8%AE%BE%E7%BD%AE.md)
+- [jvm内存划分](jvm%E5%86%85%E5%AD%98%E5%88%92%E5%88%86.md)
+- [jvm参数设置](jvm%E5%8F%82%E6%95%B0%E8%AE%BE%E7%BD%AE.md)
+- [jvm虚拟机20-内存区域详解(eden space、survivor space、old gen、code cache和perm gen)](jvm%E8%99%9A%E6%8B%9F%E6%9C%BA20-%E5%86%85%E5%AD%98%E5%8C%BA%E5%9F%9F%E8%AF%A6%E8%A7%A3%28eden%20space%E3%80%81survivor%20space%E3%80%81old%20gen%E3%80%81code%20cache%E5%92%8Cperm%20gen%29.md)

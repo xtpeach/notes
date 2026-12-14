@@ -602,3 +602,11 @@ jcmd <pid> VM.classloader_stats
 - 常量池（class 文件的常量池 → 运行时常量池）是**类元数据的符号索引中心**：类的全限定名、字段名与方法名、描述符、访问标识都要通过它索引，所以它是「整个 Java 类的核心所在」这一说法成立；更准确地说，它是类结构的「名字仓库」，字段表与方法表通过索引指向它。
 
 理解这套划分的实践价值在于：看到一条 `OutOfMemoryError` 就能立刻定位到具体区域，再按区域的分配特征（堆=对象量、方法区=类元数据、直接内存=堆外缓冲、栈=递归/线程）反推根因。
+
+## 相关笔记
+
+- [class文件中的各组成字段简单说明](class%E6%96%87%E4%BB%B6%E4%B8%AD%E7%9A%84%E5%90%84%E7%BB%84%E6%88%90%E5%AD%97%E6%AE%B5%E7%AE%80%E5%8D%95%E8%AF%B4%E6%98%8E.md)
+- [gc 参数设置](gc%20%E5%8F%82%E6%95%B0%E8%AE%BE%E7%BD%AE.md)
+- [jvm参数设置](jvm%E5%8F%82%E6%95%B0%E8%AE%BE%E7%BD%AE.md)
+- [jvm类运行机制](jvm%E7%B1%BB%E8%BF%90%E8%A1%8C%E6%9C%BA%E5%88%B6.md)
+- [jvm虚拟机20-内存区域详解(eden space、survivor space、old gen、code cache和perm gen)](jvm%E8%99%9A%E6%8B%9F%E6%9C%BA20-%E5%86%85%E5%AD%98%E5%8C%BA%E5%9F%9F%E8%AF%A6%E8%A7%A3%28eden%20space%E3%80%81survivor%20space%E3%80%81old%20gen%E3%80%81code%20cache%E5%92%8Cperm%20gen%29.md)

@@ -388,3 +388,11 @@ git config --global core.fileMode false
 4. **动手前先预演**：`git log A..B`、`git diff --stat`、`git merge-tree` 都能提前看清风险。
 5. **保命手段是 reflog**：几乎所有「合并搞错了」都能用 `git reflog` + `git reset` 找回。
 6. 合并是团队协作的高频操作，**流程约定（是否 rebase、是否 --no-ff、是否 squash）比命令本身更重要**，务必与团队保持一致。
+
+## 相关笔记
+
+- [git clone 失败](git%20clone%20%E5%A4%B1%E8%B4%A5.md)
+- [git 删除文件](git%20%E5%88%A0%E9%99%A4%E6%96%87%E4%BB%B6.md)
+- [git 环境安装(linux)](git%20%E7%8E%AF%E5%A2%83%E5%AE%89%E8%A3%85%28linux%29.md)
+- [git使用教程](git%E4%BD%BF%E7%94%A8%E6%95%99%E7%A8%8B.md)
+- [git工作常用命令](git%E5%B7%A5%E4%BD%9C%E5%B8%B8%E7%94%A8%E5%91%BD%E4%BB%A4.md)
