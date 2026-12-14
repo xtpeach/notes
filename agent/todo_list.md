@@ -7,7 +7,7 @@
 - **一次只做一张卡**：按卡片编号领取任务，做完一张再领下一张。
 - **执行前**：先读「背景」和「验收标准」，确认理解一致；涉及批量改文件名、删除文件或改写正文超过 10 篇的操作，先向用户确认方案再动手。
 - **仓库约定**：
-  - 一级目录：`tech-skills/`（专业技能）、`tech-knowledge/`（专业知识）、`tech-roadmap/`（专业路线）
+  - 一级目录：`tech/`（技术笔记，含 `tech-skills/` 专业技能、`tech-knowledge/` 专业知识、`tech-roadmap/` 专业路线三个二级目录）、`life/`（人生规划：learning-plan / fun / milestones）、`agent/`（本文件所在目录）
   - `tech-skills/` 下子目录统一为「主题-notes」全小写形式（如 `java-notes`）
   - 所有笔记为 `.md`，文件名全小写，仅含中文、字母、数字、半角连字符与空格；保留 YAML frontmatter（title/notebook/section/source）与 H1 标题
   - 每篇笔记末尾有「## 相关笔记」交叉链接节，改名/移动文件时必须同步更新引用它的链接
