@@ -5,8 +5,8 @@
 > 这里是我的一亩三分地：一半种技术（`tech/`），一半种生活（`life/`），
 > 还有一个不知疲倦的园丁（`agent/`）替我打理待办。
 
-![notes](https://img.shields.io/badge/notes-321%20篇-blue)
-![topics](https://img.shields.io/badge/topics-57%20个主题-green)
+![notes](https://img.shields.io/badge/notes-330%20篇-blue)
+![topics](https://img.shields.io/badge/topics-62%20个主题-green)
 ![status](https://img.shields.io/badge/status-持续更新-orange)
 
 ---
@@ -16,7 +16,7 @@
 | 分区 | 路径 | 说明 | 主题 | 篇数 |
 |---|---|---|---|---|
 | 🛠️ 专业技能 | `tech/tech-skills/` | 技术工具箱：语言、框架、中间件、运维 | 44 | 263 |
-| 📚 专业知识 | `tech/tech-knowledge/` | 计算机科学的根：网络、系统、算法 | 7 | 33 |
+| 📚 专业知识 | `tech/tech-knowledge/` | 计算机科学的根：网络、系统、算法、大模型 | 9 | 39 |
 | 🧭 专业路线 | `tech/tech-roadmap/` | 架构师的技术栈地图与源码阅读 | 6 | 25 |
 | 🌱 人生规划 | `life/` | 学习计划、娱乐清单、目标里程碑 | 3 | 3 |
 | 🤖 Agent 待办 | `agent/todo_list.md` | 交给 AI agent 执行的任务清单 | — | — |
@@ -46,6 +46,10 @@
 ### 5️⃣ 消息队列
 
 `kafka 定义` → `rabbitmq` → `rocketmq` → `rocketmq 安装与部署`
+
+### 6️⃣ 大模型 / 机器学习
+
+`机器学习与深度学习学习路线` → `南瓜书公式详解导读` → `动手学深度学习导读` → `大模型学习路线` → `self-llm 开源大模型食用指南` → `Happy-LLM 从零构建大模型导读`
 
 ---
 
@@ -493,6 +497,18 @@
 
 - [事务的概念](tech/tech-knowledge/database/transaction-concept.md)
 
+### llm
+
+- [Happy-LLM 从零构建大模型导读](tech/tech-knowledge/llm/happy-llm-guide.md)
+- [self-llm 开源大模型食用指南](tech/tech-knowledge/llm/self-llm-guide.md)
+- [大模型学习路线](tech/tech-knowledge/llm/llm-learning-roadmap.md)
+
+### machine-learning
+
+- [动手学深度学习导读](tech/tech-knowledge/machine-learning/d2l-guide.md)
+- [南瓜书公式详解导读](tech/tech-knowledge/machine-learning/pumpkin-book-guide.md)
+- [机器学习与深度学习学习路线](tech/tech-knowledge/machine-learning/ml-learning-roadmap.md)
+
 ### operating-systems
 
 - [操作系统<什么是操作系统>](tech/tech-knowledge/operating-systems/what-is-an-operating-system.md)
@@ -571,10 +587,10 @@
 | 一级目录 | 主题数 | 篇数 |
 |---|---|---|
 | `tech/tech-skills` | 44 | 263 |
-| `tech/tech-knowledge` | 7 | 33 |
+| `tech/tech-knowledge` | 9 | 39 |
 | `tech/tech-roadmap` | 6 | 25 |
 | `life/` | 3 | 3 |
-| **合计** | **60** | **324** |
+| **合计** | **62** | **330** |
 
 ---
 
