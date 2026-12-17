@@ -36,7 +36,7 @@
   - 仓库头像为 Dota Tiny 头像；
   - 若保留历史：`git log --follow` 能追溯到原仓库的提交；
   - 原仓库处置（归档/保留/删除）经用户确认，agent 未擅自删除。
-- **状态**：已完成。本地 monorepo 已建好并推送：`E:\git\tiny`（全新历史，提交 038db98 / 1e6dfcc）→ https://github.com/xtpeach/tiny-series （main 分支），含 basics / file / file-vue / id / java / python / setup 七个模块 + 根 README + `docs/tiny.png` + `docs/excluded-binaries.md`；tiny-vue 为空仓库未迁入。用户确认的方案：全新开始不带历史；只入库源码、脚本、文档与 1 MB 以下静态资源，大体积二进制（离线安装包、jar、mini_jre、PPT/PDF）不入库。推送时 GitHub Push Protection 拦下 `file/tiny-file-server/.../GoogleDriveCallbackController.java` 中硬编码的 Google OAuth Client ID / Secret，已由用户手动放行。原 8 个仓库经用户确认已全部 archive（只读冻结，未删除）。**待用户操作**：在 tiny-series 仓库 Settings 上传 `docs/tiny.png` 作为头像
+- **状态**：已完成。本地 monorepo 已建好并推送：`E:\git\tiny-series`（全新历史，提交 038db98 / 1e6dfcc）→ https://github.com/xtpeach/tiny-series （main 分支），含 tiny-basics / tiny-file / tiny-id / tiny-java / tiny-python / tiny-setup / tiny-vue 七个模块 + 根 README + `docs/tiny.png` + `docs/excluded-binaries.md`；原 tiny-vue 为空仓库未迁入。用户确认的方案：全新开始不带历史；只入库源码、脚本、文档与 1 MB 以下静态资源，大体积二进制（离线安装包、jar、mini_jre、PPT/PDF）不入库。推送时 GitHub Push Protection 拦下 `file/tiny-file-server/.../GoogleDriveCallbackController.java` 中硬编码的 Google OAuth Client ID / Secret，已由用户手动放行。原 8 个仓库经用户确认已全部 archive（只读冻结，未删除）。后续追加：`tiny-file` 以 zfile 5.1.4 为基线整体升级，原 `tiny-file-vue` 独立模块并入为 `tiny-file/tiny-file-vue` 子目录（提交 59c1f8c）。**待用户操作**：在 tiny-series 仓库 Settings 上传 `docs/tiny.png` 作为头像
 
 ### [x] T2 — 收集大模型 / 机器学习学习材料到 tech-knowledge
 
