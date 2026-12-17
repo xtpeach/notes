@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Gradle环境变量配置
 
+> **一句话**：Gradle 环境变量只解决「找得到」——`GRADLE_HOME` 指向解压根目录、`GRADLE_USER_HOME` 指向缓存仓库、`bin` 进 `Path`；构建行为本身由 `gradle.properties` 与 init 脚本决定。
+
 Gradle环境变量配置
 
 Windows
@@ -41,6 +43,55 @@ Gradle 是「绿色软件」——解压即用，不写注册表、不需要安�
 - 把 `GRADLE_USER_HOME` 指向独立盘符（如 `D:\gradle-repository`）是 Windows 上的常见做法，可以避免 C 盘被依赖缓存占满。
 
 `PATH` 是让命令行能找到可执行文件：`gradle` / `gradle.bat` 位于 `%GRADLE_HOME%\bin`（Windows）或 `$GRADLE_HOME/bin`（Unix）。
+
+### 三个变量的分工（一张图看清）
+
+```mermaid
+flowchart TD
+    A[在任意目录敲 gradle build] --> B{PATH 里有 bin 吗?}
+    B -->|没有| B1[command not found<br/>where/which 查不到]
+    B -->|有| C[启动脚本 gradle / gradle.bat]
+    C --> D{脚本怎么定位安装目录?}
+    D -->|读 GRADLE_HOME| E[GRADLE_HOME=D:\gradle-6.2.2<br/>必须指向解压根目录]
+    D -->|脚本自身位置推导| E2[Wrapper 场景<br/>不受环境变量影响]
+    E --> F{缓存/依赖写到哪里?}
+    F -->|读 GRADLE_USER_HOME| G[GRADLE_USER_HOME=D:\gradle-repository]
+    F -->|未设置| G2[默认 ~/.gradle<br/>通常在 C 盘]
+    G --> H[caches/ 依赖缓存<br/>daemon/ 守护进程<br/>wrapper/dists/ 发行包<br/>init.d/ 全局初始化脚本]
+    G2 --> H
+    C --> I{运行需要 JVM}
+    I --> J[JAVA_HOME 指向 JDK 根目录]
+```
+
+图解说明：
+
+- 三个变量各管一段：`PATH` 管「能不能敲命令」，`GRADLE_HOME` 管「用哪套安装包」，`GRADLE_USER_HOME` 管「缓存写到哪」。
+- `GRADLE_HOME` 与 `PATH` 必须配套修改——只改一个就会出现「`gradle` 找不到」或「版本没切换」。
+- 走 Gradle Wrapper 时，发行版由项目里的 `gradle-wrapper.properties` 决定，环境变量基本不参与，这也是团队协作推荐 Wrapper 的原因。
+
+### `GRADLE_USER_HOME` 里到底放什么
+
+```text
+GRADLE_USER_HOME（例如 D:\gradle-repository）
+├── caches/                     依赖缓存与元数据
+│   ├── modules-2/              解析后的依赖（按 group/artifact/version 分层）
+│   ├── <gradle-version>/       脚本编译缓存、构建缓存条目
+│   └── journal-1/              文件快照与变更日志（增量构建依据）
+├── daemon/                     守护进程日志与注册信息
+├── wrapper/dists/              Wrapper 自动下载的 Gradle 发行包
+├── notifications/              构建通知（init 脚本可写）
+├── init.d/*.gradle             全局初始化脚本（每个构建开始时执行）
+└── gradle.properties           全局配置（优先级低于项目级同名文件）
+
+对比：Maven 的本地仓库 ~/.m2/repository —— 与 Gradle 缓存是两套目录，
+     只有在 build.gradle 里显式写了 mavenLocal() 才会去读它。
+```
+
+图解说明：
+
+- `caches/modules-2/` 是「依赖仓库」的真实位置，删掉它等于清空依赖缓存，下次构建要重新下载。
+- `wrapper/dists/` 存的是 Wrapper 拉下来的 Gradle 发行包，内网环境可以预先把它放进去实现离线首次构建。
+- `init.d/*.gradle` 是统一改仓库地址、注入版本号的最常用位置，属于「机器级」配置，不进版本库。
 
 ## 二、Windows 配置
 
@@ -221,6 +272,24 @@ export GRADLE_OPTS="-Xmx2g -Dfile.encoding=UTF-8"
 - 项目根目录 `gradle.properties`：**项目级**配置，优先级高于全局；
 - `GRADLE_USER_HOME/init.d/*.gradle`：**全局初始化脚本**，在每个构建开始时执行，常用于统一替换仓库地址、注入版本号、禁用某项检查。
 
+配置来源的优先级（从低到高，越靠下越能覆盖上面）：
+
+```mermaid
+flowchart TD
+    A[GRADLE_USER_HOME/gradle.properties<br/>用户级全局] --> B[项目根目录 gradle.properties<br/>项目级]
+    B --> C[GRADLE_USER_HOME/init.d/*.gradle<br/>全局初始化脚本，可改写仓库与版本]
+    C --> D[命令行 -Dkey=value / -g -p<br/>本次执行临时覆盖]
+    D --> E[最终生效配置]
+    F[环境变量 GRADLE_OPTS<br/>只影响 Gradle 自身 JVM 内存参数] -.不覆盖配置项.-> E
+    G[被构建应用的 test.jvmArgs<br/>applicationDefaultJvmArgs] -.另一个进程.-> H[应用/测试 JVM]
+```
+
+图解说明：
+
+- 环境变量解决「找得到」，`gradle.properties` 与 init 脚本解决「怎么构建」，两者不是替代关系。
+- init 脚本在**每个构建开始时**执行，因此它能改写项目里已经声明的仓库地址——这是内网统一替换镜像的标准做法。
+- 命令行参数优先级最高，排查「到底用的是哪套配置」时，用 `-g` / `-p` / `-D` 临时覆盖是最快的手段。
+
 示例（`gradle.properties`）：
 
 ```properties
@@ -232,6 +301,35 @@ org.gradle.caching=true
 这些键名在不同版本间基本稳定，但**新增/废弃项请以具体版本文档为准**；不要把仓库账号密码写进版本库，必要时用环境变量注入（`System.getenv("REPO_USER")`）。
 
 ## 八、不同环境下的设置方式
+
+先看一张「变量从哪来」的对照图，再看各环境的具体写法：
+
+```mermaid
+flowchart LR
+    subgraph W[Windows 桌面]
+        W1[注册表 HKCU/HKLM<br/>Environment] --> W2[新开的 CMD/PowerShell]
+        W1 -.已启动进程不刷新.-> W3[旧窗口 / 未重启的 IDE]
+    end
+    subgraph U[Linux / macOS]
+        U1[~/.bashrc 或 ~/.zshrc] --> U2[之后启动的交互式 shell]
+        U1 -.读不到.-> U3[双击启动的 GUI 应用<br/>如 IDEA]
+    end
+    subgraph C[CI / 容器]
+        C1[流水线 env / Dockerfile ENV] --> C2[构建进程<br/>最可控]
+    end
+    W2 --> G[gradle 构建]
+    U2 --> G
+    U3 --> G2[改用 Wrapper 或 IDE 指定路径]
+    G2 --> G
+    C2 --> G
+```
+
+图解说明：
+
+- 三类环境里，**CI/容器最可控**（显式声明，不依赖任何用户配置）；**GUI 应用最容易漏**（不经过 shell，读不到 `~/.bashrc`）。
+- Windows 的坑在「进程启动时拷贝环境快照」，所以改完必须新开窗口；Unix 的坑在「写错配置文件」，交互式 shell 与登录 shell 加载的文件不同。
+- 凡是「终端能用、IDE 不行」，基本都可以用 Gradle Wrapper 一次性绕开。
+
 
 ### 1. CI（Jenkins / GitLab CI / GitHub Actions）
 
@@ -357,6 +455,53 @@ gradle -g /tmp/gradle-home build
 - **CI / 容器**：变量由流水线或镜像显式声明，不依赖任何用户配置文件，反而最可控。
 
 排查顺序建议：**先确认变量是否可见（`echo`）→ 再确认命令命中哪个文件（`which`/`where`）→ 再确认该文件的版本（`gradle -v`）→ 最后确认缓存目录（`GRADLE_USER_HOME`）**。四步走完，绝大多数环境问题都能定位。
+
+Windows 上「改完不生效」的时间线：
+
+```mermaid
+sequenceDiagram
+    participant U as 用户
+    participant R as 注册表 Environment
+    participant O as 已打开的 CMD / IDE
+    participant N as 新开的 CMD
+    U->>R: 图形界面或 setx 写入 GRADLE_HOME
+    R-->>O: 广播 WM_SETTINGCHANGE
+    Note over O: 忽略！进程启动时已拷贝环境快照<br/>echo %GRADLE_HOME% 仍为空
+    U->>N: 重新打开终端 / 重启 IDE
+    N->>R: 启动时读取最新环境块
+    R-->>N: GRADLE_HOME / GRADLE_USER_HOME / Path
+    N->>N: where gradle 命中 %GRADLE_HOME%\bin
+    N-->>U: gradle -v 输出正确版本与 user home
+```
+
+图解说明：
+
+- Windows 进程的环境块是**启动时的一份快照**，系统广播的 `WM_SETTINGCHANGE` 只是通知，不会强制已运行进程刷新。
+- 所以「改了没生效」几乎总是「新开窗口 / 重启 IDE」没做，而不是配置写错。
+- Unix 上对应的是「`export` 只影响当前 shell 及子进程」，写进配置文件后同样只有**之后启动**的 shell 才会加载。
+
+四步排查法的判定路径：
+
+```mermaid
+flowchart TD
+    A[gradle 行为不符合预期] --> B{1. echo 变量有值吗?}
+    B -->|无| B1[变量未生效<br/>新开终端 / 检查拼写 / 写错文件]
+    B -->|有| C{2. where/which 命中预期目录?}
+    C -->|否| C1[Path 顺序或条目有问题<br/>把 %GRADLE_HOME%\bin 提前]
+    C -->|是| D{3. gradle -v 版本与 JVM 正确?}
+    D -->|否| D1[JAVA_HOME 与 Gradle 版本不兼容<br/>或 Path 里另一个 gradle 抢先]
+    D -->|是| E{4. Gradle user home 是你设的目录?}
+    E -->|否| E1[被 IDE 设置 / -g 参数 / gradle.properties 覆盖]
+    E -->|是| F[环境变量没问题<br/>去看依赖仓库与网络配置]
+```
+
+图解说明：
+
+- 四步是一条**单向收敛**的链路：上一步不通过就不要看下一步，否则会在错误的层面浪费时间。
+- 第 3 步是分水岭：版本或 JVM 不对，说明「找得到但用错了」；第 4 步不对，说明配置被更高优先级的来源覆盖了。
+- 四步全过还出问题，基本可以判定问题不在环境变量，而在 `repositories {}`、代理或依赖坐标。
+
+
 
 ## 十四、小结
 

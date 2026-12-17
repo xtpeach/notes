@@ -7,11 +7,35 @@ source: OneNote 本地全文索引导出
 
 # node.js<环境配置>
 
+> **一句话**：环境配置的本质是「让系统在任何目录都能找到 node 和 npm」；Windows 靠 PATH，Linux 靠环境变量或软链接——而 npm 因为依赖包内相对路径，比 node 本体更容易断链。
+
 ## 背景
 
 Node.js 是基于 Chrome V8 引擎的 JavaScript 运行时，让 JS 脱离浏览器在服务器端执行。它由可执行文件 `node`（解释执行 JS 的运行时本体）和自带的包管理器 `npm` 组成，两者在安装目录下同生共息。与 Python 一样，装完 Node.js 之后要做的事本质上只有一件：让操作系统在任意目录都能找到 `node` 和 `npm` 这两个可执行文件——Windows 下靠配置 PATH 环境变量，Linux 下既可以配环境变量，也可以建软链接。本文记录 Windows 与 Linux 两个平台的配置方法，以及 Linux 下安装时一个典型的 `Cannot find module 'npmlog'` 故障的完整处理过程，并借此讲清 Node.js 安装包内部的目录结构。
 
 Windows 平台最简单的安装方式是从官网下载 `.msi` 安装包，安装时勾选 "Add to PATH"，安装程序会自动把 Node.js 目录写入环境变量；`.zip` 免安装版则需要手工配置，方法见下节。Linux 平台常见三种安装途径：解压官方编译好的二进制包（形如 `node-vX.Y.Z-linux-x64.tar.xz`）、用发行版包管理器安装、用版本管理工具（如 nvm）安装。无论哪条途径，最终目标都一样：把可执行文件暴露进 PATH。
+
+```mermaid
+flowchart TD
+    A["在终端敲 node / npm"] --> B{"操作系统去哪找?"}
+    B --> C["查 PATH<br/>按顺序逐个目录尝试"]
+    C --> D{"命中 node 可执行文件?"}
+    D -->|是| E["执行 node"]
+    D -->|否| F["command not found<br/>环境没配好"]
+    E --> G{"npm 呢?"}
+    G -->|走 bin/npm 包装脚本| H["脚本按相对路径<br/>../lib/node_modules/npm/..."]
+    G -->|软链/改名后直接命中 npm-cli.js| I["相对路径仍然成立"]
+    H --> J{"相对路径解析成功?"}
+    J -->|是| K["npm 正常运行"]
+    J -->|否| L["Cannot find module 'npmlog'<br/>相对结构被破坏"]
+```
+
+图解说明：
+
+- 整条链的关键分叉在「node 本体」与「npm 入口」：**node 按绝对路径自足，npm 靠相对路径找依赖**。
+- node 只要被 PATH 命中就能跑，npm 还要保证入口脚本与 `lib/node_modules/npm` 的相对位置成立。
+- `Cannot find module 'npmlog'` 就是最后那个分支：命令找到了，但它引用的模块找不到。
+- 理解这张图，两个平台的环境问题都能化归为同一个问题——"命令解析到哪里、它又去哪里找依赖"。
 
 ## Windows 配置
 
@@ -40,6 +64,32 @@ where node  # 确认解析到的是 D:\nodejs\node.exe
 ```
 
 三条命令都有正常输出且 `where` 指向预期目录，配置即成功。
+
+```text
+为什么只加一个目录就够
+
+  D:\nodejs\
+   ├─ node.exe        ← 命令 node 的目标
+   ├─ npm             ← 类 Unix 环境调用的入口脚本
+   ├─ npm.cmd         ← cmd 调用的入口脚本
+   ├─ npx.cmd
+   └─ node_modules\
+       ├─ npm\        ← npm 自身（它也是"装在 node_modules 里的包"）
+       └─ <全局包>\   ← npm install -g 的产物
+
+  PATH += D:\nodejs   →  node / npm / npx 全部可执行
+
+  若改了 prefix（如 D:\nodejs\node_global）：
+    全局包的命令入口落在新目录 → 新目录也要进 PATH
+    否则 tsc / eslint 这类全局命令会"不是内部或外部命令"
+```
+
+图解说明：
+
+- 因为 node 与 npm 的入口都在**同一个目录**下，所以 PATH 只需追加一条。
+- Windows 上 npm 有两个入口文件（`npm` 与 `npm.cmd`），分别服务类 Unix 环境与 cmd。
+- npm 自身也是"装在 node_modules 里的包"，这是它容易断链的结构性原因。
+- 一旦自定义了 prefix，全局包入口就挪到了新目录，PATH 必须跟着追加新目录。
 
 **安装方式的选择**：`.msi` 安装包适合大多数场景，装完即用、自动配 PATH、自带卸载入口；`.zip` 免安装版适合"绿色部署"——比如只想在某个项目目录里放一份 Node、或没有管理员权限的机器（解压到用户目录 + 手工配用户级 PATH 即可，不需要动系统设置）。两种方式的运行时本体完全一致，差异只在"谁来配环境变量"。无论哪种方式，都建议从官网下载并校验来源，不要使用来路不明的整合包。
 
@@ -76,6 +126,29 @@ node-vX.Y.Z-linux-x64/
 
 `bin/npm` 这个入口脚本内部要按**相对路径**去引用 `lib/node_modules/npm` 下的代码。修改后执行 `source ~/.bashrc` 使配置对当前会话生效，然后 `node -v`、`npm -v` 验证。
 
+```text
+三个变量的分工
+
+  NODE_HOME = /nodejs路径/node-vX.Y.Z-linux-x64
+      │  根目录，升级时只改这一处
+      │
+      ├─ PATH += $NODE_HOME/bin
+      │      → bin/ 里有 node 可执行文件 + npm/npx 入口脚本
+      │      → 解决"命令能不能敲出来"
+      │
+      └─ NODE_PATH = $NODE_HOME/lib/node_modules
+             → lib/node_modules/ 下放着 npm 自身与全局包
+             → 解决"require() 能不能找到模块"
+             → 新版生态不推荐依赖它，仅作老环境兜底
+```
+
+图解说明：
+
+- `NODE_HOME` 是"锚点"：把它单独抽出来，升级时只需改一处，`PATH` 与 `NODE_PATH` 不用动。
+- `PATH` 解决**命令**（node/npm 能否敲出来），`NODE_PATH` 解决**模块**（require 能否找到），两者层次不同。
+- 注意 `NODE_PATH` 指的是 `lib/node_modules` 这一层，不是 `bin`。
+- 现代项目应把依赖装在项目内，NODE_PATH 只是老环境的兼容写法。
+
 ### 方式二：软链接方式
 
 不修改 PATH，也可以把可执行文件软链接到已在 PATH 中的目录（如 `/usr/local/bin`）。以下命令需要 root 权限（提示符 `#`）：
@@ -92,6 +165,25 @@ node-vX.Y.Z-linux-x64/
 还有第三种轻量做法：把 `$NODE_HOME/bin` 的内容整体复制（而非链接）到 `/usr/local/bin`，或用 `cp -r` 把解压目录搬到 /usr/local 下。复制方式彻底避免相对路径问题，但会占用双份磁盘且升级时要重新复制；实践中 node 用绝对路径软链、npm 出问题时改链 npm-cli.js，是最常见的组合。
 
 验证软链接是否建对，可以用 `ls -l` 查看链接指向，用 `readlink -f 命令名` 追到最终的真实文件：
+
+```mermaid
+flowchart TD
+    A["ln -s 源 目标"] --> B{"源是什么?"}
+    B -->|"node 可执行文件<br/>（按绝对路径自足）"| C["怎么链都行<br/>✓ 稳定"]
+    B -->|"bin/npm 包装脚本<br/>（靠相对路径找依赖）"| D{"相对结构还成立吗?"}
+    D -->|"链接建在原 bin 目录内"| E["../lib/node_modules/npm 可达<br/>✓ 正常"]
+    D -->|"链接建到别处 / 目录被移动"| F["相对路径落空<br/>✘ Cannot find module 'npmlog'"]
+    F --> G["修复：在 bin 目录内<br/>ln -s ../lib/node_modules/npm/bin/npm-cli.js<br/>再 mv npm-cli.js npm"]
+    C --> H["升级时重建链接即可"]
+    E --> H
+```
+
+图解说明：
+
+- 软链接本身很简单，**风险全在"源是不是靠相对路径工作"**：node 自足所以稳，npm 依赖包内结构所以脆。
+- 链接建在原 `bin` 目录内时，`../lib/...` 能正确解析；建到别处或目录搬过就断了。
+- 修复思路是绕过包装脚本，直接链到 npm 的真正入口 `npm-cli.js`，且**在 bin 目录内部建相对链接**。
+- 升级 Node 时所有软链接都要重建，这是软链方案的主要维护成本。
 
 ### 故障排查：Cannot find module 'npmlog'
 
@@ -134,6 +226,34 @@ mv npm-cli.js npm
 3. 检查同目录树中 `lib/node_modules/npm` 是否完整（npmlog 等依赖目录存在与否）；
 4. 若入口脚本依赖相对路径，确认其与 lib 的相对关系成立；不成立则改链 npm-cli.js。
 
+```text
+故障现场与修复后的对比
+
+修复前（包装脚本 + 相对路径落空）
+  /usr/local/bin/npm ──► 解压目录/bin/npm（包装脚本）
+                              │ 运行时按 ../lib/node_modules/npm/... 找依赖
+                              ▼
+                         相对路径解析失败
+                              ▼
+                    Error: Cannot find module 'npmlog'
+
+修复后（在 bin 目录内改链 npm-cli.js）
+  bin/npm  ══► ../lib/node_modules/npm/bin/npm-cli.js
+              （同目录树内的相对链接，结构必然成立）
+                              │
+                              ▼
+                    npmlog 等依赖按包内结构正常加载 ✓
+
+关键：相对链接建在 bin 目录"内部"，所以 ../lib 永远指向正确位置
+```
+
+图解说明：
+
+- 修复前的问题不在 npm 本身，而在**入口脚本的相对路径解析基准被破坏了**。
+- 修复动作的巧妙之处：不是去改路径，而是换成一个相对关系必然成立的链接（在 bin 内链 `../lib/...`）。
+- 换上 `npm-cli.js` 后命令直接命中 npm 的真正入口，不再经过包装脚本，依赖路径自然正确。
+- 排查清单的四步本质是「定位真实文件 → 确认依赖完整 → 确认相对关系」，任何 Cannot find module 都适用。
+
 ## 两种平台配置思路的对比
 
 把 Windows 与 Linux 的配置并排看，会发现它们是同一个问题的两种解法：
@@ -147,6 +267,31 @@ mv npm-cli.js npm
 | 多版本方案 | py 式启动器思路 / 手工切 PATH | nvm 按会话切换 |
 
 一个值得记住的原则：**软链接/PATH 只是"找到入口"的手段，入口脚本内部的相对路径依赖才是稳定性的关键。** node 本体自足，怎么暴露都行；npm 依赖包内相对结构，暴露方式稍有不慎就断链。理解了这一点，两个平台的环境问题都能化归为同一个问题——"命令解析到哪里、它又去哪里找依赖"。
+
+```mermaid
+flowchart LR
+    subgraph Windows
+        W1["装 node"] --> W2["加一条 PATH<br/>D:\nodejs"]
+        W2 --> W3["node + npm 都可用"]
+        W3 --> W4["坑: 不重开终端<br/>商店别名劫持"]
+    end
+    subgraph Linux
+        L1["解压二进制包"] --> L2{"选哪种暴露方式"}
+        L2 -->|环境变量| L3["NODE_HOME + PATH<br/>（可选 NODE_PATH）"]
+        L2 -->|软链接| L4["ln -s 到 /usr/local/bin"]
+        L2 -->|复制| L5["cp 到 /usr/local/bin<br/>占双份磁盘"]
+        L3 --> L6["坑: 忘记 source / 权限"]
+        L4 --> L7["坑: 相对路径断链 npmlog"]
+        L5 --> L8["坑: 升级要重新复制"]
+    end
+```
+
+图解说明：
+
+- 两个平台是**同一个问题的两种解法**：都是"让命令解析得到"，只是手段不同。
+- Windows 只需一条 PATH（因为 node 与 npm 同目录），Linux 则有三种暴露方式各带各的坑。
+- 软链接最省事但最容易断链（npmlog 案例），复制最稳但占空间且升级麻烦。
+- 无论哪种方案，最后都要落到同一条原则：入口找到之后，它内部的相对路径依赖才是稳定性关键。
 
 ## 常用验证与后续配置
 
@@ -165,6 +310,26 @@ npm config set registry https://registry.npmmirror.com
 
 npm 的全局配置文件是用户目录下的 `.npmrc`，项目级的 `.npmrc` 放在项目根目录，作用范围逐级覆盖。多版本需求（不同项目依赖不同 Node 版本）建议使用 nvm 类版本管理工具，它按 shell 会话自动管理各版本的 PATH 切换，避免手工维护软链接；具体安装方式以工具官方文档为准。
 
+```text
+验证三连 + 两条命令各自的意义
+
+  node -v              版本号         → 命令能解析到
+  npm -v               npm 版本       → npm 自身依赖链完整（能过 npmlog 这关）
+  where/which node     实际路径       → 命中的是预期那份（排查多版本）
+
+  node -e "console.log('ok')"        → 解释器真的能跑 JS（不只是 --version）
+  npm config get registry           → 源配置正确（国内环境影响安装速度）
+
+  五条都正常 = 环境配置完成
+```
+
+图解说明：
+
+- `node -v` 与 `npm -v` 是最基础的验证，但 `npm -v` 更有价值：它能跑通说明 npm 的依赖链没断。
+- `where`/`which` 用来确认命中的到底是哪一份 Node，多版本共存时必查。
+- `node -e` 验证的是"解释器真能执行代码"，比只看版本号更进一步。
+- 源配置虽不属于环境变量，但直接影响后续装包体验，配完顺手确认一下。
+
 ## 常见问题与注意事项
 
 1. **配置不生效**：环境变量写进了配置文件但当前 shell 没有重新加载，执行 `source ~/.bashrc` 或重开终端；Windows 下同理要新开命令行窗口。
@@ -174,6 +339,33 @@ npm 的全局配置文件是用户目录下的 `.npmrc`，项目级的 `.npmrc` 
 5. **npx 与 npm**：Node.js 较新版本自带 npx（临时执行包内命令的工具），它同样位于 bin 目录，配好 PATH 后自然可用。
 6. **软链接用绝对路径还是相对路径**：`ln -s` 的源参数写绝对路径直观但目录搬家后失效；写相对路径则要求相对关系始终成立。本文故障的修复恰恰是利用了"在 bin 目录内建相对链接"的技巧，两种写法各有利弊，按场景选择。
 7. **版本时效**：文中出现的 node-v6.11.1、node-v8.3.0 均为很老的版本，其目录结构与入口脚本形态和现在的新版本可能不同；现代 LTS 版本用 .msi/.tar.xz 官方包或 nvm 安装一般不会遇到 npmlog 这类问题。文中的具体版本号、目录名仅为示例，以实际使用版本为准。
+
+```text
+报错类型 → 首要怀疑对象
+
+  command not found
+      → PATH 没配 / 没 source / 没重开终端
+      → 次要：装在了用户目录但配到了系统变量
+
+  Cannot find module 'xxx'
+      → 入口脚本的相对路径断了（本文 npmlog 案例）
+      → 或安装包解压不完整（xz 格式不支持）
+
+  EACCES
+      → 全局安装目录无写权限
+      → 修 prefix 归属或用 nvm，别长期用 root
+
+  多版本行为诡异
+      → which/where 看命中哪一份
+      → 交给 nvm 按会话管理
+```
+
+图解说明：
+
+- 四类报错各有**首要怀疑对象**，先按表定位再动手，比逐个试命令快。
+- `Cannot find module` 的第一反应应该是"相对路径断了"而不是"模块没装"——这是本文案例给出的最重要教训。
+- EACCES 的正解是修目录归属或用版本管理器，长期 root 跑 npm 会留下安全与权限隐患。
+- 多版本场景一旦出现"行为诡异"，先查命中路径，其余都是猜测。
 
 ## 小结
 

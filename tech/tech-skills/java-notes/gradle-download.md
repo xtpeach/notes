@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Gradle 下载
 
+> **一句话**：Gradle 是解压即用的绿色软件，下载 `-bin.zip`、解压到无空格无中文的路径、校验 SHA-256、用 `gradle -v` 验证即可；正式项目一律用项目内 Wrapper 锁定版本。
+
 Gradle 下载
 
 下载地址：  https://gradle.org/releases/
@@ -56,6 +58,33 @@ Gradle 采用「主版本号.次版本号.修订号」的形式，例如 `8.5`�
 | sources | `-src.zip` | Gradle 自身源码 | 研究/二次开发 Gradle |
 
 如果只是构建项目，选 `-bin.zip` 即可；IDE 在生成 Wrapper 时若希望带离线文档，可指定 `--distribution-type all`。
+
+### 下载决策路径
+
+```mermaid
+flowchart TD
+    A[需要一份 Gradle] --> B{项目里已有 gradlew 吗?}
+    B -->|有| C[直接 ./gradlew build<br/>不用装系统 Gradle]
+    B -->|没有| D{要做什么?}
+    D -->|新建工程骨架 gradle init<br/>调试构建脚本/写插件| E[需要本机装一份]
+    D -->|只是构建别人给的项目| C
+    E --> F{网络环境?}
+    F -->|可直连 services.gradle.org| G[官网下载 -bin.zip]
+    F -->|国内网络| H[镜像站下载<br/>下载后务必校验 SHA-256]
+    F -->|内网/离线| I[自建 Nexus/Nginx 分发<br/>或包管理器 + 预置缓存]
+    G --> J[解压到无空格无中文路径]
+    H --> J
+    I --> J
+    J --> K[gradle -v 验证版本与 JVM]
+    K --> L[生成 Wrapper 锁定项目版本]
+```
+
+图解说明：
+
+- 判定的第一刀不是「装不装」，而是「项目是否已经自带 Wrapper」——自带的话装系统 Gradle 反而可能引入版本不一致。
+- 镜像站只是换下载地址，**校验步骤不能省**，因为镜像同步未完成时会拿到截断的包。
+- 无论从哪条路拿到安装包，最后一步都应该是「生成 Wrapper」，把版本固定在项目里。
+
 
 ## 三、下载渠道
 
@@ -127,6 +156,35 @@ gradle-8.5/
 ├── media/          # 文档资源（-all 才有）
 └── src/            # 源码（-all 才有）
 ```
+
+四条获取渠道的定位：
+
+```mermaid
+mindmap
+  root((Gradle 获取渠道))
+    官网 releases
+      services.gradle.org/distributions
+      版本最全 权威
+      附带 sha256/sha512
+    国内镜像
+      腾讯云 / 阿里云等
+      加速 但需自行校验
+      目录结构与同步频率会变
+    包管理器
+      brew / sdkman / choco / winget
+      省心 自动链接 PATH
+      版本切换不如手工灵活
+    项目内 Wrapper
+      gradlew + gradle-wrapper.properties
+      团队协作最佳实践
+      distributionUrl 可改内网地址
+```
+
+图解说明：
+
+- 四条渠道不是互斥的：常见组合是「开发机用 SDKMAN 装一份 + 项目里用 Wrapper 锁定版本」。
+- 只有官网与镜像属于「下载压缩包」，包管理器与 Wrapper 都是「自动帮你下载并管理」的方式。
+- 内网环境下最终都会收敛到「改 `distributionUrl` 指向内部仓库」这一种做法。
 
 ## 四、校验完整性
 
@@ -210,6 +268,36 @@ gradle wrapper --gradle-version 8.5
 ./gradlew --offline build  # 离线构建（依赖需已在缓存中）
 ```
 
+Wrapper 的首次运行到底发生了什么：
+
+```mermaid
+sequenceDiagram
+    participant U as 开发者
+    participant W as gradlew / gradlew.bat
+    participant P as gradle-wrapper.properties
+    participant H as GRADLE_USER_HOME/wrapper/dists
+    participant S as services.gradle.org 或内网镜像
+    U->>W: ./gradlew build
+    W->>P: 读取 distributionUrl / distributionPath
+    W->>H: 检查该发行包是否已缓存
+    alt 已缓存
+        H-->>W: 直接使用解压好的 Gradle
+    else 首次运行
+        W->>S: 下载 gradle-x.y-bin.zip
+        S-->>W: zip 包
+        W->>H: 解压并写入缓存（目录名为 URL 的哈希）
+        H-->>W: 可用的 Gradle 发行版
+    end
+    W->>W: 用该版本 Gradle 执行 build
+    W-->>U: BUILD SUCCESSFUL
+```
+
+图解说明：
+
+- Wrapper 的本质是「一个脚本 + 一个很小的 jar + 一份 properties」，真正干活的是它按 `distributionUrl` 取回来的那份 Gradle。
+- 发行包缓存目录名是 URL 的哈希值，所以**不要手工往里塞文件**，改 `distributionUrl` 才是正确姿势。
+- 首次运行慢（要下载发行版 + 依赖），之后命中缓存就很快；CI 上把这个目录持久化能省掉每次的下载。
+
 若内网环境无法访问 `services.gradle.org`，可以把 `distributionUrl` 改成内网 Nexus / 镜像地址；也可以预先把 zip 放到 `GRADLE_USER_HOME/wrapper/dists/` 对应目录（目录名是 URL 的哈希值，不建议手工拼，直接改 URL 更稳妥）。
 
 ## 七、常见问题与注意事项
@@ -262,6 +350,30 @@ BUILD SUCCESSFUL in 4s
 - `> Task :xxx` 表示执行的任务；`NO-SOURCE` 表示该任务没有输入文件被跳过（例如没有 `resources` 目录）；
 - `BUILD SUCCESSFUL` 是构建成功的标志；失败时会有 `> Task :xxx FAILED` 并在后面跟异常栈，**从第一个 FAILED 任务往下看**，后面大量任务会被标记为 `SKIPPED`，无需逐一排查；
 - 结尾的 `actionable tasks: N executed` 告诉你实际执行了多少任务。**第二次执行同样的命令时，Gradle 会显示 `UP-TO-DATE`**，这就是增量构建——输入没变的任务不会重复执行。
+
+任务状态与「失败后往哪看」：
+
+```mermaid
+stateDiagram-v2
+    [*] --> 待执行
+    待执行 --> 执行中: 依赖任务已完成
+    待执行 --> SKIPPED: 前置任务失败
+    待执行 --> UP-TO-DATE: 输入输出未变化
+    待执行 --> NO-SOURCE: 没有输入文件
+    执行中 --> 成功
+    执行中 --> FAILED: 抛出异常
+    成功 --> [*]
+    UP-TO-DATE --> [*]
+    NO-SOURCE --> [*]
+    SKIPPED --> [*]
+    FAILED --> [*]
+```
+
+图解说明：
+
+- `UP-TO-DATE` 与 `NO-SOURCE` 都不是失败：前者是增量构建跳过，后者是「没有 `resources` 目录」这类无输入情况。
+- 出现 `FAILED` 时，后面大量任务会被标为 `SKIPPED`，**只有第一个 `FAILED` 才是根因**，不要逐个排查被跳过的任务。
+- 加 `--stacktrace` / `--info` 只对定位第一个失败任务有意义；先看失败任务名，再决定是编译、测试还是依赖解析问题。
 
 再试几个常用命令，建立对 Gradle 的直觉：
 
@@ -318,6 +430,66 @@ Gradle 是绿色软件，卸载很简单：
 - **生命周期**：Gradle 的构建分为「初始化 → 配置 → 执行」三个阶段。配置阶段会执行所有构建脚本（此时还没有任何 Task 真正跑），所以**不要在脚本顶层写耗时操作**，应写在 `doLast {}` 或任务动作里；
 - **依赖管理**：`dependencies {}` 声明依赖，`repositories {}` 声明仓库，依赖解析结果会缓存到 `GRADLE_USER_HOME/caches/modules-2/`；
 - **增量构建与构建缓存**：输入未变的任务显示 `UP-TO-DATE`；开启构建缓存（`org.gradle.caching=true`）后，相同输入的结果还能跨机器复用。
+
+构建生命周期与依赖解析：
+
+```mermaid
+flowchart TD
+    A[gradle build] --> B[初始化阶段<br/>读 settings.gradle<br/>确定参与构建的 Project]
+    B --> C[配置阶段<br/>执行全部 build.gradle<br/>注册 Task 及其依赖关系<br/>此时没有任务真正执行]
+    C --> D[生成任务执行图 DAG]
+    D --> E[执行阶段<br/>按拓扑序执行 Task]
+    E --> F{输入是否变化?}
+    F -->|否| F1[UP-TO-DATE 跳过]
+    F -->|是| F2[执行 Action<br/>doFirst / doLast]
+    F1 --> G
+    F2 --> G[BUILD SUCCESSFUL / FAILED]
+    C -.解析依赖.-> H[repositories 声明仓库]
+    H --> I[GRADLE_USER_HOME/caches/modules-2<br/>命中缓存则不联网]
+    I --> J[未命中则下载<br/>校验后写入缓存]
+    J --> E
+```
+
+图解说明：
+
+- 配置阶段会**执行所有构建脚本**，所以顶层写耗时操作（网络请求、大循环）会让每次构建都变慢，应放进 `doLast {}`。
+- 执行阶段的顺序由 Task 之间的依赖关系决定，不是书写顺序；`gradle build` 之所以能跑编译、测试、打包，是因为 `build` 依赖 `check` 与 `assemble`。
+- `UP-TO-DATE` 来自增量构建：Gradle 比较任务的输入输出快照，输入没变就不重复执行——这也是「第二次构建特别快」的原因。
+
+Java 插件的任务依赖关系（ASCII 版）：
+
+```text
+                       ┌──────────┐
+                       │  build   │
+                       └────┬─────┘
+              ┌─────────────┴─────────────┐
+              ▼                           ▼
+        ┌──────────┐                ┌──────────┐
+        │ assemble │                │  check   │
+        └────┬─────┘                └────┬─────┘
+             ▼                           ▼
+        ┌──────────┐                ┌──────────┐
+        │   jar    │                │   test   │
+        └────┬─────┘                └────┬─────┘
+             ▼                           ▼
+        ┌──────────┐                ┌──────────────┐
+        │ classes  │                │ testClasses  │
+        └────┬─────┘                └──────┬───────┘
+             ├──────────────┬───────────────┤
+             ▼              ▼               ▼
+       ┌────────────┐ ┌────────────────┐ ┌──────────────────┐
+       │compileJava │ │processResources│ │compileTestJava   │
+       └────────────┘ └────────────────┘ └──────────────────┘
+             │                                  │
+             └──────────► 依赖解析 ◄────────────┘
+                    repositories {} → caches/modules-2
+```
+
+图解说明：
+
+- `build` 本身不干活，它只是把 `assemble`（产出物）和 `check`（校验）两条链拉起来。
+- `classes` 是「编译 + 处理资源」的聚合任务，`testClasses` 同理，所以 `gradle classes` 能快速只跑主代码编译。
+- 依赖解析发生在真正需要 classpath 的任务之前，解析结果缓存在 `caches/modules-2/`，`--offline` 就是强制只用缓存。
 
 一个最小构建脚本示例：
 

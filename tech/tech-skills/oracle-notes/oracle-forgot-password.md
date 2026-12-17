@@ -9,6 +9,8 @@ source: OneNote 本地全文索引导出
 
 Oracle<忘记密码>
 
+> **一句话**：忘谁就用「另一个还能登录的最高权限账号」去 `ALTER USER` 重置它；SYS 与 SYSTEM 全忘时，走操作系统认证 `connect / as sysdba` 这条免密旁路——能登录数据库服务器本机的人，事实上就拥有最高权限。
+
 ## 一、背景与总体思路
 
 Oracle 数据库的用户密码与操作系统账号无关，全部存储在数据库内部的数据字典中（`USER$` 等基表，经过不可逆散列处理）。日常运维中最常见的状况是：应用账号、开发账号长期不用，密码遗忘；也可能是接手了一个没有交接文档的历史库，SYS/SYSTEM 密码无从得知。处理思路按「忘了谁」分三种情况，由易到难：
@@ -23,6 +25,38 @@ Oracle 数据库的用户密码与操作系统账号无关，全部存储在数�
 
 - **确认目标库**：`tnsping <服务名>` 或查看 `tnsnames.ora`，明确要操作的是哪个实例/服务；在数据库服务器本机则确认 `ORACLE_SID` 环境变量指向正确。
 - **确认账号现状**：如果手里还有任一可登录的 DBA 账号，先查 `DBA_USERS` 看目标账号的 `ACCOUNT_STATUS`——有时根本不是密码忘了，而是账号被 Profile 策略锁定或过期了，处理动作完全不同。
+
+### 处理路径决策树
+
+```mermaid
+flowchart TD
+    A["某个账号登录不上"] --> B{"先查 DBA_USERS.ACCOUNT_STATUS<br/>能查到的话"}
+    B -->|LOCKED| B1["ALTER USER ... ACCOUNT UNLOCK"]
+    B -->|EXPIRED| B2["重置密码即解除过期"]
+    B -->|OPEN 但报 ORA-01017| C["确实是密码问题"]
+    B -->|查不到：没有可用 DBA 账号| D
+    C --> E{"忘了谁的密码?"}
+    E -->|普通业务用户| F["用 SYS 或 SYSTEM 登录<br/>ALTER USER 目标账号"]
+    E -->|SYSTEM| G["用 SYS 登录<br/>ALTER USER SYSTEM"]
+    E -->|SYS| H["用 SYSTEM 或任意 SYSDBA 登录<br/>ALTER USER SYS"]
+    E -->|SYS 与 SYSTEM 都忘| D["服务器本机 + 操作系统认证"]
+    D --> D1["su - oracle<br/>确认 ORACLE_SID / ORACLE_HOME"]
+    D1 --> D2["sqlplus /nolog<br/>connect / as sysdba"]
+    D2 --> D3["实例未启动则先 STARTUP<br/>再执行 ALTER USER"]
+    F --> Z["用新密码试连验证<br/>并同步应用侧连接池配置"]
+    G --> Z
+    H --> Z
+    D3 --> Z
+    B1 --> Z
+    B2 --> Z
+```
+
+图解说明：
+
+- 第一步不是改密码，而是**先看账号状态**：`ACCOUNT_STATUS` 里的 `LOCKED` / `EXPIRED` / `EXPIRED & LOCKED` 分别对应不同动作，很多时候根本不是密码忘了。
+- 决策树的三条主干对应三种权限来源：数据库内 DBA 账号（前两支）→ 服务器本机操作系统账号（第三支）；无论走哪支，最后都落到同一条 `ALTER USER ... IDENTIFIED BY ...`。
+- 最后一步「用新密码试连 + 同步应用连接池」不能省：只改数据库不改应用，连接池会拿旧密码反复重试，把刚解锁的账号再锁回去。
+- 走操作系统认证那条支路时有个前置条件：实例未启动时 `connect / as sysdba` 连到的是 idle 实例，必须先 `STARTUP` 才能改密（改密要读写数据字典）。
 
 ## 二、场景一：忘记除 SYS、SYSTEM 用户之外的用户的登录密码
 
@@ -104,6 +138,70 @@ alter user system identified by newpassword;
 - 多实例环境注意先确认连到的实例（`SELECT instance_name FROM v$instance;`）是目标库，避免改错环境。
 - 完成后建议立即评估新密码强度，并检查审计日志中是否有异常登录记录。
 
+### 操作系统认证的完整时序
+
+```mermaid
+sequenceDiagram
+    participant OS as 操作系统用户 oracle
+    participant SP as SQL*Plus
+    participant DB as 实例 orcl
+    OS->>OS: su - oracle<br/>确认 ORACLE_SID / ORACLE_HOME
+    OS->>SP: sqlplus /nolog
+    SP-->>OS: 进入 SQL> 但未连接
+    OS->>SP: connect / as sysdba
+    SP->>DB: 本地 IPC 连接，携带 OS 用户身份
+    DB->>DB: 检查 OS 用户是否属于 dba 组
+    alt 属于 dba 组
+        DB-->>SP: Connected. 或 Connected to an idle instance.
+        OS->>SP: alter user sys identified by newpassword;
+        SP->>DB: 写数据字典（要求数据库 OPEN）
+        DB-->>SP: User altered.
+        OS->>SP: alter user system identified by newpassword;
+        DB-->>SP: User altered.
+    else 不属于 dba 组
+        DB-->>SP: insufficient privileges
+    end
+```
+
+图解说明：
+
+- `connect / as sysdba` 里的空用户名就是「用操作系统身份代替口令」的信号：数据库此时不去校验任何密码，只看当前 OS 用户是否在 dba 组。
+- 两处失败点要分清：`insufficient privileges` 是身份不被认可（用户组问题）；`Connected to an idle instance` 是连上了但库没打开，此时必须先 `STARTUP` 才能改密（改密要读写数据字典）。
+- 远程机器没有操作系统认证资格，这条路径只在本机有效；远程 SYSDBA 只能靠口令文件。
+- 两条 `ALTER USER` 返回 `User altered.` 后密码立即生效，无需重启实例，也不需要刷新口令文件（新版本会自动同步）。
+
+### 应用连接池的旧密码死循环
+
+```text
+  1. DBA 重置密码  ──►  2. 应用配置未同步
+                              │
+                              ▼
+              3. 连接池用旧密码重建连接 → ORA-01017
+                              │
+                              ▼
+              4. FAILED_LOGIN_ATTEMPTS 计数 +1（Profile 策略）
+                              │
+                              ▼
+              5. 达到上限 → 账号被锁定 ORA-28000
+                              │
+                              ▼
+              6. DBA 解锁 → 回到第 3 步，无限循环 ♻
+
+  正确顺序（把影响控制在秒级）：
+    ① 与应用方约定变更窗口
+    ② 先改应用配置（配置中心 / 密钥管理）
+    ③ 再改数据库密码
+    ④ 刷新或重启连接池，验证连接恢复
+    ⑤ 观察审计日志，确认没有旧凭据仍在重试
+```
+
+图解说明：
+
+- 死循环的根因是「数据库侧改了、应用侧没改」，而 Profile 的失败次数限制会把「重试」放大成「锁定」，让问题从「连不上」升级成「账号被锁」。
+- 因此重置被应用使用的账号时，**顺序**比命令本身更重要：先应用后数据库，中间窗口内新旧密码同时有效才安全。
+- 解锁只是治标；只要旧凭据还在被使用，账号就会再次被锁——排障时一定要去应用侧确认配置是否真的生效（含多套环境、多份配置文件的可能）。
+- 审计日志是验证手段：重置完成后观察是否仍有 `ORA-01017` 的失败登录记录，能确认有没有漏改的调用方。
+
 ## 五、三种场景处理路径速查
 
 | 场景 | 入口 | 关键命令 |
@@ -147,6 +245,67 @@ ALTER SYSTEM KILL SESSION 'sid,serial#' IMMEDIATE;
 另一个常见的连带问题是「应用连接池里的旧密码」：重置密码后，应用侧必须同步更新配置并重启或刷新连接池，否则连接池会用旧密码不断重建连接，反复触发 `ORA-01017` 与 FAILED_LOGIN_ATTEMPTS 计数，最终把刚解锁的账号又锁回去。重置任何被应用使用的账号前，先和负责该应用的同事对好变更窗口，按「先改应用配置、再改数据库密码、最后验证连接池恢复」的顺序执行，把影响控制在秒级。
 
 另一个常见的连带问题是「应用连接池里的旧密码」：重置密码后，应用侧必须同步更新配置并重启或刷新连接池，否则连接池会用旧密码不断重建连接，反复触发 `ORA-01017` 与 FAILED_LOGIN_ATTEMPTS 计数，最终把刚解锁的账号又锁回去。重置任何被应用使用的账号前，先和负责该应用的同事对好变更窗口。
+
+### 密码的完整生命周期
+
+```mermaid
+stateDiagram-v2
+    [*] --> 创建: CREATE USER ... IDENTIFIED BY
+    创建 --> 正常使用: 登录成功，FAILED_LOGIN_ATTEMPTS 计数归零
+    正常使用 --> 失败累计: 连续输错密码
+    失败累计 --> 正常使用: 成功登录一次即清零
+    失败累计 --> 锁定: 达到 FAILED_LOGIN_ATTEMPTS
+    锁定 --> 自动解锁: PASSWORD_LOCK_TIME 到期
+    锁定 --> 手工解锁: ALTER USER ... ACCOUNT UNLOCK
+    自动解锁 --> 正常使用
+    手工解锁 --> 正常使用
+    正常使用 --> 临期: 接近 PASSWORD_LIFE_TIME
+    临期 --> 宽限期: 过期后进入 PASSWORD_GRACE_TIME<br/>登录时提示改密
+    宽限期 --> 正常使用: 用户自行改密
+    宽限期 --> 过期锁定: 宽限期结束仍未改
+    过期锁定 --> 正常使用: DBA 重置密码
+    正常使用 --> 禁用: ALTER USER ... ACCOUNT LOCK<br/>（僵尸账号先锁观察）
+    禁用 --> [*]: 确认无用后 DROP
+```
+
+图解说明：
+
+- 这张状态图解释了为什么「改密」能一次解决多个问题：重置密码同时解除过期状态，而锁定需要单独 `ACCOUNT UNLOCK`。
+- 两条独立的失败路径值得注意：**失败次数**导致锁定、**生命周期**导致过期，它们互不影响但都会表现为「登不上」。
+- 宽限期是容易被忽略的一环：过期后并非立刻不可用，而是先进入提示改密的窗口，监控告警应该在这个阶段就介入。
+- 治理视角看这张图：僵尸账号的正确处置是「先 LOCK 观察、再 DROP」，而不是直接删除。
+
+```text
+Profile 密码参数速查（阈值按企业安全规范调整）
+
+  ┌──────────────────────────┬────────────────────────────────────┐
+  │ 参数                       │ 含义                                │
+  ├──────────────────────────┼────────────────────────────────────┤
+  │ FAILED_LOGIN_ATTEMPTS     │ 连续失败多少次锁定                    │
+  │ PASSWORD_LOCK_TIME        │ 锁定持续多久后自动解锁（天）           │
+  │ PASSWORD_LIFE_TIME        │ 密码有效期（天）                       │
+  │ PASSWORD_GRACE_TIME       │ 过期后的宽限期（天），期间提示改密      │
+  │ PASSWORD_REUSE_TIME       │ 多少天内不许复用旧密码                 │
+  │ PASSWORD_REUSE_MAX        │ 至少改过多少次才能复用                 │
+  │ PASSWORD_VERIFY_FUNCTION  │ 复杂度校验函数（如 verify_function_11G）│
+  └──────────────────────────┴────────────────────────────────────┘
+
+  查某账号的策略：
+    SELECT resource_name, limit FROM dba_profiles
+     WHERE profile = (SELECT profile FROM dba_users WHERE username='X')
+       AND resource_type = 'PASSWORD';
+
+  查账号状态：
+    SELECT username, account_status, profile FROM dba_users WHERE username='X';
+    account_status：OPEN / LOCKED / EXPIRED / EXPIRED & LOCKED
+```
+
+图解说明：
+
+- 表格把 Profile 的口令参数按「生命周期」归类：失败锁定类、有效期类、复用限制类、复杂度校验类。
+- `PASSWORD_REUSE_TIME` 与 `PASSWORD_REUSE_MAX` 是「或」的关系，实践中通常二选一或同时设置以加强限制。
+- 排查「重置完第二天又过期」的循环时，就要用上面的两条查询先看清策略，再决定是改密还是调 Profile。
+- `account_status` 的四种组合是判断入口：只有先分清是锁定还是过期，才不会做无用功。
 
 ## 八、密码策略与长期治理：从「忘密码」到「不再忘」
 

@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # 命令行创建Database
 
+> **一句话**：建库只有一行 `CREATE DATABASE`，真正决定以后好不好用的是字符集与排序规则——新库一律 `utf8mb4`（老写法里的 `utf8` 其实是 3 字节的 `utf8mb3`，存不下 emoji），并记住库级默认值只被新建的表继承，不会转换存量表。
+
 在 MySQL 里创建一个数据库，看似只有一行 `CREATE DATABASE`，但真正决定"这个库以后好不好用"的是随后的字符集与排序规则选择——选错了可能导致中文乱码、`=` 比较异常、索引失效甚至数据无法迁移。本文从原文那一条命令出发，把命令行建库的完整链路讲清楚。
 
 ## 一、原文要点
@@ -61,6 +63,53 @@ CREATE DATABASE IF NOT EXISTS yourdbname DEFAULT CHARSET utf8 COLLATE utf8_gener
 3. **面向未来**：`utf8` 在 8.0 已标记为弃用方向，新建库直接用 `utf8mb4` 成本几乎为零。
 
 代价：相同内容下存储与内存占用略大（3 字节 → 最多 4 字节），索引键长度限制需注意（见注意事项）。
+
+### 字符集四级继承与建库流程
+
+```text
+服务器级（character_set_server / collation_server）
+   │  实例初始化时确定，改动需重启且影响全局默认
+   ▼
+数据库级  CREATE DATABASE ... DEFAULT CHARSET / COLLATE   ← 本文关注这一层
+   │  只对"之后新建的表"生效；ALTER DATABASE 不转换存量表
+   ▼
+表级      CREATE TABLE ... DEFAULT CHARSET
+   │  不写则继承库级
+   ▼
+列级      col VARCHAR(50) CHARACTER SET utf8mb4 COLLATE ...
+        不写则继承表级；优先级最高，改列会重建表与索引
+
+同一个字段最终生效的字符集 = 四级中"最靠近列"的那一个
+```
+
+图解说明：
+
+- 四级是「就近覆盖」关系：建库时指定的只是**库级默认值**，它既不会修改服务器默认，也不会转换库里已有的表与列。
+- 这就是「改了库字符集为什么老数据还是乱码」的原因：必须逐表 `ALTER TABLE ... CONVERT TO CHARACTER SET`（会重建表，大表要评估锁与耗时）。
+- 列级优先级最高，一旦显式指定，库级/表级再改也不会影响它。
+- 排查时用 `SHOW CREATE DATABASE` / `SHOW CREATE TABLE` 看实际生效值，而不是看建库时写了什么。
+
+```mermaid
+flowchart TD
+    A["决定建库"] --> B["选字符集：默认 utf8mb4"]
+    B --> C["选排序规则：8.0 用 utf8mb4_0900_ai_ci<br/>5.7 通用用 utf8mb4_general_ci"]
+    C --> D["CREATE DATABASE ... DEFAULT CHARACTER SET ... COLLATE ..."]
+    D --> E{"库已存在?"}
+    E -->|是| F["IF NOT EXISTS 跳过<br/>只产生 Warning 1007"]
+    E -->|否| G["创建成功<br/>Query OK, 1 row affected"]
+    F --> H["如需修正：ALTER DATABASE 单独执行"]
+    G --> I["SHOW CREATE DATABASE 核对"]
+    H --> I
+    I --> J["建测试表 + 插入 emoji 验证<br/>CHAR_LENGTH 与 LENGTH 不等"]
+    J --> K["建账号并授权<br/>8.0 必须先 CREATE USER"]
+```
+
+图解说明：
+
+- 流程里最容易被跳过的是最后的验证环节：插入一个 4 字节字符（如 emoji），用 `CHAR_LENGTH`（字符数）与 `LENGTH`（字节数）对比，才能证明 `utf8mb4` 真的生效。
+- `IF NOT EXISTS` 只是「存在就跳过」，它**不会**把已有库修正成新字符集，需要修正时必须单独 `ALTER DATABASE`，而且仍不转换存量表。
+- 排序规则选择与版本强相关：`0900` 系列只存在于 8.0，跨版本迁移时如果目标库排序规则与源库不同，可能出现索引失效或唯一约束冲突。
+- 授权步骤在 8.0 与 5.7 写法不同（8.0 的 `GRANT` 不再隐式建账号），脚本化建库时要把版本差异考虑进去。
 
 ## 三、详细用法
 
@@ -237,6 +286,67 @@ mysql -u root -p < init.sql
 
 配合 `IF NOT EXISTS`，脚本可反复执行而不出错。
 
+### utf8mb3 与 utf8mb4 的差别，以及排序规则怎么影响结果
+
+```text
+同一个 emoji 在两种字符集下的命运
+
+  utf8 / utf8mb3（每字符最多 3 字节）
+     '测'  → 3 字节   ✅ 存得下
+     '😀'  → 4 字节   ❌ 存不下
+        → 严格模式：ERROR 1366 Incorrect string value
+        → 非严格模式：被截断成 '?'，且不报错（更危险）
+
+  utf8mb4（完整 UTF-8，最多 4 字节）
+     '测'  → 3 字节   ✅
+     '😀'  → 4 字节   ✅
+     '𠮷' 等生僻字 → 4 字节 ✅
+
+  验证方法：
+     INSERT INTO t VALUES (1, '测试😀');
+     SELECT CHAR_LENGTH(name), LENGTH(name) FROM t;
+       CHAR_LENGTH = 字符数，LENGTH = 字节数
+       两者不等 → 多字节字符集确实生效
+
+排序规则如何改变"相等"
+  utf8mb4_general_ci : 'ABC' = 'abc'  → TRUE   （_ci 大小写不敏感）
+  utf8mb4_0900_ai_ci : 'ABC' = 'abc'  → TRUE   （还忽略重音符号）
+  utf8mb4_bin        : 'ABC' = 'abc'  → FALSE  （按字节比较）
+  → UNIQUE 索引也按这个规则判重：_ci 下大小写不同会被判为重复而插入失败
+```
+
+图解说明：
+
+- 上半部分说明「为什么必须用 utf8mb4」：3 字节上限不只是 emoji 的问题，生僻汉字同样存不下；更危险的是非严格模式下静默截断成 `?`。
+- 下半部分说明排序规则不只是「排序」：它直接决定 `=` 的结果、唯一约束是否判重、`JOIN` 是否报 `Illegal mix of collations`。
+- 因此选 `_ci` 还是 `_bin` 是一个**业务语义决策**：账号名、邮箱这类需要大小写不敏感就用 `_ci`，令牌、编码这类必须区分就用 `_bin`。
+- 验证的两个函数要记住：`CHAR_LENGTH` 数字符、`LENGTH` 数字节，两者不等是多字节字符集生效的直接证据。
+
+```mermaid
+flowchart TD
+    A["给新库选字符集与排序规则"] --> B{"MySQL 版本?"}
+    B -->|5.7 或更早| C["utf8mb4 + utf8mb4_general_ci<br/>或 utf8mb4_unicode_ci"]
+    B -->|8.0| D["utf8mb4 + utf8mb4_0900_ai_ci"]
+    C --> E{"有跨版本迁移计划吗?"}
+    D --> E
+    E -->|有| F["统一用 5.7/8.0 都存在的<br/>utf8mb4_general_ci / unicode_ci"]
+    E -->|无| G["按版本选默认即可"]
+    F --> H{"需要严格区分大小写/重音吗?"}
+    G --> H
+    H -->|需要| I["用 utf8mb4_bin 或 _as_cs<br/>或仅对特定列指定 COLLATE"]
+    H -->|不需要| J["保持 _ci"]
+    I --> K["注意：JOIN 不同 collation 的列会报<br/>Illegal mix of collations"]
+    J --> L["SHOW CREATE DATABASE 核对实际生效值"]
+    K --> L
+```
+
+图解说明：
+
+- 决策的三个输入是版本、迁移计划、是否需要大小写敏感；其中「迁移计划」最容易被忽略，却是排序规则选错后最难补救的一条。
+- `0900` 系列只存在于 8.0：如果源库是 5.7、目标库是 8.0，两边排序规则不同会带来索引失效或唯一约束冲突。
+- 需要严格区分大小写时，优先「只对特定列指定 `COLLATE`」而不是把整库改成 `_bin`，这样影响面最小。
+- 混用排序规则的典型后果是 `JOIN` 报 `Illegal mix of collations`，这是「同一个实例里 5.7 与 8.0 风格混用」时的高频故障。
+
 ## 四、常见问题与注意事项
 
 1. **`ERROR 1044 (42000): Access denied for user ... to database`**：当前账号没有 `CREATE` 权限。检查 `SHOW GRANTS;`，用 root 或有 `CREATE` 权限的账号执行。
@@ -258,6 +368,41 @@ mysql -u root -p < init.sql
 9. **磁盘空间与字符集**：从 `utf8mb3` 转 `utf8mb4` 后，`VARCHAR`/`TEXT` 的最大字节长度变化会影响行大小与临时表内存占用，大表转换前评估空间。
 
 10. **驱动与连接层别忘了**：库是 `utf8mb4` 不代表连接就是 `utf8mb4`。老版本 JDBC 驱动需要 `useUnicode=true&characterEncoding=UTF-8`；8.0 的 `caching_sha2_password` 与字符集配置无直接关系，但同在连接串里一起配置。
+
+### 建库前后的检查清单
+
+```text
+建库前
+  □ 确认版本：SELECT VERSION();（决定 utf8 / utf8mb4 / 0900 系列是否可用）
+  □ 确认服务器默认：SHOW VARIABLES LIKE 'character_set%';
+  □ 确认当前账号有 CREATE 权限：SHOW GRANTS;
+  □ 库名全小写、不含 / \ ? * : " < > | 等字符、避开保留字
+  □ 决定排序规则：需要大小写敏感的列单独 COLLATE，而不是整库改 _bin
+
+建库
+  □ CREATE DATABASE IF NOT EXISTS db DEFAULT CHARACTER SET utf8mb4 COLLATE ...;
+  □ 需要同时指定 ENCODING/COLLATE 时留意继承关系（库级只是默认值）
+
+建库后
+  □ SHOW CREATE DATABASE db;                 核对实际生效的字符集与排序规则
+  □ 建测试表 + 插入 emoji，验证 CHAR_LENGTH 与 LENGTH 不等
+  □ 建账号（8.0 先 CREATE USER）并 GRANT 最小权限
+  □ SHOW GRANTS FOR 'app'@'%';                确认授权范围
+  □ 连接层确认：SET NAMES utf8mb4 / 连接串 characterEncoding=UTF-8
+  □ 客户端工具里跑一条中文查询，确认没有乱码
+
+后续维护
+  □ 改库字符集：ALTER DATABASE 只影响新表，存量表要逐表 CONVERT
+  □ 大表转换用 pt-online-schema-change / gh-ost，避免长时间锁表
+  □ DROP DATABASE 不可逆，执行前先备份
+```
+
+图解说明：
+
+- 清单分四段对应时间轴：建库前的环境确认、建库语句、建库后验证、后续维护，每一段都有「忘了会踩的坑」。
+- 「建库后」这一段是最容易被跳过的：`SHOW CREATE DATABASE` 能一眼看出实际生效值，比相信建库语句可靠得多。
+- 连接层那一项提醒我们：库是 `utf8mb4` 不代表连接就是 `utf8mb4`，乱码问题有一半出在客户端。
+- 维护段的两条都是高危操作：存量表转换会重建表、DROP 不可逆，两者都要先评估、先备份。
 
 ## 五、小结
 

@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # LOCALE->LC_CTYPE
 
+> **一句话**：报错 `option "locale" not recognized` 的根因是「在 PostgreSQL 12 及更早版本上用了 `CREATE DATABASE` 的 `LOCALE` 选项」；老版本必须分项写 `LC_COLLATE` + `LC_CTYPE` 并配 `TEMPLATE template0`，跨版本脚本永远用分项写法最稳。
+
 ## 一、问题现象
 
 在执行建库脚本时遇到报错：
@@ -23,6 +25,32 @@ ERROR:  option "locale" not recognized
 - pg 13 及以后的版本 > `LOCALE`
 
 本篇把这个结论展开，讲清楚 `LOCALE`、`LC_COLLATE`、`LC_CTYPE` 三者的关系、版本差异，以及在各类场景下该怎么写。
+
+### 报错定位决策树
+
+```mermaid
+flowchart TD
+    A["建库脚本报错"] --> B{"报错文案是什么?"}
+    B -->|option locale not recognized| C["版本太老：pg 12 及更早<br/>没有 LOCALE 选项"]
+    B -->|invalid locale name| D["系统里没装这个 locale<br/>locale -a 确认"]
+    B -->|new encoding/collation is incompatible<br/>with the template database| E["没写 TEMPLATE template0"]
+    B -->|syntax error at or near locale| F["脚本被当成普通 SQL 解析<br/>或拼写/引号问题"]
+    C --> C1["改成 LC_COLLATE + LC_CTYPE<br/>两行分项写法"]
+    D --> D1["安装 locale 包<br/>或改用 C.UTF-8"]
+    E --> E1["补 TEMPLATE template0"]
+    F --> F1["检查脚本与 psql -c 引号"]
+    C1 --> G["验证：查 pg_database 的<br/>datcollate / datctype"]
+    D1 --> G
+    E1 --> G
+    F1 --> G
+```
+
+图解说明：
+
+- 四类报错对应四个完全不同的根因，第一步是**读准报错文案**，而不是先怀疑版本。
+- 只有 `option "locale" not recognized` 才是本文主题（版本问题）；`invalid locale name` 是操作系统缺 locale，两者经常被混为一谈。
+- 无论走哪条分支，最后都要用 `pg_database.datcollate / datctype` 验证实际生效的值——建库语句返回成功不等于 locale 就是你想要的那个。
+- `TEMPLATE template0` 是分项写法与 `LOCALE` 写法的共同前提，只要显式指定了编码或排序规则就必须带上。
 
 ## 二、背景：PostgreSQL 的 locale 是什么
 
@@ -116,6 +144,62 @@ CREATE DATABASE mydb
 | --- | --- |
 | ≤ pg 12 | `LC_COLLATE` + `LC_CTYPE`（无 `LOCALE` 选项） |
 | ≥ pg 13 | `LOCALE`（等价于同时设置前两者），旧写法仍可用 |
+
+### locale 的组成与它影响什么
+
+```text
+locale（区域设置）拆开看
+
+  ┌──────────────────────────────────────────────────────────────┐
+  │ 数据库级，建库后不可变（写死在 pg_database 里）                 │
+  │   LC_COLLATE  排序规则 → 字符串比较大小、ORDER BY、LIKE/~、索引组织 │
+  │   LC_CTYPE    字符分类 → 哪些字符算字母/数字/空白、大小写转换     │
+  ├──────────────────────────────────────────────────────────────┤
+  │ 会话级，可随时 SET（不影响数据存储与排序）                       │
+  │   LC_MESSAGES  服务端消息语言                                   │
+  │   LC_MONETARY 货币格式    LC_NUMERIC 数字格式    LC_TIME 时间格式│
+  └──────────────────────────────────────────────────────────────┘
+
+  PG 13+ 的 LOCALE 选项 = LC_COLLATE 与 LC_CTYPE 同时设为同一个值
+  PG 12 及更早             = 没有 LOCALE，必须分两项写
+
+为什么不能改：索引依赖排序规则
+   B 树 / text_pattern_ops 索引的键是"按某种排序规则排好的"
+        ↓  如果允许 ALTER DATABASE 改 LC_COLLATE
+   已建索引的物理顺序与新规则不一致 → 查不到、结果错、必须重建
+        ↓  所以 PostgreSQL 直接禁止修改
+   唯一出路：pg_dump → 用新 locale 建新库 → 导回数据
+```
+
+图解说明：
+
+- 图的上半部分是「两类 locale」：只有 `LC_COLLATE` / `LC_CTYPE` 是数据库级且不可变的，其余都是会话级 GUC，随时可改且不影响数据。
+- 下半部分解释了「为什么不可变」：索引的物理顺序与排序规则绑定，改规则等于让所有字符串索引失效，因此 PostgreSQL 选择从语法上禁止。
+- 这也解释了为什么「改 locale」在实践中等于「重建库 + 导数据」，而不是一条 `ALTER`。
+- 分项写法的两个参数通常要相同；只有明确需要「C 的排序性能 + UTF-8 的字符分类」这类组合时才故意写成不同值。
+
+### 查询级排序规则的替代路径
+
+```mermaid
+flowchart TD
+    A["需要另一种排序行为"] --> B{"改的范围多大?"}
+    B -->|整个数据库，长期| C["重建库：pg_dump → 新建库 → 导回<br/>成本最高，但唯一彻底"]
+    B -->|某几张表/列| D["ALTER TABLE ... ALTER COLUMN ... TYPE text COLLATE<br/>会重建索引，大表要评估锁"]
+    B -->|只影响某条查询| E["表达式级 COLLATE<br/>ORDER BY name COLLATE C"]
+    E --> F{"需要走索引吗?"}
+    F -->|否| G["直接用表达式即可<br/>只是比较规则变了"]
+    F -->|是| H["建对应排序规则的索引<br/>CREATE INDEX ... (name COLLATE C)"]
+    C --> I["验证：查 pg_database 的 datcollate / datctype"]
+    D --> I
+    H --> I
+```
+
+图解说明：
+
+- 决策的关键是「影响范围」：整库长期需求只能重建；局部需求用列级或表达式级 `COLLATE`，代价小得多。
+- 表达式级 `COLLATE` 看似零成本，但默认**用不上普通索引**——要让它走索引，必须建一个显式指定排序规则的索引，这是最容易被忽略的一步。
+- 列级改类型会重建索引，属于重操作，大表上要提前评估时间与锁影响。
+- 无论走哪条路，最后都要回到 `pg_database` / `pg_collation` 核对实际生效的排序规则，而不是凭建库语句推断。
 
 ## 四、相关命令与场景
 
@@ -246,6 +330,43 @@ CREATE DATABASE demo
 ```
 
 **推荐方式 B**：老写法在新版本上并未被废弃，跨版本兼容性最好。这也是「最稳妥」的写法。
+
+### 跨版本脚本的三种写法对比
+
+```text
+写法 A：只用 LOCALE（pg 13+ 才行）
+  CREATE DATABASE demo WITH ENCODING 'UTF8' LOCALE 'zh_CN.UTF-8' TEMPLATE template0;
+  ✓ 简洁
+  ✗ pg 12 及更早直接报 option "locale" not recognized
+
+写法 B：分项写法（推荐）
+  CREATE DATABASE demo WITH ENCODING 'UTF8'
+       LC_COLLATE 'zh_CN.UTF-8' LC_CTYPE 'zh_CN.UTF-8' TEMPLATE template0;
+  ✓ pg 12 与 pg 13+ 都能跑，旧写法在新版本未被废弃
+  ✓ 唯一需要注意：不要与 LOCALE 同时出现（互斥）
+
+写法 C：shell 里按版本分支
+  PGVER=$(psql -Atqc "SHOW server_version_num;")
+  if [ "$PGVER" -ge 130000 ]; then
+    LOCALE_OPT="LOCALE 'zh_CN.UTF-8'"
+  else
+    LOCALE_OPT="LC_COLLATE 'zh_CN.UTF-8' LC_CTYPE 'zh_CN.UTF-8'"
+  fi
+  psql -c "CREATE DATABASE demo WITH ENCODING 'UTF8' $LOCALE_OPT TEMPLATE template0;"
+  ✓ 表达力最强
+  ✗ 多一层 shell 逻辑，且 server_version_num 的位数随大版本变化，判断要留余量
+
+共同前提（三者都必须有）：TEMPLATE template0
+  原因：template1 已固化编码与排序规则，显式指定 ENCODING / LC_* 时
+        不能从 template1 派生，否则报 incompatible with the template database
+```
+
+图解说明：
+
+- 三种写法里写法 B 是工程上的默认选择：它在新老版本上都有效，代价只是多写一个参数。
+- 写法 C 看起来最「正确」，但把版本判断放进 shell 会引入额外失败点（命令替换失败、变量为空、位点比较写错），收益却只是少写一行 SQL。
+- 三种写法共享同一个前提 `TEMPLATE template0`，这是最容易被漏掉、且报错信息最不直观的一条。
+- 如果脚本文案要同时覆盖多个大版本，务必在每个版本上各跑一次验证，而不是只在自己手头的版本上测通就发布。
 
 ## 六、常见问题与注意事项
 

@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Oracle<查看实例名称>
 
+> **一句话**：Oracle 的「实例名」只是它多层标识体系（DB_NAME / DB_UNIQUE_NAME / INSTANCE_NAME / SERVICE_NAME / SID）中的一层；严格意义上的实例名要用 `v$instance.instance_name` 取，`v$database.name` 给的是数据库名。
+
 ## 一、背景：为什么需要确认实例名称
 
 在 Oracle 的运维与开发过程中，「实例名称」是最常被问到、也最容易混淆的基础信息之一。原因是 Oracle 的标识体系有多层：
@@ -23,6 +25,45 @@ source: OneNote 本地全文索引导出
 - 一台服务器上装了多个 Oracle 实例（多 `ORACLE_HOME`/多 SID），需要确认当前连的是哪一个；
 - Data Guard 切换后确认主备角色；
 - 监控采集、巡检脚本需要采集实例标识作为维度。
+
+### 标识体系一张图看懂
+
+```mermaid
+flowchart TD
+    A["一台 Oracle 服务器"] --> B["数据库 Database<br/>对应 v$database"]
+    A --> C["实例 Instance<br/>对应 v$instance"]
+    B --> B1["DB_NAME<br/>= v$database.name<br/>写在数据文件与控制文件里"]
+    B --> B2["DB_UNIQUE_NAME<br/>Data Guard 区分主备"]
+    C --> C1["INSTANCE_NAME<br/>= v$instance.instance_name<br/>≈ 环境变量 ORACLE_SID"]
+    C --> C2["SERVICE_NAMES<br/>对外暴露的服务名<br/>客户端 tnsnames.ora 配的就是它"]
+    C1 -.->|单机环境常相同| B1
+    C2 -.->|默认常与全局库名一致| B1
+```
+
+图解说明：
+
+- 纵向看是「库」与「实例」两条线：`v$database` 描述库（数据文件、控制文件、角色、打开模式），`v$instance` 描述实例（进程 + 内存，一台机器可以起多个实例）。
+- 横向看是「库名 / 实例名 / 服务名」三个名字：单机环境下三者经常都叫 `orcl`，这正是混淆的根源。
+- 客户端连接串里写的**永远是服务名**（Easy Connect 的 `/orcl`）或 SID；监听器按服务名把连接转给实例，所以「连不上」时先核对服务名而不是实例名。
+- RAC / Data Guard 环境下三者会分叉：同一个 DB_NAME 对应多个实例（`gv$instance` 每节点一行），Data Guard 主备靠 DB_UNIQUE_NAME 区分。
+
+```text
+客户端                          监听器 Listener              实例 Instance
+┌──────────────┐   1. 连 1521   ┌────────────────┐  2. 按服务名  ┌────────────────┐
+│ tnsnames.ora │ ─────────────► │ 静态/动态注册   │ ───────────► │ orcl (SID)     │
+│ SERVICE_NAME │                │ Service "orcl" │              │ SGA + 后台进程  │
+│ = orcl       │                │ has 1 instance │              │ v$instance     │
+└──────────────┘                └────────────────┘              └────────────────┘
+        │                                                              │
+        └──────────── 3. 认证通过后，会话落在某个实例上 ────────────────┘
+                        （此时 v$instance 反映的就是它）
+```
+
+图解说明：
+
+- 这张图说明「我到底连到了哪个实例」这个问题是在**第 3 步**才成立的：前两步只决定连到哪台机器的哪个服务。
+- 监听器只做转发与注册，不持有数据；`lsnrctl status` 里 `Service "xxx" has N instance(s)` 是判断服务名写对没有的唯一可靠依据。
+- 一台机器多个实例时，`ORACLE_SID` 决定本机 `sqlplus / as sysdba` 连到哪个实例；远程连接则由监听器按服务名决定——两条路径的「选择器」不同，这也是常见的错连原因。
 
 ## 二、连接方式
 
@@ -150,6 +191,54 @@ instance_number             integer     1
 instance_type               string      RDBMS
 ```
 
+### 该查哪个视图：按问题选方法
+
+```mermaid
+flowchart TD
+    A["我到底连到了哪个实例?"] --> B{"要的是哪个名字"}
+    B -->|实例名 INSTANCE_NAME| C["select instance_name from v$instance"]
+    B -->|数据库名 DB_NAME| D["select name from v$database"]
+    B -->|服务名 SERVICE_NAMES| E["show parameter service_names<br/>或 v$instance.service_names"]
+    B -->|RAC 全部节点| F["gv$instance 按 inst_id 排序"]
+    B -->|当前所在容器 CDB/PDB| G["sys_context USERENV CON_NAME"]
+    C --> H["脚本化采集：统一用视图查询"]
+    D --> H
+    E --> H
+    F --> H
+    G --> H
+    H --> I["交互式快速确认：show parameter instance"]
+    H --> J["权限不足 ORA-00942：<br/>授予 SELECT_CATALOG_ROLE<br/>或 SELECT ON SYS.V_$INSTANCE"]
+```
+
+图解说明：
+
+- 选方法的唯一依据是「你要的是哪个名字」：五个名字对应五个不同来源，混用就会得到「看起来对但其实不是」的答案。
+- `show parameter` 只是 sqlplus 的客户端命令，**不能**出现在 PL/SQL 块、JDBC、OCI 里，所以自动化采集一律走 `v$` 视图（`v$parameter` 是它的 SQL 等价物）。
+- 报 `ORA-00942: table or view does not exist` 基本不是视图不存在，而是权限问题：`v$instance` 只是 `SYS.V_$INSTANCE` 的 public synonym。
+- RAC 场景必须用 `gv$instance`：`v$instance` 只返回当前会话所在的那一个节点。
+
+```text
+三种方法的定位差异
+
+  ┌─────────────────────┬──────────────┬────────────┬──────────────────┐
+  │ 方法                 │ 回答的问题     │ 能否脚本化   │ 注意事项          │
+  ├─────────────────────┼──────────────┼────────────┼──────────────────┤
+  │ v$database.name     │ 数据库叫什么   │ ✅ 可以      │ RAC 下只有一行     │
+  │ v$instance.*        │ 实例叫什么     │ ✅ 可以（推荐）│ 实例级信息，最准确  │
+  │ show parameter      │ 参数当前值     │ ❌ 客户端命令  │ PL/SQL/JDBC 中报错 │
+  └─────────────────────┴──────────────┴────────────┴──────────────────┘
+
+  典型坑：单机环境 DB_NAME 与 INSTANCE_NAME 常相同（都叫 ORCL），
+          于是很多人用 v$database 查"实例名"——一旦上了 RAC 或 Data Guard 就错。
+```
+
+图解说明：
+
+- 表格把「回答的问题」放在最前面：三种方法不是替代关系，而是各自回答不同的名字。
+- 只有 `v$instance` 同时给出实例名、主机名、版本、状态、登录限制等「实例画像」，一次查询就能确认环境，是巡检脚本的首选。
+- `show parameter` 定位是「交互式快速确认」，它读的是 `v$parameter`，看到的是**参数当前值**而非数据字典固化值，两者可能不一致。
+- 单机相同、RAC 分叉这个坑值得单独记住：任何「用数据库名冒充实例名」的脚本在集群环境都会失效。
+
 ## 四、其他相关查询（配套使用）
 
 除了实例名，日常排查还会连带需要这些信息：
@@ -196,6 +285,46 @@ SELECT sys_context('USERENV','CON_NAME') AS current_container FROM dual;
 ```
 
 8. **安全**。不要在笔记、脚本、代码仓库中硬编码 `sys` 口令；通过环境变量、密钥管理或钱包（Oracle Wallet）方式提供凭据。
+
+### 常见混淆场景速查
+
+```text
+场景 A：连接串配错，连到了另一个实例
+  现象：能连上，但表看不见 / 数据对不上
+  排查：① 客户端 tnsping <服务名> 确认解析到哪台机器
+        ② 登录后 select instance_name, host_name from v$instance;
+        ③ 对比应用配置里的 service_name 与 v$instance.service_names
+  根因：多实例机器上服务名指向了另一个实例
+
+场景 B：一台机器多个实例，本机 sqlplus 连错了库
+  现象：/ as sysdba 连上的不是预期库
+  排查：① echo $ORACLE_SID   ② select instance_name from v$instance;
+  修复：export ORACLE_SID=目标SID 后重新登录
+
+场景 C：Data Guard 切换后确认主备
+  查询：select name, db_unique_name, open_mode, database_role from v$database;
+  判读：DATABASE_ROLE = PRIMARY / PHYSICAL STANDBY；OPEN_MODE = READ WRITE / READ ONLY
+
+场景 D：RAC 下只看到自己所在的节点
+  原因：v$instance 只返回当前会话所在实例
+  修复：改查 gv$instance（带 inst_id），按 inst_id 排序
+
+场景 E：12c+ 多租户下改错了容器
+  现象：在 CDB 根里找不到业务用户
+  查询：select sys_context('USERENV','CON_NAME') from dual;
+  修复：alter session set container=目标PDB; 之后再操作
+
+场景 F：ASM 实例
+  现象：show parameter instance 看到 instance_type=ASM，v$database 不可用
+  判读：ASM 实例没有数据字典，只能用 v$instance 与 asmcmd
+```
+
+图解说明：
+
+- 六个场景覆盖了「我连到了哪」这个问题在实战中的主要形态，每个都给了「现象 → 排查命令 → 根因/修复」三段。
+- 最实用的一条是「先查再改」：任何涉及多实例、RAC、Data Guard、CDB/PDB 的操作，动手前用 `v$instance` + `sys_context('USERENV','CON_NAME')` 确认环境，能避免绝大多数误操作。
+- 场景 B 与场景 A 的区别值得注意：本机连接由 `ORACLE_SID` 决定，远程连接由监听器的服务名决定，两条路径的选择器不同。
+- 场景 F 说明「同一套命令在不同实例类型上表现不同」：ASM 实例没有数据字典，套用常规查询会直接失败。
 
 ## 六、小结
 

@@ -19,7 +19,72 @@ source: OneNote 本地全文索引导出
 
 规范不是目的而是手段。真正重要的是**统一**：一个项目内部必须自洽，比「用了哪一版规范」更重要。JDK 版本相关的差异，请以具体版本为准。
 
+本手册的全景结构：
+
+```mermaid
+mindmap
+  root((Java 开发规范))
+    命名风格
+      UpperCamelCase 类
+      lowerCamelCase 方法变量
+      全大写下划线常量
+      Impl / Enum / Abstract 后缀
+      DO DTO VO BO 分层后缀
+    常量定义
+      禁止魔法值
+      按功能拆分常量类
+      五层复用范围
+      固定取值用 enum
+    代码格式
+      4 空格缩进
+      大括号与空格
+      运算符两侧空格
+      单行不超过限定长度
+    OOP 规范
+      覆写加 Override
+      equals 与 hashCode
+      包装类型比较用 equals
+      访问控制从严
+    集合处理
+      subList 是视图
+      foreach 中不增删
+      数组转集合的坑
+      Comparator 三大契约
+    并发处理
+      线程池显式创建
+      线程命名
+      锁范围最小化
+      统一加锁顺序
+      volatile 与原子类
+    控制语句
+      switch 必带 default
+      必须用大括号
+      少用 if-else 嵌套
+    注释规范
+      类与方法 Javadoc
+      TODO / FIXME 标记人时间
+    异常处理
+      预检查优于 catch
+      不用异常做流程控制
+      finally 不 return
+      不空吞异常
+      区分 checked / unchecked
+    日志规范
+      统一走 SLF4J 门面
+      占位符输出
+      带堆栈打 error
+      additivity=false
+```
+
+图解说明：
+
+- 十个维度互相独立又互相支撑：命名决定可读性，常量与格式决定一致性，OOP/集合/并发决定正确性，异常与日志决定可运维性。
+- 左边几支（命名/常量/格式）**可以完全交给工具**（Checkstyle、Spotless、P3C），右边几支（并发/集合/异常）只能靠 Code Review 与测试兜底。
+- 落地时不必一次全上：先卡「强制」级条目，再逐步收紧「推荐」级。
+
 ---
+
+## 1. 定义与缩略语
 
 ## 1. 定义与缩略语
 

@@ -7,6 +7,116 @@ source: OneNote 本地全文索引导出
 
 # Git Clone 失败
 
+> **一句话**：clone 失败只可能卡在四类环节——**连不上**（网络/DNS/代理）、**认证不过**（凭据/SSH Key/权限）、**传不完**（传输中断/仓库太大）、**检出不了**（磁盘/路径长度/文件名）；先用 `git ls-remote` 区分前半段与后半段，再对症下药。
+
+## 零、先看图：clone 的五个阶段与故障落点
+
+### 0.1 五个阶段时序
+
+```mermaid
+sequenceDiagram
+    participant C as 客户端 git
+    participant N as 网络/代理
+    participant S as 远端服务端
+    Note over C,S: 阶段 1 连接与握手
+    C->>N: 建立 TCP/TLS 连接（443 或 22）
+    N->>S: 转发
+    S-->>C: 能力协商（capabilities）
+    Note over C,S: 阶段 2 读取引用
+    C->>S: 请求 refs 列表
+    S-->>C: 分支/标签/HEAD
+    Note over C,S: 阶段 3 对象协商
+    C->>S: want/have：我缺哪些 commit/tree/blob
+    Note over C,S: 阶段 4 传输 packfile
+    S-->>C: packfile 二进制流（边收边解压建索引）
+    Note over C,S: 阶段 5 检出 checkout
+    C->>C: 把默认分支写成工作区文件
+```
+
+图解说明：
+
+- 阶段 1~2 只涉及"连接 + 认证 + 读引用"，数据量极小；`git ls-remote` 恰好只做完这两步，所以它是完美的"半程测试"。
+- 阶段 4 是**数据量最大、最容易中断**的一步，`RPC failed` / `curl 56` / `the remote end hung up unexpectedly` 这一类报错基本都落在这一步。
+- 阶段 5 不走网络，失败原因完全是**本地环境**：磁盘满、inode 耗尽、路径超过 260 字符、Windows 非法文件名、大小写冲突。
+- 排查顺序应与阶段顺序一致：**先确认能不能连上并读到 refs（阶段 1~2），再解决传输（阶段 4），最后看本地（阶段 5）**。跳步排查是大多数"clone 失败"帖子越试越乱的原因。
+
+### 0.2 报错落在哪个阶段
+
+```text
+阶段 1 连接       →  Could not resolve host / Connection timed out
+                    gnutls_handshake() failed / SSL certificate problem
+阶段 2 认证与引用 →  fatal: Authentication failed
+                    fatal: repository '...' not found
+                    Permission denied (publickey) / Host key verification failed
+阶段 3 协商       →  fatal: dumb http transport does not support shallow capabilities
+                    （服务端不支持智能协议/浅克隆）
+阶段 4 传输       →  error: RPC failed; curl 56 / curl 18 / curl 92 HTTP/2
+                    fatal: the remote end hung up unexpectedly
+                    fatal: write error: No space left on device（也可能是阶段 5）
+阶段 5 检出       →  error: unable to create file ... : Filename too long
+                    fatal: destination path 'x' already exists and is not an empty directory
+                    Windows 非法字符 : * ? " < > |
+```
+
+图解说明：
+
+- 报错原文里出现 `RPC failed` / `curl` 几乎一定是阶段 4；出现 `Authentication` / `not found` / `publickey` 一定在阶段 2 之前；出现 `unable to create file` 一定是阶段 5。
+- `repository not found` 有两种可能：地址拼错，或私有仓库没权限——**平台出于安全考虑对无权限的私有仓库返回"不存在"而不是"无权限"**，所以先怀疑权限。
+- 阶段 4 的错误常常表现为"传了一半断"，它与网络质量、代理、HTTP/2、仓库体积都有关，浅克隆是对付它最有效的手段。
+- 阶段 5 的错误最容易被忽略，因为此时**网络明明是好的**——很多人因此误判成网络问题，去折腾代理。
+
+### 0.3 排查决策树
+
+```mermaid
+flowchart TD
+    A[git clone 失败] --> B[先看完整报错原文<br/>fatal / error / warning 要分清]
+    B --> C[git ls-remote 目标地址]
+    C --> D{ls-remote 成功吗?}
+    D -->|失败| E{报错类型?}
+    E -->|resolve host / timed out| F[网络与 DNS<br/>ping / nslookup / 检查代理与 VPN]
+    E -->|certificate / handshake| G[证书链问题<br/>装 CA 包 / 配置 http.sslCAInfo]
+    E -->|Authentication / not found| H[凭据与权限<br/>PAT 或 SSH Key / 确认已授权]
+    E -->|publickey| I[ssh -T 验证<br/>ssh-add 加载私钥]
+    F --> J[修复后重试 clone]
+    G --> J
+    H --> J
+    I --> J
+    D -->|成功| K[网络与认证没问题<br/>问题在传输或检出]
+    K --> L{仓库很大或传到一半断?}
+    L -->|是| M[git clone --depth 1<br/>需要时再 git fetch --unshallow]
+    L -->|HTTP/2 报错| N[git config http.version HTTP/1.1]
+    L -->|磁盘不足| O[df -h 与 df -i<br/>清理空间或先浅克隆]
+    L -->|检出失败| P[core.longpaths true<br/>检查非法文件名与重名]
+    M --> Q[还失败就开 GIT_TRACE_CURL=1 抓日志]
+    N --> Q
+    O --> Q
+    P --> Q
+    Q --> R[对照报错表定位根因]
+```
+
+图解说明：
+
+- **`git ls-remote` 是整棵树的核心分叉**：它成功就说明网络与认证都通了，把问题范围直接缩到"传输/检出"；它失败就直接指向网络或权限，不必再猜。
+- 左侧分支（网络/证书/凭据）都是"环境配置"问题，改完立刻重试即可验证；右侧分支（传输/检出）才是需要变通手段的地方。
+- 右侧最有效的两招是**浅克隆**（减少下载量）和**降 HTTP/1.1**（绕开代理对 HTTP/2 的干扰）；`http.postBuffer` 其实主要对 push 有效，对 clone 帮助有限。
+- 走到最后的 `GIT_TRACE_CURL=1` 是"证据收集"手段，注意日志里可能含 URL 凭据与 Authorization 头，贴给别人前务必脱敏。
+
+### 0.4 三种"减少下载量"的手段对照
+
+| 手段 | 命令 | 拿到的内容 | 后续如何补全 | 主要代价 |
+| --- | --- | --- | --- | --- |
+| 完整克隆 | `git clone URL` | 全部历史 + 全部文件 | 无需补全 | 下载量最大，最容易中断 |
+| 浅克隆 | `git clone --depth 1 URL` | 最近 1 次提交所需对象 | `git fetch --unshallow` | 历史被截断；`git log` 不全；不能作为别的仓库的 clone 源；merge base 可能算错 |
+| 单分支浅克隆 | `git clone --depth 1 --single-branch --branch X URL` | 指定分支最近 1 次提交 | 同上 | 更省，但连其他分支的引用都没有 |
+| 部分克隆 | `git clone --filter=blob:none URL` | commit + tree，不含文件内容 | 按需自动拉取 blob | 需较新 Git；checkout 时按需下载，网络不稳反而更易断 |
+
+图解说明（读表要点）：
+
+- 浅克隆不是"加速开关"，而是**改变仓库形态**：它写了一个 `.git/shallow` 文件标记历史被截断，`--unshallow` 只能对浅克隆仓库执行（对完整仓库会 `fatal: --unshallow on a complete repository does not make sense`）。
+- 部分克隆（partial clone）比浅克隆更"聪明"：它保留完整提交图，只是把文件内容推迟到用的时候再拉，适合超大仓库的日常开发。
+- 需要 `git describe`、完整合并、打发布标签、统计代码变更的 CI 流水线，**不要用浅克隆**。
+- 实践建议：日常先用 `--depth 1` 快速验证环境，确认要长期参与再 `git fetch --unshallow` 补全。
+
 ## 一、背景：clone 到底做了什么
 
 `git clone` 是我们接触一个项目时最先执行的命令，也是最容易因为网络、仓库体积、权限配置而失败的一步。要排查失败，先要理解它内部做的事：

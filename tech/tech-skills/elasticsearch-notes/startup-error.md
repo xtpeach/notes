@@ -9,6 +9,8 @@ source: OneNote 本地全文索引导出
 
 启动报错
 
+> **一句话**：ES 启动失败的绝大多数不是 bug，而是环境没满足它的运行前提（root 用户、内核参数、文件描述符、discovery 配置、端口）；排查铁律是前台启动、从第一条 WARN/ERROR 读起，而不是只看最后一条报错。
+
 ## 一、背景：ES 的「启动报错」为什么值得单开一篇
 
 Elasticsearch（下称 ES）启动时并不是简单地把进程跑起来，它会做一系列**引导检查（bootstrap check）**：检查 JVM 内存、文件描述符、虚拟内存映射数、线程数、discovery 配置、许可证与安全配置等。任何一项不满足，进程就会拒绝启动并退出。
@@ -21,6 +23,39 @@ Elasticsearch（下称 ES）启动时并不是简单地把进程跑起来，它�
 4. 判断自己是不是「生产模式」（`network.host` 不是回环地址时，bootstrap check 是强制失败的；绑定 `127.0.0.1` 时部分检查只打印警告）。
 
 本篇把实践中最高频的启动报错按类别整理，给出原因与修复办法。
+
+### 排查决策树：先归类，再动手
+
+```mermaid
+flowchart TD
+    A["ES 启动失败"] --> B["前台启动 ./bin/elasticsearch<br/>从第一条 WARN/ERROR 读起"]
+    B --> C{"报错关键词"}
+    C -->|can not run elasticsearch as root| D["用户问题<br/>建普通用户 + chown 目录"]
+    C -->|vm.max_map_count is too low| E["内核参数<br/>sysctl -w / sysctl.d"]
+    C -->|max file descriptors / max number of threads| F["资源限制<br/>ulimit / limits.conf / systemd LimitNOFILE"]
+    C -->|Could not reserve enough space for object heap| G["JVM 堆过大<br/>调小 -Xms -Xmx"]
+    C -->|default discovery settings are unsuitable<br/>master not discovered| H["discovery 配置<br/>single-node 或 seed_hosts"]
+    C -->|Failed to bind / Address already in use| I["端口冲突<br/>ss -tlnp 查占用"]
+    C -->|Failed to load settings from elasticsearch.yml| J["YAML 语法<br/>Tab / 冒号后空格 / 引号"]
+    C -->|failed to obtain lock on data/nodes| K["残留进程或目录权限"]
+    C -->|bootstrap check failed + security| L["生产模式强制项<br/>transport TLS 等"]
+    D --> M["改完重启验证"]
+    E --> M
+    F --> M
+    G --> M
+    H --> M
+    I --> M
+    J --> M
+    K --> M
+    L --> M
+```
+
+图解说明：
+
+- 这棵树的核心是**先按关键词归类**，再查对应章节；ES 的报错文案相当稳定，关键词基本能唯一定位问题类型。
+- 归类之后注意一条隐藏主线：`network.host` 是不是回环地址决定了「开发模式」还是「生产模式」，生产模式下 vm.max_map_count、nofile、discovery、transport TLS 全部从警告升级为硬性失败。
+- 「日志里第一条 ERROR 往往不是根因」——所以树的第一层是「前台启动 + 从第一条 WARN 读起」，直接看最后一行很容易被误导。
+- 每一支修完都要重启验证，尤其是 `limits.conf` 需要重新登录会话、`sysctl` 需要 `--system` 加载，改完不生效多半是这一步漏了。
 
 ## 二、虚拟内存映射数不足（最常见）
 
@@ -318,6 +353,66 @@ curl -X PUT "http://localhost:9200/_all/_settings" \
 
 开启 `xpack.security.enabled: true` 后，多节点且绑定非回环地址时，未启用 transport TLS 会导致 bootstrap check 失败并退出。生产集群必须配置证书（用 `bin/elasticsearch-certutil` 生成），或单机场景只监听本地回环地址。
 
+### 启动阶段与 bootstrap check 清单
+
+```mermaid
+flowchart TD
+    A["执行 ./bin/elasticsearch"] --> B["读取 config/elasticsearch.yml<br/>语法错 → Failed to load settings"]
+    B --> C["初始化 JVM<br/>堆申请失败 → Could not reserve enough space"]
+    C --> D{"当前用户是 root?"}
+    D -->|是| E["直接退出：can not run elasticsearch as root"]
+    D -->|否| F["加载插件与模块<br/>JDK 不匹配 → 类加载失败"]
+    F --> G["绑定端口 9200 / 9300<br/>被占用 → Failed to bind"]
+    G --> H["锁数据目录 data/nodes/0<br/>残留进程 → failed to obtain lock"]
+    H --> I["执行 bootstrap check"]
+    I --> J{"开发模式还是生产模式?"}
+    J -->|network.host 是回环| K["只打印 WARN，继续启动"]
+    J -->|绑定了非回环地址| L["全部检查项硬性生效<br/>任一不满足即退出"]
+    K --> M["节点发现与选主"]
+    L --> M
+    M --> N{"选出 master 了吗?"}
+    N -->|否| O["master not discovered or elected yet<br/>discovery 配置问题"]
+    N -->|是| P["集群状态恢复<br/>磁盘水位超限 → 索引置为只读"]
+    P --> Q["启动成功：started"]
+```
+
+图解说明：
+
+- 这条链路解释了「为什么第一条 ERROR 不是根因」：上游失败（如 root 用户、YAML 语法）会让下游报出一串看似无关的错误。
+- 关键分叉是开发模式与生产模式：绑定回环地址时很多检查只是警告，一旦改成 `0.0.0.0` 或真实 IP，同样的检查就会变成致命错误——所以「本地能起、放开外网就起不来」是正常现象。
+- 端口绑定与数据目录锁这两个阶段对应「以为停了其实还在跑」这类问题，排查时先 `ps -ef | grep elasticsearch`。
+- 最后的集群状态恢复阶段可能出现磁盘水位超限：进程是起来的，但索引被置为只读，写入报 403，容易被误判成启动成功。
+
+```text
+bootstrap check 清单（按修复难度排序）
+
+  必须满足（生产模式下硬性失败）
+  ┌────────────────────────────────┬────────────────────────────────────┐
+  │ 检查项                          │ 修复方向                            │
+  ├────────────────────────────────┼────────────────────────────────────┤
+  │ 运行用户非 root                  │ groupadd/useradd + chown -R         │
+  │ vm.max_map_count ≥ 262144      │ sysctl -w / /etc/sysctl.d/          │
+  │ nofile ≥ 65535                 │ ulimit -n / limits.conf / systemd   │
+  │ nproc ≥ 4096                   │ ulimit -u / limits.conf             │
+  │ discovery 配置完整               │ single-node 或 seed_hosts + 初始主节点│
+  │ transport TLS（开了安全功能时）   │ elasticsearch-certutil 生成证书     │
+  │ 堆大小合理                       │ -Xms = -Xmx ≤ 内存一半              │
+  │ 磁盘空间未达 flood stage        │ 清理索引 / 扩盘 / 调水位阈值          │
+  └────────────────────────────────┴────────────────────────────────────┘
+
+  三种「改了不生效」的典型：
+    · limits.conf  → 必须重新登录该用户会话（su - elasticsearch）
+    · sysctl -w    → 重启失效，要写 /etc/sysctl.d/*.conf 再 sysctl --system
+    · systemd 服务 → 不读 limits.conf，要改 service 文件的 LimitNOFILE/LimitNPROC
+```
+
+图解说明：
+
+- 清单按「从最常见到最容易被忽略」排列：root 用户与 vm.max_map_count 覆盖了绝大多数新手问题，discovery 与 TLS 是多节点集群的专属坑。
+- 每项都给了修复方向，但真正要记住的是「改完怎么让它生效」——这才是排查时最容易卡住的地方。
+- 第三块列出的三种「改了不生效」是高频复现问题：会话级限制、运行时内核参数、systemd 托管的服务各有各的加载时机。
+- 磁盘水位项与其它项不同：它不会阻止启动，但会让索引变只读，属于「启动了但不可用」，症状要能对上号。
+
 ## 九、排查方法小结（清单）
 
 ```bash
@@ -346,6 +441,49 @@ ls -ld data logs
 ```
 
 思路总结：**先看第一条错误 → 判断是否生产模式 → 按「用户权限 / 内核参数 / 资源限制 / discovery 配置 / 端口网络 / 配置语法」六类归因 → 逐项验证修复**。绝大多数启动失败都不是 ES 本身的 bug，而是环境没满足它的运行前提。
+
+### 六类归因速查
+
+```text
+把每条报错归到六类里，再去对应章节
+
+  ① 用户权限类
+     can not run elasticsearch as root
+     AccessDeniedException: .../data/nodes
+     → 建普通用户 + chown -R；确认没有用 root 跑
+  ② 内核参数类
+     vm.max_map_count [65530] is too low
+     → sysctl -w 临时 + /etc/sysctl.d/*.conf 永久 + sysctl --system 加载
+  ③ 资源限制类
+     max file descriptors [4096] ... too low
+     max number of threads [2048] ... too low
+     → ulimit 临时 / limits.conf 永久（需重登会话）/ systemd 用 LimitNOFILE
+  ④ discovery 配置类
+     default discovery settings are unsuitable for production use
+     master not discovered or elected yet
+     → 单机 discovery.type: single-node；集群配 seed_hosts + initial_master_nodes
+  ⑤ 端口与网络类
+     Failed to bind to [9300] / Address already in use
+     外部 curl 不通
+     → ss -tlnp 查占用；network.host、firewalld/ufw/安全组放行
+  ⑥ 配置与数据类
+     Failed to load settings from [elasticsearch.yml]
+     failed to obtain lock on /path/data/nodes/0
+     flood stage disk watermark exceeded
+     → YAML 语法（禁 Tab、冒号后空格）；残留进程；磁盘清理 + 解除只读
+
+  一条隐藏主线：network.host 是不是回环地址
+     回环 → 开发模式：部分检查只 WARN
+     非回环 → 生产模式：同样的检查全部硬性失败
+     这解释了"本地能起、放开外网就起不来"
+```
+
+图解说明：
+
+- 六类归因是本篇的骨架：遇到新报错时先归类，再回对应章节找具体命令，比逐条搜索报错文案快得多。
+- 隐藏主线（开发模式 vs 生产模式）是理解 ES 启动行为的关键，它让同一份配置在不同网络绑定下表现完全不同。
+- 第③类最容易「改了不生效」，因为 limits.conf 依赖会话重登、systemd 服务则完全不受 limits.conf 控制。
+- 第⑥类里的磁盘水位属于「进程起来了但不可用」，症状是写入 403 而不是启动失败，排查时要能对上号。
 
 ## 十、常见注意事项
 

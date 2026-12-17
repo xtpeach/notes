@@ -9,9 +9,34 @@ source: OneNote 本地全文索引导出
 
 Docker 安装（Linux）
 
+> **一句话**：装 Docker 就三步——装依赖、配镜像源、装 `docker-ce`，然后 `systemctl enable && start`；剩下的坑基本都在 `daemon.json` 的 JSON 语法和端口/挂载的方向上。
+
 ## 一、安装与配置
 
 > 本篇基于 CentOS / RHEL 系（`yum` + `systemd`）记录，原始笔记用的是阿里云镜像源。若你的系统是 Ubuntu / Debian，包管理器与仓库配置不同（用 `apt` 与 `docker-ce` 的 Debian 源），安装思路一致，具体命令**以官方文档与系统版本为准**。
+
+```mermaid
+flowchart TD
+    A[裸机 CentOS/RHEL] --> B[1 装依赖<br/>yum-utils + lvm2]
+    B --> C[2 配阿里云镜像源<br/>yum-config-manager --add-repo]
+    C --> C1[yum clean all<br/>yum makecache]
+    C1 --> D[3 安装 docker-ce<br/>可 yum list --showduplicates 挑版本]
+    D --> E[4 systemctl enable docker<br/>systemctl start docker]
+    E --> F{验证}
+    F --> F1[systemctl status docker]
+    F --> F2[docker version / docker info]
+    F --> F3[docker run --rm hello-world]
+    F3 --> G[5 可选: 建 docker 组<br/>usermod -aG docker $USER]
+    G --> H[6 可选: 写 /etc/docker/daemon.json<br/>镜像加速 + 日志轮转]
+    H --> I[systemctl restart docker]
+    I --> J[docker info 确认 Registry Mirrors]
+```
+
+图解说明：
+
+- 前三步是「装软件」，第四步是「起服务」，第五、六步是「用得舒服」——只有前三步是必需的。
+- `yum makecache` 不能省：加了新源不重建缓存，yum 仍然只会从旧源里找包。
+- `hello-world` 是最省事的端到端验证：它同时验证了**镜像拉取**、**网络**、**容器创建运行**三件事。
 
 ### 1. 安装依赖包
 
@@ -89,6 +114,42 @@ docker run --rm hello-world
 ### 5. [可选] 为 Docker 建立用户组
 
 docker 命令与 Docker 引擎通讯之间通过 UnixSocket，但是能够有权限访问 UnixSocket 的用户只有 root 和 docker 用户组的用户才能够进行访问，所以我们需要建立一个 docker 用户组，并且将需要访问 docker 的用户添加到这一个用户组当中来。
+
+```text
+客户端 → 守护进程 → 容器运行时 的调用链
+
+  你的 shell
+    │  docker ps / docker run ...
+    ▼
+  ┌─────────────┐   CLI 只负责发 HTTP 请求，不干实事
+  │ docker CLI  │   （docker-ce-cli 包）
+  └──────┬──────┘
+         │  REST API over Unix Socket
+         │  /var/run/docker.sock  ← 权限关键点
+         │  只有 root 和 docker 组可读写
+         ▼
+  ┌─────────────┐   真正的「引擎」
+  │   dockerd   │   读 /etc/docker/daemon.json
+  │             │   管镜像/网络/卷/存储驱动
+  └──────┬──────┘
+         │  gRPC
+         ▼
+  ┌─────────────┐   真正拉起容器进程
+  │ containerd  │  → shim → runc → 容器进程
+  └─────────────┘
+         │
+         ▼
+  ┌───────────────────────────────────────┐
+  │ 容器：namespace 隔离 + cgroup 限资源   │
+  │ 根文件系统 = 镜像层(只读) + 可写层      │
+  └───────────────────────────────────────┘
+```
+
+图解说明：
+
+- `docker` 命令只是**客户端**，它通过 `/var/run/docker.sock` 发 REST 请求；没有这个 socket 的访问权就等于没有 Docker 的使用权。
+- `dockerd` 才是守护进程，读 `daemon.json` 的也是它——所以改配置必须 `systemctl restart docker`，改 shell 环境变量没用。
+- 真正创建容器的是 containerd + runc（较新版本还会经过 shim），这就是为什么装 `docker-ce` 会顺带装 `containerd.io`。
 
 #### （1）建立 Docker 用户组
 
@@ -270,6 +331,30 @@ docker kill <容器名 or ID> # 杀死容器
 - `stop`：先发 SIGTERM，等宽限期（默认 10 秒）后发 SIGKILL，属于**优雅停止**。
 - `kill`：直接发 SIGKILL（或 `-s` 指定信号），进程没有机会做清理，属于**强制终止**。
 
+```mermaid
+stateDiagram-v2
+    [*] --> Created: docker run / docker create
+    Created --> Running: 进程启动成功
+    Running --> Paused: docker pause
+    Paused --> Running: docker unpause
+    Running --> Exited: 进程自己退出 / docker stop
+    Running --> Exited: docker kill（SIGKILL，无清理）
+    Exited --> Running: docker start（保留可写层）
+    Exited --> [*]: docker rm
+    Created --> [*]: docker rm
+    note right of Exited
+        停止 ≠ 删除
+        可写层还在，docker start 能原样拉起
+        只有 docker rm 才真正销毁容器
+    end note
+```
+
+图解说明：
+
+- `Exited` 状态下容器**依然存在**，占着名字、端口和可写层；`docker ps -a` 能看到它，`docker start` 能原样恢复。
+- `stop` 走 SIGTERM → 宽限期 → SIGKILL 的优雅路径，`kill` 直接 SIGKILL，数据库类容器用 `kill` 容易造成数据文件损坏。
+- 忘记 `docker rm` 会让「已停止容器」越积越多，`docker container prune` 就是专门清这一类的。
+
 ### 7. 查看所有镜像
 
 ```bash
@@ -321,6 +406,38 @@ docer -p hostPort:containerPort # 映射本机的指定端口到容器的指定�
 随机端口的查看方式：`docker ps` 的 `PORTS` 列会显示 `127.0.0.1:32768->3306/tcp`，或者用 `docker port <容器名>`。
 
 另外还有 `-P`（大写）：把镜像 Dockerfile 里 `EXPOSE` 声明的所有端口随机映射到宿主机。
+
+```text
+端口映射的方向与监听范围（宿主机端口 : 容器端口）
+
+  外部访问 ──►  宿主机            ──►  容器
+               ┌───────────────┐      ┌──────────────┐
+  局域网/公网   │ 0.0.0.0:3306  │─────►│ 3306 (mysql) │
+  ───────────► │ (默认全网卡)   │      │              │
+               └───────────────┘      └──────────────┘
+   -p 3306:3306  ← 最常用，但对所有网卡开放
+
+  仅本机        ┌───────────────┐      ┌──────────────┐
+  ───────────► │127.0.0.1:33301│─────►│ 22   (sshd)  │
+               │ (只听回环)     │      │              │
+               └───────────────┘      └──────────────┘
+   -p 127.0.0.1:33301:22  ← 局域网访问不到，更安全
+
+  随机端口      ┌───────────────┐      ┌──────────────┐
+  ───────────► │0.0.0.0:32768  │─────►│ 3306 (mysql) │
+               │ (Docker 分配)  │      │              │
+               └───────────────┘      └──────────────┘
+   -p 127.0.0.1::3306 或 -P
+   用 docker port <容器名> 或 docker ps 的 PORTS 列查看
+
+  ⚠ 常见写反：-p 容器端口:宿主机端口 —— 左边永远是宿主机
+```
+
+图解说明：
+
+- `-p` 的记忆口诀是**左边宿主机、右边容器**，写反了会导致「容器里能连、宿主机连不上」或者端口被占用。
+- 不写 IP 默认监听 `0.0.0.0`（所有网卡），等于对整个网络开放；只给本机用就显式写 `127.0.0.1`。
+- 随机端口不是随便挑，而是从内核的临时端口范围里取，`docker ps` 的 `PORTS` 列会显示成 `0.0.0.0:32768->3306/tcp`。
 
 ### 11. 映射数据卷
 

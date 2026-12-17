@@ -7,6 +7,100 @@ source: OneNote 本地全文索引导出
 
 # Git 环境安装（Linux）
 
+> **一句话**：能用包管理器就用包管理器（一条命令、随系统升级），版本不满足需求时再源码编译（装全依赖 → `make prefix=... all` → `make install` → 把 `bin` 目录前置进 PATH 并 `source` 生效）。
+
+## 零、先看图：两条安装路线
+
+### 0.1 路线选择
+
+```mermaid
+flowchart TD
+    A[需要在 Linux 上装 Git] --> B{发行版仓库里的版本够用吗?}
+    B -->|够用| C[yum -y install git]
+    B -->|不够用 / 需要新特性| D{能接受多版本共存?}
+    C --> C1[装到 /usr/bin/git<br/>子命令在 /usr/libexec/git-core]
+    C1 --> C2[随 yum update 升级<br/>省心但版本由发行版决定]
+    D -->|是，推荐| E[源码编译到 /usr/local/git<br/>PATH 前置，不卸载系统版]
+    D -->|否| F[yum -y remove git<br/>再源码编译]
+    E --> G[装依赖 curl-devel expat-devel<br/>gettext-devel openssl-devel<br/>zlib-devel gcc perl-ExtUtils-MakeMaker]
+    F --> G
+    G --> H[make prefix=/usr/local/git all]
+    H --> I[make prefix=/usr/local/git install]
+    I --> J[export PATH=/usr/local/git/bin:$PATH<br/>写入 /etc/profile 或 ~/.bash_profile]
+    J --> K[source /etc/profile]
+    K --> L[which git + git --version 验证]
+    C2 --> L
+```
+
+图解说明：
+
+- 第一个分叉「发行版版本够不够」是本篇存在的全部理由：`yum` 一步到位但版本偏旧（如老 CentOS 7 上是 1.8.3.1），缺 `git switch`/`git restore`、部分克隆、`safe.directory` 等能力。
+- 源码路线的关键三步是**装全依赖**、**带 `prefix` 编译安装**、**把 `bin` 放进 PATH**；这三步任何一步漏了都表现为"`git: command not found`"或"还在用旧版"。
+- 分叉「能不能多版本共存」是实战中最容易忽略的：卸载系统 git 有风险（有些系统脚本依赖它），更稳的是保留系统版、把新版本 PATH **前置**。
+- 无论走哪条路，最后都必须用 `which git` + `git --version` 验证——只看 `git --version` 会误判，因为旧版可能仍排在 PATH 前面。
+
+### 0.2 PATH 查找顺序：为什么"装了新版却还在用旧版"
+
+```text
+错误写法（原文追加在末尾）：
+    export PATH=$PATH:/usr/local/git/bin
+
+    目录顺序：  /usr/local/sbin : /usr/local/bin : /usr/sbin : /usr/bin : ... : /usr/local/git/bin
+                              ↑ 系统 git 在这里，先命中                     ↑ 新版排在最后，永远轮不到
+
+    $ which git
+    /usr/bin/git                ← 仍然是旧版
+
+正确写法（前置）：
+    export PATH=/usr/local/git/bin:$PATH
+
+    目录顺序：  /usr/local/git/bin : /usr/local/sbin : /usr/local/bin : /usr/sbin : /usr/bin : ...
+                 ↑ 新版排最前，先命中
+
+    $ which git
+    /usr/local/git/bin/git      ← 命中新版
+```
+
+图解说明：
+
+- Shell 解析命令时**从左到右**扫描 PATH，找到第一个匹配就停止，所以"追加"与"前置"的结果完全相反。
+- 判断当前生效的是哪个 git，**唯一可靠的方法是 `which git`**（或 `type -a git` 看全部候选），而不是凭印象。
+- `type -a git` 会列出所有命中项，例如先 `/usr/local/git/bin/git` 再 `/usr/bin/git`，能直观看出是否有旧版残留。
+- 改完 PATH 必须 `source`（或 `.`）一次才在当前会话生效；其他已打开的终端、其他用户的会话需要重新登录。
+
+### 0.3 装完之后 Git 的目录结构
+
+```text
+包管理器安装（yum）
+    /usr/bin/git                  ← 用户敲的 git 可执行文件（体积小，只做分发）
+    /usr/libexec/git-core/        ← 子命令实现（git-commit / git-rm ... 或多合一硬链接）
+        ├── git-commit
+        ├── git-rm
+        ├── git-add
+        └── ...
+    /usr/share/git-core/          ← 模板、hooks、perllib
+    /usr/lib64/ 或 /usr/lib/       ← 依赖的动态库
+
+源码编译安装（prefix=/usr/local/git）
+    /usr/local/git/
+    ├── bin/            # git、git-shell、git-cvsserver 等
+    │   └── git
+    ├── libexec/git-core/   # 子命令
+    ├── share/          # 文档、模板、gitweb、perllib
+    └── etc/
+
+/usr/bin/git 如何找到子命令？
+    git --exec-path   →  /usr/libexec/git-core
+    （环境变量 GIT_EXEC_PATH 可覆盖；也可用 git --exec-path=[path] 临时指定）
+```
+
+图解说明：
+
+- `git` 本身是个"总控"：它根据 `exec-path` 去子命令目录里找对应实现。这也是原文"装到 `/usr/libexec/git-core`"说法的由来——**可执行入口是 `/usr/bin/git`，子命令实现才是 `/usr/libexec/git-core`**。
+- 用 `git --exec-path` 可以确认当前生效的子命令目录；如果它指向的不是你期望的路径，说明 PATH 里命中了另一个 git。
+- 两套安装的目录完全独立：包管理器管 `/usr/{bin,libexec}`，源码安装管 `/usr/local/git`，互不覆盖，所以可以共存。
+- **不要手动改 `/usr/libexec/git-core` 里的文件**——那是包管理器管理的目录，下次 `yum update` 会被覆盖。
+
 ## 一、背景：为什么在 Linux 上装 Git 值得单独记一篇
 
 Git 是目前最流行的分布式版本控制工具（version control system）。在 Linux 服务器上，它既是日常开发工具，也是 CI/CD、自动化部署的基础依赖。
@@ -371,6 +465,40 @@ git config --global core.autocrlf input
 12. **源码包名与目录名**：注意 `git-2.22.0.tar.gz` 与 GitHub archive 包解压后的目录名可能不同，`cd` 前先 `ls` 确认。
 
 ---
+
+## 六点五、排错决策树：装完不能用怎么办
+
+```mermaid
+flowchart TD
+    A[git --version 报错或版本不对] --> B{报 command not found?}
+    B -->|是| C[检查 PATH 是否写入正确文件]
+    C --> C1[/etc/profile 全局生效<br/>~/.bash_profile 或 ~/.bashrc 仅当前用户]
+    C1 --> C2{执行过 source 或重新登录了吗?}
+    C2 -->|没有| C3[source /etc/profile]
+    C2 -->|有| C4[which git 看命中哪个路径]
+    B -->|否，版本还是旧的| D[which git 看命中路径]
+    D --> D1{命中 /usr/bin/git?}
+    D1 -->|是| D2[PATH 顺序问题<br/>改成前置 /usr/local/git/bin:$PATH]
+    D1 -->|否| D3[命中路径正确但版本不对<br/>确认 prefix 与实际安装目录一致]
+    A2[make 阶段失败] --> E[看最后几行报错]
+    E --> E1{提示缺头文件?}
+    E1 -->|是| E2[补装对应 -devel 包<br/>pcre2-devel / libcurl-devel / make]
+    E1 -->|否| E3{编译器版本过低?}
+    E3 -->|是| E4[升级 gcc 或换机器]
+    E3 -->|否| E5[确认在源码根目录执行<br/>即 Makefile 所在处]
+    C4 --> F[git --exec-path 二次确认子命令目录]
+    D2 --> F
+    D3 --> F
+    C3 --> F
+    F --> G[git --version 验证通过]
+```
+
+图解说明：
+
+- 排错第一步永远是 **`which git`**，它同时回答了"命令找不找得到"和"命中的是哪一个"两个问题。
+- `command not found` 几乎总是 PATH 问题；版本不对几乎总是**顺序**问题（追加 vs 前置）。这两类占了实战故障的绝大多数。
+- `make` 失败的报错信息都在**最后几行**，前面几百行正常输出不必逐行看；缺依赖就按提示补 `-devel` 包。
+- `git --exec-path` 是终极交叉验证：它告诉你当前这个 git 从哪个目录找子命令，与 `which git` 配合可以确认"入口"和"实现"是否配套。
 
 ## 七、小结
 

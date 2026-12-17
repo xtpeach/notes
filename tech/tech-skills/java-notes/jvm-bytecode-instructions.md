@@ -9,6 +9,8 @@ source: OneNote 本地全文索引导出
 
 JVM 字节码指令手册 - 查看 Java 字节码
 
+> **一句话**：字节码是 JVM 的「汇编语言」——1 字节操作码 + 栈式运算，读懂它就能看懂 `i++`、泛型擦除、`finally`、lambda 这些语法糖背后真正发生了什么。
+
 ## 0. 前言：为什么要学字节码
 
 `javac` 编译生成的 `.class` 是 16 进制数据文件，不利于学习分析。通过下命令
@@ -72,6 +74,71 @@ istore_3    // 弹出栈顶值，存入局部变量 3（c）
 
 可以看到：**字节码指令本身不带操作数**（少数除外），操作数隐含在栈里。这是"基于栈"与"基于寄存器"（如 x86）的根本区别——栈式指令更短更紧凑，但需要更多 push/pop。
 
+栈帧的整体布局（一个方法调用 = 一个栈帧）：
+
+```text
+        JVM 虚拟机栈（线程私有，每线程一条）
+   ┌───────────────────────────────────────────┐  ← 栈底（最先入栈）
+   │  main() 的栈帧                            │
+   │   ┌──────────────┬─────────────────────┐  │
+   │   │ 局部变量表    │ slot0: args / this   │  │
+   │   │ (LocalVars)  │ slot1: a             │  │
+   │   │              │ slot2: b             │  │
+   │   │              │ slot3: c             │  │
+   │   ├──────────────┼─────────────────────┤  │
+   │   │ 操作数栈      │   ↑ 栈顶（指令工作台）│  │
+   │   │ (Operand     │   │  iadd 在这里弹出  │  │
+   │   │  Stack)      │   │  两个值再压回一个  │  │
+   │   ├──────────────┴─────────────────────┤  │
+   │   │ 动态链接 → 运行时常量池中的方法引用    │  │
+   │   │ 方法返回地址（调用者下一条指令的位置）   │  │
+   │   └────────────────────────────────────┘  │
+   ├───────────────────────────────────────────┤
+   │  add() 的栈帧   ← 当前正在执行的栈帧        │
+   ├───────────────────────────────────────────┤
+   │  toString() 的栈帧 ...                     │
+   └───────────────────────────────────────────┘  ← 栈顶方向（后入栈）
+
+  iload_1 / iload_2 / iadd / istore_3 的栈变化：
+     局部变量表           操作数栈（栈顶在右）
+     [a][b][c]            [ ]
+     [a][b][c]  iload_1 → [ a ]
+     [a][b][c]  iload_2 → [ a, b ]
+     [a][b][c]  iadd    → [ a+b ]        ← 弹出两个，压回一个
+     [a][b][c]  istore_3→ [ ]   同时 c 槽被写入
+```
+
+图解说明：
+
+- 一次方法调用对应一个栈帧，栈帧里**局部变量表**按 slot 存参数与变量，**操作数栈**是所有运算的工作台。
+- `iload_*` 是「局部变量 → 操作数栈」，`istore_*` 是「操作数栈 → 局部变量」，`iadd` 这类运算指令**只跟操作数栈打交道**，所以指令本身不需要带操作数字节。
+- `long`/`double` 占 2 个 slot，所以带 `l`/`d` 前缀的 load/store 一次移动的是两个槽位。
+- 方法返回时整个栈帧弹出，调用者的栈帧恢复为当前帧——这就是「栈式虚拟机」天然支持方法嵌套与递归的原因。
+
+栈式 vs 寄存器式：
+
+```mermaid
+flowchart LR
+    subgraph S["基于栈（JVM）"]
+        S1["iload_1"] --> S2["iload_2"]
+        S2 --> S3["iadd"]
+        S3 --> S4["istore_3"]
+    end
+    subgraph R["基于寄存器（x86）"]
+        R1["mov eax, [rbp-4]"] --> R2["add eax, [rbp-8]"]
+        R2 --> R3["mov [rbp-12], eax"]
+    end
+    S4 --> C["结果：c = a + b"]
+    R3 --> C
+    C --> D["栈式：指令短、平台无关、无寄存器分配<br/>寄存器式：指令少、执行快、依赖硬件"]
+```
+
+图解说明：
+
+- 同一个 `c = a + b`，栈式要 4 条指令，寄存器式只要 3 条——栈式多出来的就是压栈/出栈。
+- 栈式的收益是**指令编码与硬件解耦**：JVM 不需要知道目标 CPU 有几个寄存器、叫什么名字，这是「一次编写，到处运行」的前提。
+- 代价由 JIT 弥补：JIT 会把字节码编译成寄存器机器码并做寄存器分配，运行时基本看不到栈式开销。
+
 ### 1.2 指令格式
 
 每条指令由 **1 字节操作码（opcode）** + **0 到多个操作数（operand）** 组成：
@@ -85,6 +152,44 @@ opcode [operand1 [operand2 ...]]
 - 因为操作码只有 1 字节，某些指令有"**窄/宽**"两个版本：窄版用 1 字节索引（`ldc`、`goto`、`jsr`），宽版用 2/4 字节索引（`ldc_w`、`ldc2_w`、`goto_w`、`jsr_w`）。超过索引上限时编译器自动选宽版；`wide` 指令则用于把局部变量索引扩展到 16 位。
 - **类型前缀约定**：指令助记符的首字母表示操作类型——`i`=int（也用于 boolean/byte/char/short）、`l`=long、`f`=float、`d`=double、`a`=reference（引用）、`b`=byte、`c`=char、`s`=short。这是为了在 1 字节操作码的约束下尽量复用指令。
 
+指令最终存放在 `.class` 文件的 `Code` 属性里，`.class` 文件的整体结构如下：
+
+```text
+ClassFile {
+    magic            u4   // 0xCAFEBABE，class 文件的魔数
+    minor_version    u2
+    major_version    u2   // 决定能跑在哪个版本的 JVM 上
+    constant_pool_count u2
+    constant_pool[]       // 常量池：类名、方法名、字段名、字面量都放这里
+    access_flags     u2   // ACC_PUBLIC / ACC_STATIC / ACC_SYNCHRONIZED ...
+    this_class       u2   // 常量池索引
+    super_class      u2
+    interfaces[]     u2[]
+    fields[]             // 字段表
+    methods[]             // 方法表，每个方法里带 Code 属性
+    attributes[]          // SourceFile、InnerClasses、BootstrapMethods 等
+}
+
+  methods[].attributes → Code 属性（字节码真正所在）
+    ┌────────────────────────────────────────────┐
+    │ max_stack        操作数栈最大深度            │  ← javap 里的 stack=
+    │ max_locals       局部变量表 slot 总数        │  ← javap 里的 locals=
+    │ code_length      字节码长度（字节）           │
+    │ code[]           字节码指令序列              │  ← javap -c 反汇编的对象
+    │ exception_table  异常表 from/to/target/type  │  ← finally 的兜底 handler
+    │ attributes       LineNumberTable /           │
+    │                  LocalVariableTable /        │
+    │                  StackMapTable               │
+    └────────────────────────────────────────────┘
+```
+
+图解说明：
+
+- 字节码指令**不是**直接裸放在 `.class` 里，而是放在 `methods[].attributes` 的 `Code` 属性中，`max_stack` / `max_locals` 是方法级的硬约束。
+- 指令里的 `#2`、`#5` 这类操作数全部是**常量池索引**——所以 `putfield #2` 的实际含义要回常量池里查（javap 会贴心地打印 `// Field count:I`）。
+- `exception_table` 决定异常往哪跳，`LineNumberTable` 决定异常堆栈能否打印行号，`StackMapTable` 是类型校验器做验证用的。
+- `magic = 0xCAFEBABE` 是最快的 class 文件判别方式；`major_version` 则是「这个 class 能不能被当前 JVM 加载」的依据。
+
 ### 1.3 分类速览
 
 按功能，指令可以分为五大类（对应原笔记的分类）：
@@ -96,6 +201,73 @@ opcode [operand1 [operand2 ...]]
 | 条件转移与控制 | if/goto/switch/return/异常 | 中等 |
 | 类与数组 | new/getfield/putfield/arraylength/checkcast | 中等 |
 | 方法调用与同步 | invoke*/return/monitor*/athrow | 较少 |
+
+```mermaid
+mindmap
+  root((JVM 指令集<br/>约 200 条))
+    加载与存储
+      局部变量到栈
+        iload / iload_n
+        aload / aload_n
+        lload / fload / dload
+      栈到局部变量
+        istore / astore
+        lstore / fstore / dstore
+      常量入栈
+        iconst / lconst / fconst / dconst
+        bipush / sipush / ldc / aconst_null
+      数组存取
+        iaload / aaload
+        iastore / aastore
+      栈管理
+        pop / pop2 / dup / dup2 / swap
+    运算与转换
+      算术
+        iadd / isub / imul / idiv / irem
+        ladd / fadd / dadd
+      位运算
+        iand / ior / ixor
+        ishl / ishr / iushr
+      类型转换
+        放宽 i2l / i2f / i2d
+        缩窄 i2b / i2c / i2s / l2i
+      比较
+        lcmp / fcmpl / fcmpg / dcmpl / dcmpg
+    条件转移与控制
+      条件
+        ifeq / ifne / iflt / ifge
+        ifnull / ifnonnull
+        if_icmpeq / if_acmpeq
+      开关
+        tableswitch 连续
+        lookupswitch 稀疏
+      无条件
+        goto / goto_w
+      遗留
+        jsr / jsr_w / ret
+    类与数组
+      new / newarray / anewarray / multianewarray
+      getfield / putfield
+      getstatic / putstatic
+      arraylength
+      instanceof / checkcast
+    方法调用与同步
+      invokevirtual
+      invokeinterface
+      invokespecial
+      invokestatic
+      invokedynamic
+      return 系列
+      athrow
+      monitorenter / monitorexit
+```
+
+图解说明：
+
+- 这张脑图是**速查索引**：看到 `putfield` 就知道在「类与数组」分支，看到 `dup` 就知道在「栈管理」。
+- 五条 `invoke*` 是最常考的一组，区别只在**分派方式**（动态 / 静态 / 引导方法）。
+- `jsr`/`ret` 那一支标注为「遗留」，现代 javac 已不再生成，只在老字节码或字节码增强产物里出现。
+- 加载与存储类指令数量最多（占指令表一半左右），因为 `load`/`store` 都要为每种类型提供特化版本。
 
 ## 2. JVM 指令分类
 
@@ -219,6 +391,33 @@ obj.setName("x").setAge(1);
 1. **构造器** `<init>`：绝不能被多态分派；
 2. **private 方法**：不可被重写；
 3. **super 调用**：`super.toString()` 必须调用父类实现而不是子类重写。
+
+调用指令的选型决策：
+
+```mermaid
+flowchart TD
+    A["要调用一个方法"] --> B{方法有没有 static 修饰?}
+    B -->|有| C["invokestatic<br/>静态分派，栈上不需要对象引用"]
+    B -->|没有| D{是构造器 / private / super.xxx 吗?}
+    D -->|是| E["invokespecial<br/>静态分派，不查子类重写"]
+    D -->|否| F{声明类型是接口还是类?}
+    F -->|接口| G["invokeinterface<br/>查 itable，动态分派"]
+    F -->|类| H["invokevirtual<br/>查虚方法表，动态分派"]
+    C --> I["编译期就绑定目标方法"]
+    E --> I
+    G --> J["运行期按对象实际类型选实现"]
+    H --> J
+    J --> K{目标是 lambda / 动态调用点?}
+    K -->|是| L["invokedynamic<br/>由 BootstrapMethods 决定目标"]
+    K -->|否| M["按虚方法表 / itable 分派"]
+```
+
+图解说明：
+
+- 判断顺序可以记成一句话：**先看 static，再看是否「不可重写」，最后看是类还是接口**。
+- 只有 `invokevirtual` / `invokeinterface` 才是真正的「多态」——运行期按对象的实际类型挑实现。
+- `invokespecial` 的三种用途（构造器、private、super）本质都是**不能被多态改写**，所以编译期直接绑定。
+- `invokedynamic` 的目标在**第一次执行**时由引导方法（`BootstrapMethods` 属性）决定并链接，之后复用同一个调用点，lambda 与 Java 9+ 的字符串拼接都靠它。
 
 **方法返回指令**按返回值类型选择：`ireturn`（int/byte/char/short/boolean）、`lreturn`、`freturn`、`dreturn`、`areturn`（引用）、`return`（void）。注意 **`return` 只用于 void 方法**，有返回值的方法必须用对应类型的 return，否则校验失败。
 
@@ -616,6 +815,48 @@ Exception table:
 ```
 
 可见：**finally 块被复制了两份**（正常路径一份、异常路径一份），异常表里 `type = any` 表示捕获所有异常。这正是"finally 一定会执行"的实现机制——**不是靠 `jsr`/`ret`，而是靠代码复制 + 异常表**。
+
+异常表的查找与栈帧展开：
+
+```mermaid
+flowchart TD
+    A["方法内抛出异常（或 athrow）"] --> B["拿当前 PC 去查本方法的 exception_table"]
+    B --> C{"from ≤ PC < to<br/>且 type 匹配?"}
+    C -->|命中| D["清空操作数栈<br/>把异常对象压栈"]
+    D --> E["跳到 target 处的 handler"]
+    E --> F{"handler 是 finally 的 any 分支?"}
+    F -->|是| G["执行 finally 代码<br/>再 aload 异常对象 + athrow 重新抛出"]
+    F -->|否| H["catch 块处理完毕<br/>正常往下走"]
+    C -->|没命中| I["弹出当前栈帧<br/>回到调用者的 PC"]
+    I --> J{"调用者还有栈帧吗?"}
+    J -->|有| B
+    J -->|没有| K["线程终止<br/>打印异常堆栈（靠 LineNumberTable）"]
+```
+
+图解说明：
+
+- 异常表是一张**区间表**：`from`~`to` 是受保护的字节码偏移范围，`target` 是 handler 入口，`type` 是能捕获的异常类型。
+- 找不到 handler 就**弹出当前栈帧**，到调用者栈帧里继续查——这条链就是异常堆栈里「at xxx」一行的来源。
+- `type = any` 是 finally 的兜底：无论抛什么都能落到这份复制的 finally 代码上，执行完再 `athrow` 把异常原样抛回去。
+- 堆栈能打印源码行号，靠的是 `LineNumberTable`（字节码偏移 → 源码行）的映射，而不是异常表。
+
+异常处理的两种写法在字节码上的差别：
+
+```text
+try-finally（无 catch）           try-catch-finally
+  正常路径: body → finally副本      try 范围: 0 ~ to
+  异常路径: handler → finally副本   异常表有两行：
+  异常表只有一行 type=any            type=具体异常 → catch 块
+                                    type=any     → finally 兜底
+  → finally 代码出现 2 次            → finally 代码出现 3 次
+                                     （正常 + catch 末尾 + any 兜底）
+```
+
+图解说明：
+
+- 每多一条能到达 finally 的路径，finally 的字节码就**多复制一份**——这就是 finally 块写得太长会显著增大 class 文件体积的原因。
+- `try-catch-finally` 的异常表通常有两行：一行捕获具体异常进 catch，一行 `any` 兜底进 finally。
+- 理解这一点就能解释一个常见现象：**finally 里写 `return` 会吞掉异常**——因为返回值已经压栈准备返回，异常被覆盖丢弃了。
 
 ## 5. 常见问题与注意事项
 

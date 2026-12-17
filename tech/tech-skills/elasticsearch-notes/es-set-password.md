@@ -9,6 +9,8 @@ source: OneNote 本地全文索引导出
 
 ES设置密码
 
+> **一句话**：给 ES 设密码的本质是启用 X-Pack Security——7.x 手工在 `elasticsearch.yml` 打开 `xpack.security.enabled: true` 重启后用 `elasticsearch-setup-passwords` 初始化，8.x 默认开启用 `elasticsearch-reset-password` 重置；认证只是安全体系一环，必须配合 TLS、角色最小权限与防火墙白名单。
+
 https://blog.csdn.net/m0_67392661/article/details/123891622
 
 ## 一、背景：ES 为什么需要密码
@@ -22,6 +24,36 @@ Elasticsearch 默认（尤其是 6.x/7.x 早期版本）是**无认证、无鉴�
 - **6.8 之前**：安全功能属于付费的 X-Pack（Gold/Platinum）特性。
 - **6.8 / 7.x 起**：基本安全功能（认证、授权、角色、传输层加密等）随 **Basic 免费许可**提供，可以直接用。
 - **8.x 起**：安全功能**默认开启**，集群启动时会自动生成密码与证书，Kibana 通过 enrollment token 接入。
+
+### 一次带认证的请求走了哪些关卡
+
+```mermaid
+flowchart TD
+    A["客户端发 REST 请求<br/>curl / Kibana / 业务代码"] --> B["网络层：9200 端口<br/>是否被防火墙放行"]
+    B --> C{"是否启用 HTTP TLS?"}
+    C -->|否| C1["密码明文传输<br/>仅内网可接受"]
+    C -->|是| C2["xpack.security.http.ssl.enabled<br/>加密链路"]
+    C1 --> D["认证 Authentication：你是谁"]
+    C2 --> D
+    D --> D1{"凭据来源 realm"}
+    D1 -->|native| D2[".security 索引<br/>内置用户 / 自建用户"]
+    D1 -->|file| D3["config/users + roles.yml<br/>elasticsearch-users 管理"]
+    D1 -->|ldap / ad / saml / oidc / pki| D4["企业统一身份认证"]
+    D2 --> E["授权 Authorization：你能做什么"]
+    D3 --> E
+    D4 --> E
+    E --> E1["角色 Role → 权限<br/>集群权限 / 索引权限 / 应用权限"]
+    E1 --> F{"权限够吗?"}
+    F -->|够| G["执行请求并返回结果"]
+    F -->|不够| H["401 未认证 / 403 权限不足"]
+```
+
+图解说明：
+
+- 关卡顺序是「网络 → 传输加密 → 认证 → 授权」，其中**认证与授权是两件事**：401 说明你没说清你是谁，403 说明你是谁已经清楚了但没这个权限。
+- 认证由 realm 决定来源：内置用户与自建用户走 native realm（存在 `.security` 索引），应急用户走 file realm（配置文件），企业场景对接 LDAP/AD/SAML/OIDC。
+- 授权靠角色中转：用户 → 角色 → 权限，中间那层角色是可以复用的，所以推荐「按角色建权限、按用户绑角色」，而不是给每个用户单独堆权限。
+- 最外层的防火墙与 TLS 不在 ES 内部：只开密码而不做网络限制，密码仍可能以明文在链路上被抓走。
 
 ## 二、核心概念
 
@@ -57,6 +89,64 @@ ES 的认证由「安全域（realm）」提供，常见有：
 - 集群权限（cluster privileges）：如 `monitor`、`manage_security`、`snapshot`；
 - 索引权限（indices privileges）：对某类索引的 `read`、`write`、`create_index`、`manage` 等；
 - 应用权限（application privileges）：主要给 Kibana 功能使用。
+
+### 用户、角色、realm 的关系
+
+```text
+两个工具管两套 realm，别混用
+
+  bin/elasticsearch-setup-passwords  →  native realm（.security 索引）
+      只作用于【内置保留用户】，且只用于首次初始化
+      elastic / kibana_system / logstash_system / beats_system / apm_system ...
+
+  bin/elasticsearch-users           →  file realm（config/users、users_roles、roles.yml）
+      用于自建应急用户，改动立即生效，适合少量固定账号
+
+用户 → 角色 → 权限 的三层结构
+
+  ┌────────────┐   绑定   ┌──────────────┐   包含   ┌──────────────────────┐
+  │ 用户 app_user│ ──────► │ 角色 article_reader│ ──────► │ 索引权限：read         │
+  │ 密码 + 角色 │         │ 可被多个用户复用      │        │ 作用于 article_*      │
+  └────────────┘         └──────────────┘        ├──────────────────────┤
+                                                  │ 集群权限：monitor      │
+                                                  │ 应用权限：Kibana 功能   │
+                                                  └──────────────────────┘
+
+推荐姿势：按"用途"建角色（只读 / 写入 / 运维），再给每个组件绑定自己的用户，
+          而不是所有组件都用 elastic 超级用户
+```
+
+图解说明：
+
+- 上半部分是最容易混淆的工具边界：`setup-passwords` 只碰内置用户且是一次性的，`elasticsearch-users` 管的是配置文件里的自建用户，两者改的是完全不同的存储。
+- 下半部分是权限模型：权限不直接给用户，而是先聚合成角色、用户再绑角色——这样新增用户时只需选角色，不会出现「权限东拼西凑、无人说得清」的情况。
+- 索引权限里的 `article_*` 这种模式匹配是常用技巧：按业务前缀划分索引时，一个角色就能覆盖一组索引。
+- 最小权限原则的落地方式就是「每个组件一个专用用户 + 一个专用角色」：Kibana 用 `kibana_system`，Beats 用 `beats_system`，业务用自己的角色，超级用户 `elastic` 只在管理时用。
+
+### 忘记密码时的恢复路径
+
+```mermaid
+flowchart TD
+    A["elastic 密码丢失"] --> B{"还有别的超级用户吗?"}
+    B -->|有| C["用另一个超级用户登录<br/>POST _security/user/elastic/_password"]
+    B -->|没有| D{"ES 版本?"}
+    D -->|8.x| E["bin/elasticsearch-reset-password -u elastic<br/>在集群节点本机执行"]
+    D -->|7.x| F["临时关闭安全功能<br/>xpack.security.enabled: false"]
+    F --> G["重启后用 elasticsearch-users 建临时超级用户<br/>或直接操作 .security 索引"]
+    G --> H["重新开启安全功能并重启"]
+    H --> I["用临时账号登录，重设内置用户密码"]
+    C --> J["验证：curl -u elastic:新密码 /_cluster/health"]
+    E --> J
+    I --> J
+    J --> K["把新密码存入密码管理器<br/>不要提交到 Git"]
+```
+
+图解说明：
+
+- 第一分支是「还有别的超级用户」——这也是为什么强烈建议额外保留一个管理账号，不要全公司只有 `elastic` 一把钥匙。
+- 8.x 提供了官方重置工具，比 7.x 的「关安全 → 重启 → 建临时用户」路径安全得多，也不需要让集群裸奔。
+- 7.x 的兜底路径必须先备份 `.security` 索引：关闭安全功能期间集群完全无认证，这段时间越长风险越大。
+- 最后一步的验证与凭据管理同样重要：重置后立刻用新密码请求一次 `_cluster/health`，确认确实生效。
 
 ## 三、7.x 版本设置密码的完整流程
 
@@ -178,6 +268,35 @@ curl -X POST "http://localhost:9200/_security/user/elastic/_password" \
 ```
 
 也可以用 `-s`（自动生成）配合 `-b`（批处理）参数自动化。不同小版本参数可能略有差异，执行前建议先 `bin/elasticsearch-reset-password --help` 确认。
+
+### 各组件该用哪个账号
+
+```text
+组件 → 用户 → 典型权限（最小权限原则）
+
+  Kibana ───────► kibana_system ────► 读写 .kibana*、读取必要的集群信息
+  Logstash ─────► logstash_system ──► 写入指定索引（可再细分自建角色）
+  Filebeat ─────► beats_system ─────► 写入 beats 相关索引
+  APM Server ───► apm_system ───────► 写入 apm-* 索引
+  业务应用 ─────► 自建用户 + 自建角色 ► 只读或只写特定索引模式
+  运维管理 ─────► elastic（超级用户） ► 只在管理时使用，不要散落到配置里
+
+  密码落地位置
+    ✗ 源码里硬编码      → 误提交到 Git 后必须立刻改密并清历史
+    ✓ 环境变量 / 配置中心 / 密钥管理服务
+    ✓ 8.x 可用 service account token（Kibana 与 Beats 接入更省事）
+
+  别忘了的两件事
+    · .security 索引要纳入 snapshot 备份，否则恢复后用户与角色全丢
+    · 只开密码不够：9200 需配防火墙白名单，跨网段建议开 HTTP TLS
+```
+
+图解说明：
+
+- 这张对照表是「最小权限」的落地清单：每个组件都有对应的专用账号，尽量不要为了省事全都用 `elastic`。
+- 超级用户的正确用法是「管理时用」，而不是「配到每个组件的配置文件里」——后者会让超级用户密码散落各处，泄露面急剧扩大。
+- 密码落地位置与 `.security` 索引备份这两条属于「安全运维纪律」，与技术配置同等重要，但最常被漏掉。
+- 8.x 的 service account token 是比用户名密码更合适的接入方式，可关注所用版本的支持情况。
 
 ## 五、配套组件接入
 

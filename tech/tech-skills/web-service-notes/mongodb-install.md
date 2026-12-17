@@ -9,6 +9,8 @@ source: OneNote 本地全文索引导出
 
 > 说明：MongoDB 的正确拼写是 MongoDB（mongod 是服务端进程，mongosh 是客户端 Shell）。下文统一使用规范拼写，标题保留原始笔记的写法。
 
+> **一句话**：安装本身只要「解压 → 配 dbPath/logPath → 启动 → mongosh 验证」四步，真正要花心思的是**网络暴露与认证、副本集、备份与升级路径**这三件事。
+
 ## 一、安装前准备
 
 MongoDB 是 C++ 编写的跨平台文档数据库，安装前需要确认以下几点：
@@ -18,6 +20,72 @@ MongoDB 是 C++ 编写的跨平台文档数据库，安装前需要确认以下�
 - **目录规划**：数据目录（dbPath）、日志目录、配置文件路径要提前规划，生产环境建议把数据目录挂载到独立磁盘（SSD）。
 - **内存**：WiredTiger 存储引擎的缓存默认约为"物理内存 - 1 GB"的一半（具体公式随版本变化），单机多实例部署时需要主动调小 `storage.wiredTiger.engineConfig.cacheSizeGB`，否则会互相抢内存。
 - **磁盘**：需要为日志（journal）、索引、oplog（副本集场景）预留空间；副本集 oplog 默认大小随版本与磁盘容量而定。
+
+### 1.1 安装全流程总览
+
+```mermaid
+flowchart TD
+    A[确认版本与平台支持<br/>CPU 指令集 / OS 矩阵] --> B[规划目录<br/>dbPath / logPath / 配置文件]
+    B --> C[规划端口与内存<br/>27017 / cacheSizeGB]
+    C --> D{选择安装方式}
+    D -->|Windows MSI| E[双击安装<br/>勾选 Install MongoD as a Service]
+    D -->|Windows zip| F[解压 + 手动建目录<br/>命令行前台启动]
+    D -->|Linux 官方仓库| G[导入公钥 → 加源 → apt/yum install]
+    D -->|Linux tar 包| H[解压到 /opt<br/>手工建目录与环境变量]
+    E --> I[启动服务]
+    F --> I
+    G --> J[systemctl enable + start]
+    H --> I
+    J --> K[mongosh 连接验证<br/>ping / show dbs]
+    I --> K
+    K --> L{生产环境?}
+    L -->|是| M[开认证: 建管理员 → 改配置 → 重启]
+    L -->|是| N[搭副本集 rs.initiate]
+    L -->|否| O[安装完成]
+    M --> P[备份策略: mongodump / 快照]
+    N --> P
+```
+
+图解说明：
+
+- 整条流程的前三步（版本、目录、端口内存）是最容易跳过、也最容易出问题的环节——绝大多数"启动即退出"都能追到这三步。
+- 四种安装方式最终汇合到同一个目标：**让 mongod 进程跑起来并能连上**，差别只在谁来托管它（服务/命令行/systemd）。
+- 验证之后才分叉出生产加固：认证、副本集、备份，三件事彼此独立但都建议在投产前做完。
+- 注意图里"先无认证启动 → 建管理员 → 再开认证重启"的顺序不能颠倒，否则会出现没有管理员可用的死锁状态。
+
+### 1.2 目录与端口规划示意
+
+```text
+单实例（开发）
+┌──────────────────────────────────────────┐
+│ D:\mongodb\                               │
+│  ├─ bin\        mongod.exe / mongosh.exe  │
+│  ├─ data\       ← --dbpath（数据文件）     │
+│  ├─ log\        ← --logpath（日志）        │
+│  └─ mongod.conf ← --config               │
+└──────────────────────────────────────────┘
+        监听 127.0.0.1:27017
+
+副本集（单机三节点示意）
+┌──────────────┬──────────────┬──────────────┐
+│ 节点 0        │ 节点 1        │ 节点 2        │
+│ :27017       │ :27018       │ :27019       │
+│ /data/rs0    │ /data/rs1    │ /data/rs2    │
+└──────────────┴──────────────┴──────────────┘
+        三者同属 replSetName: rs0
+
+分片集群
+  config server（:27019）  ← 存元数据
+  mongos（:27017）         ← 路由入口，客户端连它
+  shard 节点（:27018 起）   ← 存实际数据
+```
+
+图解说明：
+
+- 单实例只需三样东西：可执行文件、数据目录、日志目录，其余都是可选项。
+- 副本集的关键是**同一个 replSetName + 各自独立的端口与数据目录**，三节点不能共用 dbPath。
+- 分片集群里客户端连的是 mongos 而不是 shard，config server 负责元数据，部署复杂度远高于副本集。
+- 生产环境强烈建议把数据目录放到独立磁盘，I/O 是 MongoDB 最常见的瓶颈。
 
 ## 二、Windows 安装
 
@@ -70,6 +138,30 @@ Windows 下常见坑：
 - **`mongod` 与 `mongosh` 不是一个东西**：`mongod` 是服务端，`mongosh`（5.0 之前的旧 Shell 叫 `mongo`）是客户端，5.0 之后旧 Shell 已随服务端包不再提供，需要单独下载 MongoDB Shell。
 - **不要双击 mongod.exe**：它会前台启动并打印日志，窗口关闭即停止；长期使用请注册服务。
 
+```text
+Windows 安装两条路的差异
+
+MSI 向导
+  ├─ 自动写注册表、注册服务、创建 data/log 目录
+  ├─ 自动把 bin 加入 PATH
+  └─ 装完即 `net start MongoDB`，省事但路径默认在 C:\Program Files
+
+zip 免安装
+  ├─ 解压即用，目录完全自己定（适合放 D 盘 / U 盘）
+  ├─ 必须手动建 data/log 目录，否则启动报 dbPath 不存在
+  ├─ PATH 需手工加，或者每次写全路径
+  └─ 不注册服务，长期使用要自己写启动脚本
+
+共同点：mongod.exe 都是同一个二进制，运行时行为完全一致
+```
+
+图解说明：
+
+- 两条路的**运行时完全一样**，差异只在"谁来配环境变量、谁来托管进程"。
+- MSI 的默认路径在 `C:\Program Files`（含空格），后续手写命令时要记得加引号。
+- zip 版最容易漏的是"手动建数据目录"——dbPath 不存在时 mongod 会直接退出并报错。
+- 不注册服务时 mongod 是前台进程，窗口关掉就停；长期使用一定要注册服务。
+
 ### 2.3 验证
 
 ```bash
@@ -85,6 +177,25 @@ db.test.find()
 ```
 
 MongoDB Compass 也可以图形化连接：填入 `mongodb://localhost:27017` 即可。
+
+```text
+验证成功的判定标准
+
+  ping 返回 { ok: 1 }         ← 服务端活着且可响应
+  show dbs 能列出 admin/local ← 权限与元数据读取正常
+  insertOne + find 能取回     ← 读写链路通畅（注意数据库是惰性创建的）
+
+常见的"假成功"：
+  连上了但没有库 → 正常，MongoDB 惰性创建，插入数据后才出现
+  show dbs 报错 → 可能已开认证但没带凭据
+```
+
+图解说明：
+
+- `ping` 只验证"进程活着且网络可达"，不能证明读写正常；`insertOne + find` 才是完整链路验证。
+- 数据库是**惰性创建**的：只 `use test` 而不写数据，`show dbs` 里看不到 test，这是设计行为不是故障。
+- 开了认证后 `show dbs` 可能因权限不足报错，此时要先带凭据连接。
+- Compass 图形化连接只是替代命令行，验证标准相同。
 
 ## 三、Linux 安装
 
@@ -158,6 +269,27 @@ mongod --config /opt/mongodb/mongod.conf --fork
 
 tar 包不带 systemd 单元，如需托管可自写 `mongod.service`，与 ES 的做法类似（指定 `User`、`ExecStart`、日志路径）。
 
+```text
+仓库安装 vs tar 包安装
+
+仓库（apt/yum）                       tar 包
+├─ 自动装 mongod.service              ├─ 无 service 文件，需自写
+├─ 目录标准化:                          ├─ 目录全自定义:
+│   /var/lib/mongodb（数据）            │   /data/db（数据）
+│   /var/log/mongodb（日志）            │   /var/log/mongodb（日志）
+│   /etc/mongod.conf（配置）            │   /opt/mongodb/mongod.conf
+├─ 默认监听 127.0.0.1:27017            ├─ 由命令行参数决定
+├─ 升级走包管理器，依赖一致             ├─ 升级 = 换目录，可多版本并存
+└─ 装完不自动启动（最常见坑）            └─ 需自己 --fork 或写 systemd
+```
+
+图解说明：
+
+- 仓库方式的最大优势是**目录与配置标准化**，运维脚本可以直接写死路径；tar 包则胜在灵活与多版本并存。
+- 仓库安装**不会自动启动服务**，这是"装完访问不了"的头号原因，务必执行 `systemctl enable && start`。
+- tar 包必须自己处理目录权限（`chown`）与后台运行（`--fork`），漏了权限会直接启动失败。
+- 升级路径也不同：仓库方式由包管理器统一升级，tar 包是换新目录 + 改 PATH/软链，适合需要灰度的场景。
+
 ### 3.3 配置文件（mongod.conf）
 
 新版配置文件采用 YAML 格式（老版本为 INI 风格），常用项：
@@ -195,6 +327,26 @@ security:
 # storage.wiredTiger.engineConfig.cacheSizeGB: 4
 ```
 
+```text
+配置四段速记
+
+  storage  → 数据放哪（dbPath）
+  systemLog→ 日志放哪（path / append / rotate）
+  net      → 谁能连（port / bindIp）   ← 安全关键
+  security → 要不要密码（authorization）
+
+  另有两个常见段：
+  replication  → 副本集名字
+  processManagement → 后台运行与 pid 文件
+```
+
+图解说明：
+
+- 配置文件就是「把命令行参数写成 YAML」，四段各管一件事，`net` 与 `security` 是安全相关的两段。
+- YAML 的**缩进敏感**是配置报错的高频来源：多一个空格或少一级就会解析失败，mongod 会直接退出。
+- `bindIp: 127.0.0.1` 是默认且安全的值；改成 `0.0.0.0` 前必须先确认认证已开、防火墙已放行。
+- `journal.enabled` 在新版本里已无需设置（始终开启），保留它通常无害但属于冗余项。
+
 ### 3.4 开启认证与创建用户
 
 **生产环境必须开启认证**，否则任何能连到端口的人都能读写全部数据。正确顺序是：先以无认证方式启动 → 在 `admin` 库创建管理员用户 → 改配置开启 `security.authorization: enabled` → 重启。
@@ -223,6 +375,32 @@ mongosh "mongodb://shop_app:AppPassword123!@localhost:27017/shop"
 # 或
 mongosh --host localhost --port 27017 -u shop_app -p AppPassword123! --authenticationDatabase shop
 ```
+
+```mermaid
+sequenceDiagram
+    participant D as 运维
+    participant M as mongod
+    participant S as mongosh
+    D->>M: 以无认证方式启动（authorization 未开）
+    Note over M: 任何人可无密码连接
+    D->>S: mongosh 连接
+    S->>M: use admin<br/>db.createUser(admin, root)
+    M-->>S: 创建成功
+    Note over D: 此时才改配置文件
+    D->>M: 改 mongod.conf<br/>security.authorization: enabled
+    D->>M: 重启 mongod
+    Note over M: 此后无凭据连接被拒绝
+    D->>S: mongosh 带凭据连接
+    S->>M: 认证 shop_app @ shop
+    M-->>S: 通过，授予 readWrite
+```
+
+图解说明：
+
+- 顺序**不能颠倒**：先开认证再创建管理员的话，没有任何账号存在，会把自己锁在门外。
+- 管理员建在 `admin` 库且用 `root` 角色，业务账号建在业务库且只给 `readWrite`——这是最小权限原则的基本落地。
+- `authenticationDatabase` 指定的是**账号所在的库**，不是要操作的库，写错会导致认证失败。
+- 连接串里明文带密码方便但会进 shell 历史与日志，生产脚本应改用环境变量或配置文件。
 
 ### 3.5 副本集快速搭建（单机三节点示意）
 
@@ -254,6 +432,25 @@ rs.stepDown();     // 主节点主动让位（维护时用）
 
 注意：副本集各节点需要能互相解析主机名（生产环境建议用内部 DNS 或 `/etc/hosts`，不要用 `localhost`）。分片集群需要额外的 config server 与 mongos 路由进程，部署复杂度更高，建议参考官方文档逐步搭建。
 
+```mermaid
+flowchart TD
+    A[客户端 / 驱动] -->|写操作| P[Primary 主节点<br/>:27017]
+    A -->|读操作<br/>可指定读偏好| S1[Secondary :27018]
+    A -->|读操作| S2[Secondary :27019]
+    P -->|oplog 复制| S1
+    P -->|oplog 复制| S2
+    S1 -.->|主节点故障时选举| P
+    S2 -.->|主节点故障时选举| P
+    Note1[多数派存活才能选主<br/>三节点允许挂一个]
+```
+
+图解说明：
+
+- 写操作只走 Primary，读操作可以按读偏好落到 Secondary——这是副本集既做高可用又做读扩展的原理。
+- 数据一致性靠 **oplog 复制**：主节点把操作日志推给从节点，从节点重放后与主节点一致。
+- 主节点挂了会触发选举，**必须多数派存活才能选出新主**，所以节点数取奇数（3 或 5）。
+- 单机三节点用 `localhost` 只是演示；生产必须用可解析的主机名，否则节点间互相识别会出问题。
+
 ## 四、常见问题与注意事项
 
 1. **`mongod` 启动即退出**：看日志（`/var/log/mongodb/mongod.log` 或 `--logpath` 指定文件），常见原因是 dbPath 不存在/无权限、端口被占用、配置文件语法错误（YAML 缩进）。
@@ -266,6 +463,25 @@ rs.stepDown();     // 主节点主动让位（维护时用）
 8. **备份恢复**：`mongodump` / `mongorestore` 适合中小数据量；大数据量建议用副本集快照（`mongodump --oplog` 或文件系统快照）。
 9. **时间与时区**：日志与查询里的时间默认是 UTC，展示时注意时区转换。
 10. **版本差异**：安装包内容、配置文件格式、默认参数（如 oplog 大小、journal 选项、是否自带 mongosh）随版本变化明显，本文所有命令与参数**以具体版本为准**。
+
+```text
+启动即退出：按日志关键词定位
+
+日志里看到                              多半是
+─────────────────────────────────────────────────────
+dbPath does not exist / permission     数据目录没建或没权限（最常见）
+Address already in use                 27017 被占用（上次没退干净/另一个实例）
+Error parsing YAML config             配置文件缩进或语法错
+Unsupported CPU / illegal instruction  版本要求 AVX 等指令集，老机器不支持
+shutting down with code: 100           通常是配置或路径问题，看前面几行
+```
+
+图解说明：
+
+- `mongod` 启动失败时**日志才是唯一真相**，控制台那句"启动失败"没有信息量。
+- 上面五行按出现频率排序：路径与权限问题占了大半，其次是端口占用与 YAML 缩进。
+- 硬件指令集要求（AVX）是升级大版本后突然启动不了的高频原因，老机器升级前要先确认。
+- `shutting down with code: 100` 只是退出码，真正的错误在它前面的日志行里。
 
 ## 五、小结
 

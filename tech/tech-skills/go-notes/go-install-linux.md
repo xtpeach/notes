@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Go语言环境安装&搭建（Linux）
 
+> **一句话**：Linux 上装 Go 就是「解压一个 tar 包 + 配两个环境变量」，真正的难点不在安装，而在分清 GOROOT（官方家当）、GOPATH（缓存与工具）、PATH（把 go 送到指尖）这三者。
+
 ## 一、背景与概述
 
 Go（又称 Golang）是 Google 设计的静态编译型语言，语法简洁、原生支持并发（goroutine/channel）、编译产物是单个静态二进制文件，特别适合后端服务、命令行工具与云原生基础设施（Docker、Kubernetes 本身就是 Go 写的）。在 Linux 服务器上搭建 Go 开发/运行环境是最常见的部署场景之一，也是学习这门语言的第一步。
@@ -26,6 +28,30 @@ Linux 上安装 Go 常见三条路线，各有适用场景：
 3. **源码编译**：从下载页拿 Source 源码包，先要有一个可用的旧版 Go 引导编译。仅特殊需求（定制、交叉研究）才用，日常不建议。
 
 个人与服务器场景推荐路线 1，即原文流程；下面逐步展开。
+
+```mermaid
+flowchart TD
+    A[要在 Linux 上装 Go] --> B{需要指定/最新版本?}
+    B -->|是，服务器/开发机首选| C[路线1 官方 tar 包]
+    B -->|否，只要能跑| D[路线2 发行版包管理器]
+    B -->|要改工具链源码| E[路线3 源码编译]
+    C --> C1[版本任选，目录统一]
+    C1 --> C2[升级 = 删旧目录 + 解压新目录]
+    D --> D1[apt / yum / dnf 一条命令]
+    D1 --> D2[版本落后，路径被发行版接管]
+    E --> E1[需要先有一个可用旧版 Go 引导]
+    E1 --> E2[耗时最长，日常不建议]
+    C2 --> F[go version / go env / which go 验证]
+    D2 --> F
+```
+
+图解说明：
+
+- 三条路线不是互斥的，机器上可以并存，**谁生效取决于 `PATH` 里的先后顺序**，所以验证必须用 `which go`。
+- 路线 1 的最大好处是「目录即版本」：`/usr/local/go` 换掉就是升级，环境变量一行都不用改。
+- 路线 2 的隐患是发行版仓库里的 Go 往往落后好几个版本，而 `go.mod` 里的 `go 1.xx` 指令可能要求更高版本。
+- 路线 3 只有在要改工具链本身（定制编译器、研究实现）时才值得，它还需要一个可用的旧 Go 做引导。
+
 
 ## 三、安装步骤（原文流程，逐条注释）
 
@@ -89,6 +115,30 @@ which go        # 确认生效的是哪个 go（防止多版本冲突）
 ```
 
 能打印出版本号即安装成功；`go env` 的输出可用于核对 GOROOT 是否指向预期目录。
+
+```mermaid
+flowchart LR
+    A[uname -m 确认架构] --> B{架构?}
+    B -->|x86_64| B1[下载 linux-amd64.tar.gz]
+    B -->|aarch64| B2[下载 linux-arm64.tar.gz]
+    B1 --> C[解压到 /usr/local<br/>得到 /usr/local/go]
+    B2 --> C
+    C --> D["/etc/profile 追加<br/>GOROOT=/usr/local/go<br/>PATH=$PATH:$GOROOT/bin"]
+    D --> E[source /etc/profile]
+    E --> F[go version 打印版本号]
+    F --> G{成功?}
+    G -->|是| H[go env / which go 核对]
+    G -->|command not found| I[echo $PATH 检查<br/>是否含 $GOROOT/bin 实际路径]
+    I --> D
+```
+
+图解说明：
+
+- 整条链路只有两个「必须做对」的决策点：**架构选对**（选错直接无法执行二进制）和 **PATH 配对**（配错就是 `go: command not found`）。
+- `source /etc/profile` 只是让当前 shell 立刻生效；其他已登录的会话和新开的终端要重新登录才会读到。
+- 验证三连的分工：`go version` 看版本、`which go` 看是哪个二进制在生效、`go env` 看 GOROOT/GOPATH/GOPROXY 等实际取值。
+- 出问题时回到 D 步骤而不是重装：绝大多数「装完不能用」都是环境变量没生效或写错路径。
+
 
 ## 四、关键环境变量解读
 

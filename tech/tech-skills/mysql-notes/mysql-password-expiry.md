@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Mysql<密码过期>
 
+> **一句话**：MySQL 密码过期的典型表现是「能连不能查」——登录可能成功，但一执行语句就报 `ERROR 1820`，必须先用 `ALTER USER`（8.0）或 `SET PASSWORD`（5.7 及更早）改密才能恢复。
+
 MySQL 从 5.6.6 起引入了**密码过期策略（password expiration）**机制：账号的密码可以被设定"有效期"，到期后账号在登录后第一次执行语句时会被拒绝，必须先修改密码。这个特性在 5.7 之后被广泛默认开启，也是新手最常撞上的报错之一——"ERROR 1820 (HY000): You must reset your password using ALTER USER statement before executing this statement."
 
 ## 一、原文要点
@@ -40,6 +42,29 @@ ERROR 1820 (HY000): You must reset your password using ALTER USER statement befo
 ```
 
 客户端工具（Navicat、DataGrip、JDBC 连接池）上的表现则是"能连上但任何查询都报权限/密码错误"，排查时很容易误判成权限问题。JDBC 通常会抛出类似 `java.sql.SQLException: Your password has expired. To log in you must change it using a client that supports expired passwords.` 的异常。
+
+### 过期账号的状态机
+
+```mermaid
+stateDiagram-v2
+    [*] --> 正常: 账号创建<br/>password_expired = N
+    正常 --> 到期: password_lifetime 到点<br/>或 ALTER USER ... PASSWORD EXPIRE
+    到期 --> 降权连接: 客户端连接成功<br/>disconnect_on_expired_password=OFF
+    到期 --> 直接断开: disconnect_on_expired_password=ON<br/>或客户端不支持过期登录
+    降权连接 --> 改密: 执行 ALTER USER / SET PASSWORD
+    降权连接 --> 拒绝: 执行 SELECT / SHOW 等其他语句<br/>ERROR 1820
+    改密 --> 正常: 密码更新<br/>password_expired = N
+    直接断开 --> 降权连接: 用 --connect-expired-password 重连
+    正常 --> 永不过期: PASSWORD EXPIRE NEVER
+    永不过期 --> 正常
+```
+
+图解说明：
+
+- 「到期」不等于「锁定」：过期账号默认仍能建立连接，只是被限制成**只能改密**这一种语句，这正是「能连不能查」现象的来源。
+- `disconnect_on_expired_password` 决定到期后是「降权连接」还是「直接断开」，后者必须靠 `--connect-expired-password` 或另一个管理账号把开关关掉才能进。
+- 改密成功后状态立即回到「正常」，同一会话后续语句即可执行，不需要重连。
+- 右下角的 `PASSWORD EXPIRE NEVER` 是长期治理手段：巡检账号、监控账号尤其应该显式设置，避免某天全线报错。
 
 ## 三、核心概念与原理
 
@@ -225,6 +250,63 @@ ALTER USER 'app1'@'%' PASSWORD EXPIRE NEVER;
 ALTER USER 'app2'@'%' PASSWORD EXPIRE NEVER;
 ```
 
+### 排查与修复决策树
+
+```mermaid
+flowchart TD
+    A["应用/命令行报密码相关错误"] --> B{"报错是什么?"}
+    B -->|ERROR 1820 must reset your password| C["典型过期：能连不能查"]
+    B -->|Your password has expired<br/>JDBC 异常| C
+    B -->|ERROR 1305 FUNCTION PASSWORD does not exist| D["8.0 上用了 5.7 的写法"]
+    B -->|password does not satisfy policy| E["复杂度校验，与过期无关"]
+    B -->|完全连不上| F["可能是 disconnect_on_expired_password=ON<br/>或根本不是过期问题"]
+    C --> G["SHOW VARIABLES LIKE default_password_lifetime"]
+    G --> H["查 mysql.user 的 password_expired / password_last_changed"]
+    H --> I{"用哪个版本?"}
+    I -->|5.7 及更早| J["SET PASSWORD = PASSWORD('新密码')"]
+    I -->|8.0| K["ALTER USER USER() IDENTIFIED BY '新密码'"]
+    J --> L["验证：SELECT 1 能正常返回"]
+    K --> L
+    L --> M["长期方案：PASSWORD EXPIRE NEVER<br/>或合理周期 + 监控过期账号数"]
+    D --> K
+    E --> N["换更强的密码，或仅开发环境调低策略"]
+    F --> O["--connect-expired-password 重连<br/>或临时 SET GLOBAL disconnect_on_expired_password=OFF"]
+    O --> G
+```
+
+图解说明：
+
+- 树的第一层仍然是「读准报错」：`ERROR 1820` 与 JDBC 的 "Your password has expired" 是同一件事的两种表现，而 `ERROR 1305` 是写错了版本语法。
+- 版本分叉点（5.7 vs 8.0）是这篇笔记最实用的一条：`PASSWORD()` 函数在 8.0 已被移除，照抄原文命令会直接报错。
+- 复杂度校验与过期是两套机制，但它们总在改密那一刻同时生效，所以「改密失败」要先分清是哪一套在拦。
+- 最后一层的「长期方案」不能省：只改密不设策略，明年同一时间会再来一次，而且往往是全站同时爆。
+
+### 全局默认与账号属性的关系
+
+```text
+default_password_lifetime（全局变量，只影响"之后新建"的账号）
+        │
+        │  CREATE USER 不显式指定时继承
+        ▼
+账号级属性（存在 mysql.user 里，每个账号独立）
+   ├── PASSWORD EXPIRE DEFAULT  → 跟随全局（默认状态）
+   ├── PASSWORD EXPIRE INTERVAL N DAY → N 天后过期
+   ├── PASSWORD EXPIRE NEVER    → 永不过期（巡检/监控账号推荐）
+   └── PASSWORD EXPIRE          → 立即标记过期（临时密码下发常用）
+
+  关键：改全局变量救不了已经过期的老账号，
+        必须对每个账号单独 ALTER USER（可先用 WHERE password_expired='Y' 找出清单）
+
+  持久化提醒：SET GLOBAL 只在本次运行有效 → 要写进 my.cnf 的 [mysqld] 段
+```
+
+图解说明：
+
+- 全局默认值与账号属性是「默认 + 覆盖」关系，且全局值**只影响之后新建的账号**，这是最常见的误解来源。
+- 因此线上出现批量过期时，正确的动作是：先 `SELECT ... WHERE password_expired='Y'` 列出清单，再逐个 `ALTER USER` 处理，而不是去调全局变量。
+- `SET GLOBAL` 不持久化：重启后回到配置文件的值，要长期生效必须写 `my.cnf`/`my.ini`。
+- `PASSWORD EXPIRE`（立即过期）不是故障，而是发放临时密码的常用手段：用户首次登录必须改密。
+
 ## 五、典型示例：一次完整的排查与修复
 
 假设应用连接 MySQL 8.0 时所有查询报 "Your password has expired"。
@@ -267,6 +349,38 @@ ALTER USER USER() IDENTIFIED BY 'App@New2024!';
 -- 5.7 及更早（原文写法）
 SET PASSWORD = PASSWORD('App@New2024!');
 ```
+
+### 5.7 与 8.0 的写法对照
+
+```text
+同一个需求（给当前登录账号改密）在两个版本上的样子
+
+  MySQL 5.7 及更早（原文写法）
+     SET PASSWORD = PASSWORD('root');
+     └─ PASSWORD() 是内置函数，对明文做散列后写入
+
+  MySQL 8.0
+     ALTER USER USER() IDENTIFIED BY 'root';
+     ALTER USER CURRENT_USER() IDENTIFIED BY 'root';   ← 等价写法
+     SET PASSWORD = 'root';                            ← 不带函数的简写
+     └─ PASSWORD() 函数已被移除，照抄原文会报：
+        ERROR 1305 (42000): FUNCTION PASSWORD does not exist
+
+  为什么 8.0 要移除：把散列算法从 SQL 里拿掉，改由服务端按账号的认证插件处理，
+                    这样才能支持 caching_sha2_password 等新的认证方式。
+
+  其它易混的版本差异（以具体版本为准）
+     · 查位点：SHOW MASTER STATUS（8.0.22 前） / SHOW BINARY LOG STATUS（之后）
+     · 授权：8.0 的 GRANT 不再隐式建账号，必须先 CREATE USER
+     · 默认认证插件：8.0 默认 caching_sha2_password，老客户端可能连不上
+```
+
+图解说明：
+
+- 对照表把「同一个需求、两种写法」放在一行，重点是那句报错：`ERROR 1305 FUNCTION PASSWORD does not exist` 就是照抄了旧版写法的直接证据。
+- `USER()` 与 `CURRENT_USER()` 都能自动取当前账号，避免手写 `user@host` 出错，是 8.0 上最推荐的写法。
+- 最后一块列出的其它版本差异与密码过期没有直接关系，但都出现在同一批「从 5.7 迁到 8.0」的故障里，一起记住更省事。
+- 判断版本最可靠的方式始终是 `SELECT VERSION();` 与 `SHOW VARIABLES`，不要凭印象。
 
 ## 六、常见问题与注意事项
 

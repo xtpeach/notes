@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Git工作常用命令
 
+> **一句话**：日常 Git 最高频的只有三件事——看清分支（`git branch`）、把仓库拿下来（`git clone`）、在远程分支上开工（`git checkout -b 本地 远程`），其余命令几乎都是这三件事的配套。
+
 ## 一、背景：这份笔记要解决什么
 
 日常开发中最高频的 Git 操作其实只有三件事：**看分支、拿代码、开分支**。这份笔记的原始要点正是这三条：
@@ -17,6 +19,30 @@ git clone
 git checkout -b tianjin origin/tianjin
 ```
 
+```mermaid
+flowchart LR
+    subgraph R[远端仓库 origin]
+        RM[origin/master]
+        RT[origin/tianjin]
+    end
+    subgraph L[本地仓库]
+        RR[远程跟踪分支<br/>origin/master<br/>origin/tianjin]
+        LB[本地 master]
+        LT[本地 tianjin]
+    end
+    R -->|git clone / git fetch| RR
+    RR -->|git checkout -b tianjin origin/tianjin| LT
+    LB -.->|git branch -vv 查看关系| RR
+    LT -->|git push| R
+```
+
+图解说明：
+
+- `git clone` / `git fetch` 的作用范围是「远端 → 本地远程跟踪分支」，**不会动你的工作区和当前分支**。
+- `git checkout -b tianjin origin/tianjin` 的作用范围是「远程跟踪分支 → 本地分支」，这一步才真正创建可提交的分支。
+- `git branch`（不带参数）只是**只读巡检**，画在虚线上：它不改变任何引用，只把上面这张关系图打印给你看。
+- 记住这条链路 `远端 → 远程跟踪分支 → 本地分支 → 远端`，本文所有命令都能挂到某一箭头上。
+
 它们看起来简单，但每一个都有不少容易踩坑的细节——尤其是第三条 `git checkout -b <本地分支> <远程分支>`，它同时涉及“远程跟踪分支”“本地分支”“上游（upstream）关系”三个概念，是团队协作里最容易出错的环节。下面把这三条彻底讲清楚，并补充工作中围绕它们的常见配套命令。
 
 ---
@@ -26,6 +52,24 @@ git checkout -b tianjin origin/tianjin
 ### 2.1 是什么
 
 `git branch` 是分支的“查询与管理”入口。**Git 的分支本质上只是一个指向提交对象的可变指针**（保存在 `.git/refs/heads/<name>`，是一个只含 40 位 SHA-1 的小文件），所以创建分支几乎零成本，这也是 Git 分支比 SVN 轻得多的根本原因。
+
+```text
+.git/refs/heads/master      ← 只含 40 位 SHA 的小文件（约 41 字节）
+        │
+        └──> 3a1f9c2 ──> 7c2b8e1 ──> 9c8b7a6   （提交链，箭头指向父提交）
+
+新建分支 dev = 再写一个同样大小的小文件，不复制任何代码：
+.git/refs/heads/dev   ─────────────────────> 9c8b7a6
+
+对比 SVN：分支 = 整棵目录树拷贝，成本随代码体积线性增长
+```
+
+图解说明：
+
+- 分支不是目录、不是文件拷贝，它就是**一个指向提交的指针**，所以 `git branch` 快到可以忽略不计。
+- 提交链上的箭头指向父提交；分支指针指向链上某个节点，`commit` 时指针往前挪一格。
+- 这也解释了为什么「删分支」删的只是指针，提交对象仍留在 `.git/objects` 里直到 `git gc` 回收。
+
 
 ### 2.2 常用形态
 
@@ -108,6 +152,26 @@ git push origin :feature-x
 
 `git clone <url>` 做四件事：初始化一个空仓库、添加名为 `origin` 的远程（指向 `<url>`）、抓取全部分支/标签的引用与对象、检出远程默认分支（HEAD 指向的那个）。克隆完成后，本地默认分支已经和 `origin/<默认分支>` 建立了**上游跟踪关系**，所以直接 `git pull` / `git push` 就能工作。
 
+```mermaid
+sequenceDiagram
+    participant L as 本地（目标目录）
+    participant R as 远端仓库 <url>
+    L->>L: 1. 初始化空仓库（建 .git）
+    L->>L: 2. 登记 remote origin = <url>
+    L->>R: 3. 请求全部 refs 与对象
+    R-->>L: 返回对象包（分支 / 标签 / 提交）
+    L->>L: 4. 检出远端 HEAD 指向的默认分支
+    Note over L,R: 本地默认分支已与 origin/<默认分支> 建立上游关系
+    Note over L: 其他远程分支只以 remotes/origin/* 形式存在，不自动建本地分支
+```
+
+图解说明：
+
+- 四步里只有第 3 步走网络，所以「克隆慢」基本等于「下载慢」，排查方向是网络/代理/体积，而不是 Git 本身。
+- 第 4 步只检出一个分支：其余分支只是以 `remotes/origin/*` 的只读形式存在，想改代码必须基于它们建本地分支（见第四节）。
+- 克隆结束那一刻「上游关系」已经自动建立，这是 `git pull` / `git push` 可以裸写的前提；`--single-branch`、`--depth 1` 等参数只是改变第 3 步抓取的范围。
+
+
 ### 3.2 常用形态
 
 ```bash
@@ -183,6 +247,43 @@ git checkout -b tianjin origin/tianjin
 - `-b tianjin`：**创建**一个名为 `tianjin` 的本地分支，并**切换**过去。
 - `origin/tianjin`：指定新分支的**起点**是远程跟踪分支 `origin/tianjin`（即“远程仓库 origin 上名为 tianjin 的分支，当前在本地记录的状态”）。
 - 因为起点是一个远程跟踪分支，Git 会**自动把 `origin/tianjin` 设为新分支的上游（upstream）**，于是之后可以直接 `git pull` / `git push`，无需每次写全 `origin tianjin`。
+
+```mermaid
+flowchart TD
+    A["git checkout -b tianjin origin/tianjin"] --> B[创建本地分支 tianjin]
+    A --> C[起点 = 远程跟踪分支 origin/tianjin]
+    A --> D[自动设置 upstream = origin/tianjin]
+    D --> E[之后 git pull / git push 可裸写]
+    C --> F{本地有 origin/tianjin 吗?}
+    F -->|没有| G["报错 is not a commit<br/>先 git fetch origin"]
+    B --> H{本地已有同名 tianjin?}
+    H -->|有| I["报错 already exists<br/>改用 git branch -u origin/tianjin"]
+    H -->|没有| J[切换到新分支，工作区内容变成该分支状态]
+```
+
+图解说明：
+
+- 一条命令同时做了三件事：**建分支 + 切换 + 建上游关系**，三者缺一就会退化成后面那几种报错。
+- 两个分支判断节点对应第四节错误表里最常见的两条报错，出错时先回到这张图看是哪一步没满足。
+- 上游关系是「本地分支 ↔ 远程跟踪分支」的绑定，不是和远端仓库的绑定；远端分支被人删掉后，本地会出现 `gone` 状态。
+
+### 4.1.1 本地分支与远程的四种位置关系
+
+```text
+远端 origin/tianjin:   A ── B ── C ── D
+本地 tianjin:          A ── B ── C ── E ── F
+
+ahead 2   本地多出 E、F            → 需要 push
+behind 2  远端多出 D               → 需要 pull
+diverged  本地有 E、F，远端有 D     → pull 会产生合并提交（或改用 rebase）
+gone      远端分支已被删，本地还在 → git fetch --prune 清理
+```
+
+图解说明：
+
+- `git branch -vv` 里的 `ahead / behind / gone` 就是这张图上四种状态的文字描述。
+- 只有 `diverged` 是「必须做决策」的：合并（保留分叉历史）还是变基（线性但改写哈希），公共分支一律选合并。
+- `gone` 最容易被忽略：本地分支还活着，但它的上游已经不存在，此时 `git pull` 会直接报错。
 
 等价的分步写法：
 

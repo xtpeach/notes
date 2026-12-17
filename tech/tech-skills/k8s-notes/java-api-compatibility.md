@@ -7,9 +7,127 @@ source: OneNote 本地全文索引导出
 
 # Java api 版本兼容
 
+> **一句话**：Kubernetes 的版本体系分三层——**集群版本**、**API Group 版本**、**客户端库版本**，三者互不等价；兼容性问题绝大多数落在 API Group 版本上（旧 API 被移除后请求必然 404），用 `kubectl api-versions` 确认集群支持什么，再用 `ApiException` 的状态码定位。
+
 Java api 版本兼容
 
 参考文档：<https://github.com/kubernetes-client/java/wiki/2.-Versioning-and-Compatibility>
+
+## 零、先看图：三套版本号的关系
+
+### 0.1 三层版本体系
+
+```text
+┌──────────────────────────────────────────────────────────────────────┐
+│ 第 1 层  集群版本 (Cluster Version)                                   │
+│   kubectl version 看到的 Server 版本，例如 v1.24.17                    │
+│   决定：API Server 实现了哪些 API Group / 版本、哪些字段 GA/Beta/Alpha │
+└───────────────┬──────────────────────────────────────────────────────┘
+                │  集群升级会让某些 API Group 版本「彻底消失」
+                ▼
+┌──────────────────────────────────────────────────────────────────────┐
+│ 第 2 层  API Group 版本（兼容性真正决定的地方）                        │
+│   /api/v1                     核心组（Pod/Service/ConfigMap…）         │
+│   /apis/apps/v1               Deployment                              │
+│   /apis/networking.k8s.io/v1  Ingress                                 │
+│   演进路径：alpha（默认关闭，需 feature gate）                        │
+│            → beta（默认开启，细节仍可能变）                            │
+│            → stable/GA（长期稳定，向后兼容）                          │
+│   旧版本随集群升级被移除 → 请求该路径必然 404                         │
+└───────────────┬──────────────────────────────────────────────────────┘
+                │  客户端库按某一版 OpenAPI 规范代码生成模型类
+                ▼
+┌──────────────────────────────────────────────────────────────────────┐
+│ 第 3 层  客户端库版本 (Library Version)                               │
+│   io.kubernetes:client-java 的版本号，如 12.0.0 / 18.0.0 / 24.0.0     │
+│   模型类 V1Pod / V1Deployment / V1beta1Ingress 由某版规范生成         │
+│   客户端比集群新 → 多余字段被服务端裁剪或拒绝                         │
+│   客户端比集群旧 → 集群新增字段在模型类里根本不存在                   │
+└──────────────────────────────────────────────────────────────────────┘
+```
+
+图解说明：
+
+- 三层**互不等价**：`client-java 18.x` 不代表集群是 1.18，集群 1.24 也不要求客户端是某个特定编号。
+- 中间那层（API Group 版本）是兼容性事故的高发区：一旦集群升级移除了某个 beta 版本，硬编码该路径的客户端会**直接 404**，与客户端库版本毫无关系。
+- 最下层解释了"字段明明写了服务端却说没收到"：客户端比集群新时，多余字段会被服务端**裁剪（pruning）**，严格模式下则直接报 `unknown field`。
+- 官方 wiki 维护了"客户端版本 ↔ 支持的集群版本"对照表，**不要靠记忆填这张表**，直接查文档。
+
+### 0.2 API 演进与移除的时间线
+
+```mermaid
+flowchart LR
+    A[alpha<br/>默认关闭 需 feature gate<br/>随时可能变] --> B[beta<br/>默认开启<br/>细节仍可能变]
+    B --> C[stable / GA<br/>长期稳定 向后兼容]
+    B --> D[随集群升级被移除<br/>请求必然 404]
+    A --> D
+    C --> E[长期使用]
+    D --> F[客户端必须改用新 API<br/>换 XxxApi 类与模型类]
+    F --> G[注意字段结构变化<br/>如 Ingress 的 backend → defaultBackend + pathType]
+    G --> H[升级客户端库到支持该集群的版本]
+    H --> I[全链路回归：创建→查询→更新→删除]
+```
+
+图解说明：
+
+- API 的生命周期是单向的：alpha → beta → GA；**beta 版本可能不进 GA 而被直接移除**，所以不要把 beta 当稳定契约用。
+- 被移除的 beta API 会让硬编码的客户端代码在升级后瞬间失效，因此**升级集群前必须先跑一遍 `kubectl api-versions` 与代码的 API 调用清单做交叉比对**。
+- 迁移不是简单改类名：beta → GA 往往伴随**字段结构变化**（典型如 Ingress 的 `backend` → `defaultBackend` + 必填的 `pathType`）。
+- 最后一环"全链路回归"最容易被跳过：能编译、能查询不代表创建/更新路径的字段映射仍然正确。
+
+### 0.3 常见 API 版本迁移对照
+
+| 资源 | 早期 API（已移除或弃用） | 当前稳定 API | 迁移注意 |
+| --- | --- | --- | --- |
+| Deployment | `extensions/v1beta1`、`apps/v1beta1`、`apps/v1beta2` | `apps/v1` | 类名 `ExtensionsV1beta1Api` → `AppsV1Api` |
+| Ingress | `extensions/v1beta1`、`networking.k8s.io/v1beta1` | `networking.k8s.io/v1` | `backend` → `defaultBackend`；`path` 必须显式给 `pathType` |
+| CronJob | `batch/v1beta1` | `batch/v1` | 字段基本一致，主要换 API 版本 |
+| PodDisruptionBudget | `policy/v1beta1` | `policy/v1` | 换 API 组与版本 |
+| CRD | `apiextensions.k8s.io/v1beta1` | `apiextensions.k8s.io/v1` | `validation` 等字段结构有变化 |
+| HorizontalPodAutoscaler | `autoscaling/v1`、`autoscaling/v2beta1`、`v2beta2` | `autoscaling/v2` | metrics 结构变化较大 |
+
+图解说明（读表要点）：
+
+- 移除发生在**集群升级**时，与客户端库版本无关——所以升级集群是这类故障的触发点。
+- 表中"迁移注意"列说明：**改类名只是第一步**，字段结构变化才是真正会埋雷的地方。
+- 准确清单必须以目标集群版本的 Release Notes / 官方文档为准，本表只作记忆锚点。
+- 判定某个 API 是否还可用，唯一的现场证据是 `kubectl api-versions` 与 `kubectl api-resources --api-group=...`。
+
+### 0.4 404 / 400 排查决策树
+
+```mermaid
+flowchart TD
+    A[Java 客户端调用失败 抛 ApiException] --> B[打印 e.getCode 与 e.getResponseBody]
+    B --> C{状态码?}
+    C -->|404| D{the server could not find the requested resource?}
+    D -->|是| E[API 版本/路径不存在<br/>kubectl api-versions 核对]
+    E --> E1{该 API Group 版本还在吗?}
+    E1 -->|不在| E2[换成 GA 版本<br/>换 XxxApi 类与模型类]
+    E1 -->|在| E3[检查 URL 路径拼装<br/>namespace / name / 复数形式]
+    C -->|403| F[RBAC 授权问题<br/>与版本无关<br/>检查 ServiceAccount 与 Role]
+    C -->|401| G[Token 过期或证书失效<br/>处理刷新与重连]
+    C -->|400| H{unknown field xxx?}
+    H -->|是| I[客户端比集群新<br/>字段被裁剪或拒绝<br/>用 fieldValidation=Strict 提前暴露]
+    H -->|否| J[请求体格式问题]
+    C -->|422| K[字段取值不合法<br/>如 requests > limits]
+    C -->|5xx| L[服务端问题<br/>看 apiserver 日志]
+    E2 --> M[升级客户端库到支持该集群的版本]
+    E3 --> M
+    M --> N[测试环境全链路回归：CRUD + Watch]
+    F --> N
+    G --> N
+    I --> N
+    J --> N
+    K --> N
+    L --> N
+```
+
+图解说明：
+
+- **`e.getCode()` 是分诊台**：404 指向 API 版本、403 指向权限、401 指向凭据、400/422 指向请求体，每一类对应完全不同的修复方向。
+- 404 + `the server could not find the requested resource` 是"API 已被移除"的典型指纹，第一时间用 `kubectl api-versions` 验证而不是去升级客户端库。
+- 400 + `unknown field` 说明客户端比集群新，服务端按 `fieldValidation`（`Ignore`/`Warn`/`Strict`）裁剪或报错；测试阶段用 `Strict` 能把这类问题提前暴露。
+- 任何修复之后都应做**全链路回归**（创建 → 查询 → 更新 → 删除 + Watch），因为方法签名与字段映射在客户端版本间都可能变。
 
 ## 一、背景：为什么会有"版本兼容"问题
 

@@ -9,6 +9,8 @@ source: OneNote 本地全文索引导出
 
 ElasticSearch 环境安装（Linux）
 
+> **一句话**：绿色包安装 ES 的链路是「下载 → 解压 → 建普通用户并 chown → 改 elasticsearch.yml → 调内核参数 → 启动 → curl 验证」，真正容易翻车的只有两块：用户权限与系统内核参数。
+
 ## 一、背景与前置说明
 
 Elasticsearch（以下简称 ES）是一个基于 Lucene 的分布式搜索与分析引擎，常用于日志检索、全文搜索、指标聚合等场景。早期版本（6.x 及更早）需要自己安装 JDK，从 7.x 开始官方发行包内置了 JDK（OpenJDK），因此解压即可运行，不再需要单独配置 `JAVA_HOME`。
@@ -22,6 +24,59 @@ Elasticsearch（以下简称 ES）是一个基于 Lucene 的分布式搜索与�
 - 用户：ES 不允许以 `root` 身份启动，必须创建普通用户。这一点是新手最常踩的第一个坑。
 
 > 版本相关差异：本文命令基于 7.1.1。7.x 之后的配置项、启动参数、安全特性变化较大（例如 8.x 默认开启安全认证），实际操作请以具体版本的官方文档为准。
+
+### 安装链路全景
+
+```mermaid
+flowchart TD
+    A["下载发行包<br/>wget / curl + sha512sum 校验"] --> B["解压到 /usr/local/<br/>tar -zxvf ... -C /usr/local/"]
+    B --> C["建普通用户<br/>groupadd + useradd"]
+    C --> D["chown -R 授权目录"]
+    D --> E["mkdir data<br/>准备数据目录"]
+    E --> F["改 config/elasticsearch.yml<br/>cluster.name / node.name / path / network.host / discovery.type"]
+    F --> G["调 jvm.options 堆大小<br/>-Xms = -Xmx ≤ 物理内存一半"]
+    G --> H["调系统参数<br/>vm.max_map_count / nofile / nproc / swap"]
+    H --> I["前台启动看日志<br/>./bin/elasticsearch"]
+    I --> J{"起得来吗?"}
+    J -->|报错| K["按启动报错笔记归类修复<br/>root / max_map_count / discovery / 端口"]
+    K --> I
+    J -->|正常| L["后台启动 -d -p es.pid"]
+    L --> M["curl :9200 验证<br/>_cluster/health / _cat/nodes"]
+    M --> N["写入并检索测试文档<br/>验证读写链路"]
+```
+
+图解说明：
+
+- 整条链路上真正会卡住人的只有三处：**不能 root 启动**、**内核参数不够**、**单节点没配 discovery**；其余步骤基本一路顺畅。
+- 前台启动（`-d` 之前）是有意设计的验证环节：日志直接打在终端上，任何 bootstrap check 失败都能第一时间看到。
+- 系统参数与 JVM 堆属于「装之前就该想好」的部分：内核参数影响能否启动，堆大小与页缓存分配影响后续性能。
+- 最后的「写测试文档 + 检索」不能省：能 `curl` 通只证明进程活着，能读写才证明数据链路完整。
+
+```text
+一台机器上的 ES 进程与两类端口
+
+  ┌───────────────────────── ES 节点 node-1 ─────────────────────────┐
+  │                                                                  │
+  │  JVM 堆（-Xms/-Xmx，建议 ≤ 物理内存一半，且 ≤ 31GB）              │
+  │   ├── 索引/搜索缓冲区、聚合、排序等需要堆内对象的计算             │
+  │   └── 堆外 + OS 页缓存：Lucene 段文件 mmap，供倒排索引读取        │
+  │                                                                  │
+  │  端口 9200  HTTP REST  ← 客户端、Kibana、curl、Logstash 走这里    │
+  │  端口 9300  Transport ← 集群内部节点间通信、选主、分片分配        │
+  └──────────────────────────────────────────────────────────────────┘
+        │                                    │
+   防火墙只需对可信网段放行 9200        9300 必须节点间互通，不要暴露
+
+  目录：bin/（脚本） config/（配置） data/（数据） logs/（日志）
+        lib/（依赖） modules/（官方模块） plugins/（第三方插件）
+```
+
+图解说明：
+
+- 9200 是「对外服务端口」，9300 是「集群内部端口」；很多「能 curl 通但集群起不来」的问题都出在 9300 被拦。
+- 内存要分成两块看：JVM 堆负责计算，OS 页缓存负责 Lucene 段文件的读取——所以堆不能把内存吃满，否则搜索性能会断崖式下降。
+- 31GB 是个硬拐点：堆超过它 JVM 就失去压缩对象指针，实际可用内存反而变小。
+- `data/` 与 `logs/` 建议挂到独立磁盘：数据盘写满会触发磁盘水位保护（索引变只读），与根分区隔离可以避免连日志都写不进去。
 
 ## 二、下载安装包
 
@@ -335,6 +390,58 @@ curl "http://localhost:9200/test_index/_doc/1?pretty"
 
 能正常返回文档内容，说明读写链路已通。
 
+### 启动后的验证链路与健康状态
+
+```mermaid
+sequenceDiagram
+    participant U as 运维人员
+    participant ES as 节点 node-1
+    U->>ES: ./bin/elasticsearch（前台）
+    ES-->>U: 首屏日志 + bootstrap check 结果
+    U->>ES: curl http://localhost:9200
+    ES-->>U: name / cluster_name / version / tagline
+    U->>ES: curl /_cluster/health?pretty
+    ES-->>U: status: yellow（单节点预期）
+    U->>ES: curl /_cat/nodes?v
+    ES-->>U: 节点列表、角色、负载
+    U->>ES: PUT /test_index/_doc/1（写入）
+    ES-->>U: result: created
+    U->>ES: GET /test_index/_doc/1（读取）
+    ES-->>U: _source 原文
+    Note over U,ES: 读写链路通了才算安装完成
+```
+
+图解说明：
+
+- 验证是分层的：进程活着（能 curl 根路径）→ 集群形成（health 有状态）→ 节点正确（_cat/nodes）→ 读写可用（写入再读回）。
+- 单节点返回 `yellow` 是**预期现象**而不是故障：默认每个索引有 1 个副本，而副本不能与主分片放在同一节点上。
+- 只有把「写入一条文档再读回」做完，才能确认映射、分词、存储这条链路是完整的；只 curl 根路径很容易漏掉权限与磁盘类问题。
+- 前台启动阶段的首屏日志是最有价值的信息源，确认无误后再用 `-d` 转后台。
+
+```text
+集群健康三色
+
+  green   所有主分片与副本分片都已分配   → 生产期望状态
+  yellow  主分片齐全，副本未全部分配      → 单节点部署的常态（副本无处可放）
+  red     有主分片不可用                → 有数据不可读，必须立刻处理
+
+  单节点为什么总是 yellow：
+     索引默认 number_of_replicas = 1
+     副本分片不能与主分片放在同一节点 → 副本永远无法分配
+     处理：测试环境可设 number_of_replicas: 0；生产应扩到多节点
+
+  另一个「启动了但不可用」的状态：
+     磁盘超过 flood stage 水位 → 所有索引被标记 read_only_allow_delete
+     写入报 403；需先清理空间，再把该设置置为 null 解除
+```
+
+图解说明：
+
+- 三种颜色对应的是**分片分配状态**而不是进程状态：green/yellow/red 描述的是「数据能不能读到、有没有冗余」。
+- 单节点 yellow 不需要修，它只是提醒「你现在没有高可用能力」；真正要避免的是把它当成故障去盲目改配置。
+- 磁盘水位那条是另一类「看起来正常其实不可用」：进程在跑、health 也有状态，但写入被拒，排查时要把 403 与磁盘使用率联系起来。
+- 生产环境的健康基线是 green：既要主分片齐全，也要有副本分布在不同节点上。
+
 ## 八、常见问题与注意事项
 
 1. **以 root 启动报错**：必须创建普通用户并 `chown` 目录。
@@ -346,6 +453,42 @@ curl "http://localhost:9200/test_index/_doc/1?pretty"
 7. **磁盘空间**：数据目录所在分区写满会导致索引变为只读（`read_only_allow_delete`），需要先清理空间再重置该状态。
 8. **生产环境不要用 `discovery.type: single-node`**，也不要图省事用 `-Xmx` 超过物理内存一半。
 9. **不要把 9200 直接暴露在公网**：ES 无认证时任何人都能读写数据，早年大量「ES 被勒索」事件就是因此发生的。至少应加防火墙白名单、网关鉴权，或启用 X-Pack 安全认证。
+
+### 安装完成自检清单
+
+```text
+  □ 系统层面
+     □ 64 位系统（ES 只提供 64 位发行包）
+     □ 内存 ≥ 4GB（生产建议 8GB 以上）
+     □ sysctl vm.max_map_count → 262144
+     □ ulimit -n → 65535    ulimit -u → 4096
+     □ swap 已关闭或已设置 bootstrap.memory_lock
+     □ 防火墙只对可信网段放行 9200，9300 不对外
+  □ 用户与目录
+     □ 非 root 用户运行，目录已 chown -R
+     □ data/ logs/ 已建且可写（建议独立磁盘）
+     □ 软链接 /usr/local/elasticsearch 已建（可选）
+  □ 配置
+     □ cluster.name / node.name 已设置
+     □ path.data / path.logs 指向预期目录
+     □ network.host 按需设置（只本机用就保持回环）
+     □ 单节点已加 discovery.type: single-node
+     □ jvm.options 中 -Xms 与 -Xmx 相同且 ≤ 内存一半
+     □ YAML 无 Tab、冒号后有空格
+  □ 启动与验证
+     □ 前台启动无 ERROR / bootstrap check 通过
+     □ curl :9200 返回 name / cluster_name / version / tagline
+     □ /_cluster/health 有状态（单节点 yellow 属正常）
+     □ /_cat/nodes 能看到本节点
+     □ 写入一条文档并读回，确认读写链路通
+```
+
+图解说明：
+
+- 清单按「系统 → 用户目录 → 配置 → 启动验证」排列，正好对应安装链路的顺序，可以边装边勾。
+- 前两段决定「能不能起来」，后两段决定「起来之后对不对」；很多教程只做到第三段就收工，导致读写问题留到上线才暴露。
+- 单节点 health 为 yellow 已在清单中标注为正常，避免误判成故障去乱改副本配置。
+- 防火墙那条是安全底线：未开认证的 ES 一旦暴露在公网，任何人都能读写删除全部数据。
 
 ## 九、小结
 

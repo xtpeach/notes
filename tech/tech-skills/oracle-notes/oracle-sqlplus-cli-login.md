@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Oracle<命令行sqlplus登陆>
 
+> **一句话**：`sqlplus user/pass@ip/orcl` 这一行里，`user/pass` 决定认证方式，`@ip/orcl` 决定连到哪台机器的哪个服务，`as sysdba` 决定以什么身份——三者任一出错都会得到一个不同的 ORA 报错码，报错码本身就是最好的排查线索。
+
 ## 一、背景
 
 安装了 Oracle 客户端之后，可以在命令行进行验证是否已经成功安装了 Oracle 客户端；验证之后使用 `sqlplus` 直接登陆到 Oracle 服务端使用命令：
@@ -17,6 +19,60 @@ sqlplus "sys/password as sysdba"    （英文双引号可有可无）
 ```
 
 这两行看似简单，背后却牵涉到 Oracle 的**连接解析（connect identifier）**、**认证方式（口令认证 / 操作系统认证）**、**权限身份（SYSOPER / SYSDBA）** 三套机制。本篇把这条命令拆开讲清楚，并补充日常最常用的命令行用法与排错思路。
+
+### 把这一行命令拆开看
+
+```text
+sqlplus  scott/tiger@192.168.8.234:1521/orcl   "as sysdba"
+  │        │    │     │            │    │           │
+  │        │    │     │            │    │           └─ 身份：SYSDBA / SYSOPER / 不写=NORMAL
+  │        │    │     │            │    └─ 服务名（注意：不是 SID 也不是实例名）
+  │        │    │     │            └─ 端口，省略时默认 1521
+  │        │    │     └─ 主机名或 IP
+  │        │    └─ 口令（明文会留在 shell 历史与 ps 列表里）
+  │        └─ 用户名（口令认证走数据字典）
+  └─ 客户端程序，$ORACLE_HOME/bin/sqlplus
+
+整个 @ip:port/service 叫「连接标识符 connect identifier」
+  ├── Easy Connect：@192.168.8.234/orcl      不需要任何配置文件
+  └── TNS 别名    ：@ORCL_153               依赖 tnsnames.ora + TNS_ADMIN
+```
+
+图解说明：
+
+- 这一行里藏着三个彼此独立的决策点：认证（谁来）、寻址（连哪）、身份（以什么权限）。任何一个出错都会得到一个**不同的 ORA 报错码**，所以看到报错先判断它属于哪一类。
+- `@` 后面的部分整体叫连接标识符，它既可以是 IP 直连（Easy Connect），也可以是 `tnsnames.ora` 里的一个别名；两者的解析路径完全不同，报错也不一样（前者多为网络类，后者多为 `ORA-12154`）。
+- `/orcl` 写的是**服务名**，不是实例名也不是 SID（除非监听器专门配了 SID 监听），这是新手最高频的错法。
+
+### 一次登录到底发生了什么
+
+```mermaid
+sequenceDiagram
+    participant U as 用户 shell
+    participant S as SQL*Plus 客户端
+    participant L as 监听器 1521
+    participant I as 实例 orcl
+    U->>S: sqlplus scott/tiger@IP:1521/orcl
+    S->>S: 解析连接标识符<br/>EZCONNECT 或 tnsnames.ora
+    S->>L: 建立 TCP 连接，发送 connect descriptor
+    L->>L: 按 SERVICE_NAME 查注册表
+    alt 服务名存在且实例已注册
+        L->>I: 转发连接（或返回实例地址）
+        I->>I: 认证：口令查数据字典<br/>SYSDBA 查口令文件 / OS 组
+        I-->>S: 认证成功，建立会话
+        S-->>U: Connected to: ...
+    else 找不到服务名
+        L-->>S: ORA-12514 listener does not know of service
+    else 监听没起
+        S-->>U: ORA-12541 TNS:no listener
+    end
+```
+
+图解说明：
+
+- 顺序是「先解析、再连监听、再认证」，所以 `ORA-12154/12541/12514` 这类 TNS 错误都发生在**认证之前**，此时根本还没碰到用户名密码。
+- 认证有两种来源：普通用户查数据字典里的口令散列；SYSDBA 则可能走口令文件（远程）或操作系统用户组（本机 `/ as sysdba`），这解释了为什么数据库没 OPEN 时仍然能连上实例。
+- 监听器只是「中介」，它本身不校验密码；密码校验由实例完成，所以监听日志和实例日志要分开看。
 
 ## 二、sqlplus 是什么
 
@@ -235,6 +291,64 @@ EOF
 
 具体选项集合随版本变化，**以 `sqlplus -H` 的实际输出为准**。
 
+### 报错归类决策树
+
+```mermaid
+flowchart TD
+    A["sqlplus 连不上 / 报错"] --> B{"报错码前缀"}
+    B -->|ORA-01017 / 28000 / 28001| C["认证类：账号密码 / 锁定 / 过期"]
+    B -->|ORA-28009| D["身份类：SYS 没带 as sysdba"]
+    B -->|ORA-12154| E["解析类：别名找不到 / EZCONNECT 未启用"]
+    B -->|ORA-12541 / 12514| F["监听类：监听没起 / 服务未注册"]
+    B -->|ORA-12170 / 12535| G["网络类：不通 / 端口被拦 / 超时"]
+    B -->|SP2-1503 等 SP2| H["客户端环境类：ORACLE_HOME / PATH / 库缺失"]
+    C --> C1["确认用户名大小写<br/>查 DBA_USERS 的 ACCOUNT_STATUS"]
+    D --> D1["改写为 sqlplus sys/pass as sysdba"]
+    E --> E1["查 TNS_ADMIN / tnsnames.ora<br/>sqlnet.ora 的 NAMES.DIRECTORY_PATH"]
+    F --> F1["服务端 lsnrctl status 看 Service 注册情况"]
+    G --> G1["ping / telnet IP 1521 / 放行防火墙与安全组"]
+    H --> H1["检查 ORACLE_HOME、PATH、LD_LIBRARY_PATH"]
+```
+
+图解说明：
+
+- 按**报错码前缀**归类是最高效的第一步：ORA-01xxx 是认证与权限，ORA-12xxx 是网络与监听，SP2-xxxx 是 sqlplus 客户端自身的问题。
+- 归类决定了「去哪台机器看」：认证类要在数据库里查，监听类要在服务端查，网络类要在两端与中间链路上查，SP2 类只看客户端环境变量。
+- ORA-12154 与 ORA-12514 极易混淆：前者是「客户端没找到这个名字」（还没发出网络请求），后者是「监听器不认识这个服务名」（已经连上监听了）。
+- 排查顺序建议自下而上：先确认客户端环境（SP2）→ 再确认名字解析（12154）→ 再确认监听（12541/12514）→ 再确认网络（12170）→ 最后才是账号密码（01017）。
+
+### 身份与权限的边界
+
+```text
+NORMAL   普通身份：只能用被授予的权限，看不到数据字典基表
+   │      登录：sqlplus scott/tiger@IP/orcl
+   ▼
+SYSOPER  运维身份：启停实例、备份恢复、切换日志
+   │      登录：sqlplus sys/pass as sysoper
+   │      限制：看不到数据字典基表，不能做授权
+   ▼
+SYSDBA   最高身份：建库、启停、授权、访问数据字典
+          登录：sqlplus "sys/pass as sysdba"  或  sqlplus / as sysdba
+          特点：权限来自数据库之外（OS dba 组 / 口令文件），
+                所以数据库没 OPEN 时也能连上实例
+
+认证来源对照
+  ┌──────────────────────┬────────────────────┬────────────────────────┐
+  │ 登录方式              │ 校验对象            │ 适用位置                │
+  ├──────────────────────┼────────────────────┼────────────────────────┤
+  │ user/password         │ 数据字典口令散列     │ 本机 / 远程均可          │
+  │ sys/password as sysdba│ 口令文件 orapwd      │ 远程 SYSDBA 的唯一途径   │
+  │ / as sysdba           │ 操作系统用户组 dba    │ 仅数据库服务器本机        │
+  └──────────────────────┴────────────────────┴────────────────────────┘
+```
+
+图解说明：
+
+- 三种身份是**包含关系**而非并列：SYSDBA 能做 SYSOPER 的全部事，反之不行；NORMAL 则完全是另一套权限体系。
+- 关键点是「SYSDBA 的权限授予发生在数据库之外」：它靠 OS 组或口令文件，因此不受数据库是否 OPEN 的限制——这也解释了为什么实例没启动时仍能 `connect / as sysdba` 后 `startup`。
+- `/ as sysdba` 不校验口令，等于把服务器登录权限直接兑换成数据库最高权限，所以对 oracle 账号的登录控制就是数据库安全的真正边界。
+- 远程想用 SYSDBA 必须走口令文件（`REMOTE_LOGIN_PASSWORDFILE` 相关配置），不能指望操作系统认证。
+
 ## 六、常见问题与注意事项
 
 ### 6.1 典型报错速查
@@ -260,6 +374,42 @@ EOF
 5. **客户端与服务端版本**：高版本客户端通常可连低版本服务端，反向连接不保证可行，以官方兼容矩阵为准。
 6. **字符集与中文乱码**：输出中文乱码多与客户端 `NLS_LANG`、终端编码有关，与登录本身无关；先确认 `select * from nls_database_parameters` 中的字符集，再设对应 `NLS_LANG`。
 7. **不要用 root 直接跑 sqlplus**：普通用户身份应由具备权限的账号执行，操作系统认证依赖 oracle 用户组环境。
+
+### 三种形态与安全要点速查
+
+```text
+日常三件套
+
+  ① 普通用户（最常用）
+     sqlplus user/pass@IP:端口/服务名
+     例：sqlplus scott/tiger@192.168.8.234:1521/orcl
+
+  ② 管理用户
+     sqlplus "sys/pass as sysdba"      ← 远程，必须带身份（双引号可省）
+     sqlplus / as sysdba               ← 本机免密，依赖 OS dba 组
+
+  ③ 脚本场景
+     sqlplus -S user/pass@tns @脚本.sql
+     脚本开头：set pagesize/linesize/feedback + spool
+     脚本结尾：spool off + exit（否则批处理会挂住）
+
+密码安全三不要
+  ✗ 不要在命令行明文写密码  → 会留在 shell 历史与 ps 进程列表
+  ✓ 只写 sqlplus user@别名，让 SQL*Plus 交互式提示输入
+  ✓ 或用钱包（Secure External Password Store）等凭据托管方案
+  ✗ 不要在脚本、Git 仓库、聊天记录里硬编码口令
+
+引号规则
+  密码含空格 / @ / / / # 等特殊字符 → 整串必须加双引号
+  Windows cmd 与 bash 引号规则不同 → 报错时优先改成整体加双引号
+```
+
+图解说明：
+
+- 三种形态覆盖了 95% 的日常使用：普通用户查数据、管理用户做运维、脚本做自动化，三者的差别只在身份与输出控制。
+- 脚本形态里 `exit` 特别关键：SQL*Plus 不加 `exit` 会停在提示符等待输入，批处理里表现为「任务卡住不结束」。
+- 密码安全那段是生产环境的硬要求：明文口令不仅进 shell 历史，还会被 `ps` 让同机其他用户看到。
+- 引号规则是「看似无关却高频」的坑：密码里一个 `@` 就会让 SQL*Plus 把后半截当成连接标识符解析，报出令人困惑的错误。
 
 ## 七、小结
 

@@ -9,6 +9,8 @@ source: OneNote 本地全文索引导出
 
 Docker 装 sonar
 
+> **一句话**：用 Docker 起 SonarQube 只有三件事要办对——数据库里得有 `sonar` 库、SonarQube 能解析到数据库主机名、宿主机 `vm.max_map_count` 得够大；其余都是细节。
+
 ## 一、背景：SonarQube 是什么
 
 **SonarQube**（简称 Sonar）是一款开源的**代码质量与安全分析平台**。它通过静态代码分析，统计代码中的 Bug、代码异味（Code Smell）、安全漏洞、重复代码、圈复杂度，并给出测试覆盖率等技术债指标，支持 Java、C#、Python、JavaScript、TypeScript、Go、C/C++ 等多种语言（部分语言通过插件扩展）。
@@ -16,6 +18,26 @@ Docker 装 sonar
 它在团队里的典型位置：
 
 - 开发提交代码 / 发起 PR → CI 流水线（Jenkins / GitLab CI / GitHub Actions）触发 **SonarScanner** 扫描 → 扫描结果上报给 **SonarQube Server** → 写入 **数据库** → 在 Web 界面展示看板与质量门禁（Quality Gate）结果 → 不达标则阻断合并。
+
+```mermaid
+flowchart LR
+    A[开发者提交 / PR] --> B[CI 流水线]
+    B --> C[SonarScanner<br/>本地或 CI 节点]
+    C -->|上报扫描报告| D[SonarQube Server<br/>容器 sonarqube]
+    D --> D1[Web 进程<br/>:9000]
+    D --> D2[Compute Engine<br/>计算引擎]
+    D --> D3[Elasticsearch<br/>内置索引]
+    D2 -->|读写元数据| E[(PostgreSQL<br/>容器 pgdb)]
+    D3 -.->|索引文件 mmap| F[宿主机内核<br/>vm.max_map_count]
+    D1 --> G[浏览器看板<br/>Quality Gate]
+    G -->|不达标| H[阻断合并]
+```
+
+图解说明：
+
+- SonarScanner **不部署在容器里**，它跑在 CI 节点或开发机上，只负责把扫描结果 POST 给 Server。
+- Server 内部其实是三个进程（Web / Compute Engine / Elasticsearch）打包在一个镜像里，其中 Elasticsearch 依赖宿主机内核参数，这是容器化部署最常见的启动失败点。
+- 数据库只被 Server 读写，Scanner 从不直连数据库——所以数据库端口完全没必要暴露到宿主机。
 
 ### 1.1 组件构成
 
@@ -59,6 +81,30 @@ docker run -d -p 9000:9000 \
 ```
 
 这条链路的思路是：**把 PostgreSQL 的 5432 端口映射到宿主机，SonarQube 通过宿主机 IP `192.168.114.131` 访问数据库**。
+
+```text
+方式一：绕宿主机 IP 互联（绕远路，且 IP 硬编码）
+
+   [sonarqube 容器]                      [postgres 容器]
+   ┌──────────────────┐                 ┌──────────────────┐
+   │ JDBC:            │                 │  5432            │
+   │ 192.168.114.131  │                 │  库: postgres     │
+   │ :5432/sonar      │                 │  (没有 sonar 库!)  │
+   └────────┬─────────┘                 └────────▲─────────┘
+            │                                    │
+            │  出容器 → 回到宿主机 → 再进容器      │ -p 5432:5432
+            └──────────► ┌──────────────────┐ ───┘
+                         │  宿主机 eth0     │
+                         │ 192.168.114.131  │
+                         └──────────────────┘
+                         ⚠ 数据库端口对整个局域网敞开
+```
+
+图解说明：
+
+- 数据包要「出容器 → 回到宿主机网卡 → 再进另一个容器」，多绕一圈，且完全依赖宿主机 IP 写死。
+- 数据库的 5432 被 `-p` 暴露到宿主机所有网卡，局域网内任何机器都能尝试连接。
+- 最大的坑不在网络而在**库名**：JDBC URL 写 `/sonar`，而 `postgres:10` 只建了 `postgres` 库，SonarQube 启动时必然连不上。
 
 需要注意的问题：
 
@@ -107,6 +153,30 @@ docker run --name sq \
 | `/opt/sonarqube/conf` | 配置文件 `sonar.properties` | 按需（用环境变量时可不挂） |
 
 > 提示：`**/opt/sonarqube/temp**` 一般不需要持久化；它存放临时文件，重建后自动生成。
+
+```text
+挂载映射一览（左边宿主机，右边容器内）
+
+  宿主机 /data9                          容器内
+  ├─ postgresql/data  ──────────────────►  pgdb:/var/lib/postgresql/data
+  │                                        （库文件，丢了就全没了）
+  ├─ sonarqube/data   ──────────────────►  sq:/opt/sonarqube/data
+  │                                        （ES 索引，重建要重新索引）
+  ├─ sonarqube/extensions ──────────────►  sq:/opt/sonarqube/extensions
+  │                                        └─ plugins/  ← 插件 jar 丢这里
+  └─ sonarqube/logs   ──────────────────►  sq:/opt/sonarqube/logs
+                                           （排查启动失败必看）
+
+  容器重建（docker rm + docker run）后：
+    宿主机目录还在 → 配置/插件/历史数据全保留
+    宿主机目录删了 → 一切归零，SonarQube 回到「首次启动」状态
+```
+
+图解说明：
+
+- 四个目录里**只有 `postgresql/data` 是真正不可丢的**，其余三个丢了只是「重新索引 / 重装插件 / 没历史日志」，业务数据不丢。
+- `extensions/plugins/` 是手工装插件的落点，因为目录被挂载，jar 丢到宿主机就等于进了容器，重启即可生效。
+- 容器销毁与数据销毁是两件事：`docker rm` 只删容器层，挂载出去的宿主机目录纹丝不动。
 
 ### 2.4 `--link` 的替代：自定义网络或 Docker Compose
 
@@ -182,6 +252,34 @@ docker compose logs -f sonarqube
 
 注意 Compose 里**不需要写 `links`**：同一项目内的服务自动处在同一个默认网络，可以直接用服务名（`pgdb`）解析。
 
+```mermaid
+flowchart TD
+    A[sonarqube 怎么找到 pgdb?] --> B{三种做法}
+    B --> B1[方式一<br/>宿主机 IP + -p 5432]
+    B --> B2[方式二<br/>--link pgdb]
+    B --> B3[方式三<br/>自定义网络 / Compose]
+    B1 --> C1[写死 IP<br/>暴露 DB 端口<br/>换机器即失效]
+    B2 --> C2[注入 /etc/hosts<br/>容器名可解析<br/>官方已不推荐]
+    B3 --> C3[内置 DNS 解析<br/>DB 不出容器<br/>配置可版本化]
+    C1 --> D[旧笔记写法]
+    C2 --> D
+    C3 --> E[新项目推荐]
+```
+
+图解说明：
+
+- 三种方式解决的是同一个问题——**容器名/地址解析**，差别只在解析机制和暴露面。
+- `--link` 本质是往 `/etc/hosts` 里塞一条记录，它不提供网络隔离，也不做服务发现，所以被自定义网络取代。
+- 自定义网络和 Compose 都用 Docker 内置 DNS，容器名直接可解析，且数据库可以完全不映射端口，暴露面最小。
+
+| 维度 | 宿主机 IP | `--link` | 自定义网络 / Compose |
+| --- | --- | --- | --- |
+| 依赖宿主机 IP | 是（硬编码） | 否 | 否 |
+| 数据库是否暴露 | 是（`-p 5432:5432`） | 是（原命令带 `-p`） | 否（可不映射） |
+| 解析机制 | 走宿主机网络栈 | `/etc/hosts` 注入 | Docker 内置 DNS |
+| 官方态度 | — | 已不推荐 | 推荐 |
+| 配置可版本化 | 否（散在命令行） | 否 | 是（compose.yaml） |
+
 ### 2.5 SonarQube 的环境变量约定
 
 SonarQube 官方镜像支持用环境变量覆盖 `sonar.properties` 里的配置，规则是：
@@ -207,6 +305,35 @@ SonarQube 官方镜像支持用环境变量覆盖 `sonar.properties` 里的配�
 ### 3.1 问题现象
 
 SonarQube 容器启动后很快退出，`docker ps` 里看不到它，`docker ps -a` 显示 `Exited`，日志里通常能看到 Elasticsearch 相关的 bootstrap check 失败（关键词 `max virtual memory areas vm.max_map_count [65530] is too low, increase to at least [262144]`）。这是因为 SonarQube 内置的 Elasticsearch 需要更大的内存映射区域数。
+
+```mermaid
+sequenceDiagram
+    participant U as 你
+    participant D as Docker 引擎
+    participant S as sonarqube 容器
+    participant K as 宿主机内核
+    U->>D: docker run -d sonarqube:7.9.1-community
+    D->>S: 创建并启动容器
+    S->>S: 启动 Elasticsearch 子进程
+    S->>K: 读取 vm.max_map_count（容器共享宿主机内核）
+    K-->>S: 65530 / 65536
+    S->>S: bootstrap check 失败：至少需要 262144
+    S->>D: 进程退出
+    D-->>U: docker ps 看不到，docker ps -a 显示 Exited
+    Note over U,K: 修复：宿主机 sysctl -w vm.max_map_count=262144
+    U->>K: sysctl -w vm.max_map_count=262144
+    U->>D: docker start sonarqube
+    D->>S: 再次启动
+    S->>K: 读取 vm.max_map_count
+    K-->>S: 262144
+    S-->>U: SonarQube is up
+```
+
+图解说明：
+
+- 容器和宿主机**共用同一个内核**，所以 `vm.max_map_count` 在容器里「设置」是无效的，必须改宿主机。
+- 失败发生在 Elasticsearch 的 bootstrap check 阶段，早于 Web 端口监听，所以现象是「容器秒退」而不是「页面打不开」。
+- `sysctl -w` 只影响当前内核，重启后回滚，必须写进 `/etc/sysctl.conf` 或 `/etc/sysctl.d/*.conf` 并重载，否则下次重启同样的坑再踩一遍。
 
 ### 3.2 检查系统 vm.max_map_count 设置值
 
@@ -344,6 +471,27 @@ docker network rm sonar-net       # 若用了自定义网络
 ```
 
 ## 五、常见问题与注意事项
+
+```mermaid
+flowchart TD
+    A[访问不了 / 容器异常] --> B{docker ps -a 状态?}
+    B -->|Exited 秒退| C[docker logs sonarqube]
+    B -->|Up 但页面打不开| H{宿主机端口通吗?}
+    C --> D{日志关键词}
+    D -->|max_map_count too low| E[宿主机 sysctl 调大 + 持久化]
+    D -->|database does not exist| F[建 sonar 库 / POSTGRES_DB=sonar]
+    D -->|password authentication failed| G[核对账号密码<br/>注意两套命令别混用]
+    D -->|Connection refused pgdb| I[数据库容器没起来<br/>或主机名写错]
+    H -->|不通| J[检查 -p 映射与防火墙/安全组]
+    H -->|通但 502/启动中| K[首次启动建库建索引<br/>等 1-3 分钟]
+    H -->|通但无响应| L[docker logs 看 Web 进程报错]
+```
+
+图解说明：
+
+- 「Exited 秒退」和「Up 但访问不了」是两类完全不同的问题，前者看日志里的**关键词**，后者先查**端口映射与防火墙**。
+- 日志关键词基本能直接定位：`max_map_count` → 内核参数；`does not exist` → 库名；`authentication failed` → 账号密码；`Connection refused` → 数据库没起或主机名错。
+- 首次启动慢是正常的，Web 界面显示「正在启动」期间不要急着重启，重启只会让建索引重新来一遍。
 
 1. **容器几秒就退出**。先看 `docker logs sonarqube`。最常见两类原因：一是 `vm.max_map_count` 太小（见第三节）；二是数据库连不上（账号、密码、库名、主机名不对，或数据库还没起来）。
 2. **`Database does not exist` / `FATAL: database "sonar" does not exist`**。数据库里没有 `sonar` 库。用 `-e POSTGRES_DB=sonar` 启动 postgres，或手工 `CREATE DATABASE sonar`。

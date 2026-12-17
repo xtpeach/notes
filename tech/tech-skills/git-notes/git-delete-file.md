@@ -7,6 +7,122 @@ source: OneNote 本地全文索引导出
 
 # Git 删除文件
 
+> **一句话**：`git rm` = 工作区删除 + 索引登记，一次命令做完两件事；`--cached` 把它退化成"只登记不删文件"；`commit` 才写进历史，`push` 才同步到远程。
+
+## 零、先看图：一次删除要穿过四个区域
+
+### 0.1 三个动作在四个区域上的落点
+
+```text
+        工作区              暂存区               本地仓库            远程仓库
+      (Working Dir)       (Index/Stage)        (HEAD / objects)     (Remote)
+          │                    │                     │                 │
+  rm b.txt │  磁盘文件消失      │                     │                 │
+  ───────► │                    │  索引里仍有 b.txt    │  HEAD 里仍有     │
+           │  status:          │  → 表现为"未暂存的   │  b.txt           │
+           │  deleted: b.txt   │    删除"             │                 │
+           │                    │                     │                 │
+ git rm    │  磁盘文件消失      │  索引里移除 b.txt    │  HEAD 里仍有     │
+  ───────► │───────────────────►│────────────────────►│  b.txt（未变）   │
+           │                    │  status:            │                 │
+           │                    │  to be committed    │                 │
+           │                    │                     │                 │
+ --cached  │  磁盘文件保留！    │  索引里移除 b.txt    │  HEAD 里仍有     │
+  ───────► │  变成 untracked   │                     │                 │
+           │                    │                     │                 │
+ commit    │                    │                     │  生成新 tree     │
+  ───────► │                    │                     │  + commit 对象   │
+           │                    │                     │  "delete mode"   │
+           │                    │                     │────────────────►│  仍无变化
+           │                    │                     │                 │
+ push      │                    │                     │                 │ 同步删除
+  ───────► │                    │                     │                 │
+```
+
+图解说明：
+
+- `rm` 只动**工作区**一格；`git rm` 一次动**工作区 + 暂存区**两格；`--cached` 只动**暂存区**一格、偏偏保留磁盘文件——三者最容易混淆的地方就在这张图的左右两列。
+- 无论用哪种方式，**本地仓库（HEAD）那一列在 `commit` 之前永远是"未变"**：这就是"只要没提交，恢复成本几乎为零"的图形依据。
+- 最右列（远程）在 `push` 之前同样不变，所以本地删了文件不等于别人也看不到它了。
+- 读图注意：`--cached` 那一行是整张图里唯一"磁盘文件还在、Git 却不再跟踪"的组合，它的产物是 `untracked`，不是 `deleted`。
+
+### 0.2 该用哪一条命令
+
+```mermaid
+flowchart TD
+    A[我要删一个文件] --> B{Git 是否跟踪它?}
+    B -->|否 untracked| C[普通 rm 即可<br/>git rm 会报 pathspec 错误]
+    B -->|是 tracked| D{磁盘上还要不要这个文件?}
+    D -->|不要了| E{工作区有未提交修改?}
+    E -->|有，但确认丢弃| F[git rm -f 文件]
+    E -->|没有| G{是目录吗?}
+    G -->|是| H[git rm -r 目录/]
+    G -->|否| I[git rm 文件]
+    D -->|要留，只是不想让 Git 跟踪| J{是目录吗?}
+    J -->|是| K[git rm -r --cached 目录/<br/>+ 写 .gitignore]
+    J -->|否| L[git rm --cached 文件<br/>+ 写 .gitignore]
+    F --> M[git commit -m 说明]
+    H --> M
+    I --> M
+    K --> N[git commit -m 停止跟踪<br/>+ git push]
+    L --> N
+    C --> O[结束：Git 无感知]
+```
+
+图解说明：
+
+- 第一个分叉「Git 是否跟踪它」决定了后面所有分支，也解释了为什么对未跟踪文件用 `git rm` 会直接 `fatal: pathspec 'xxx' did not match any files`。
+- 第二个分叉「磁盘上还要不要」是 `--cached` 的唯一入口；`--cached` 走完必须补 `.gitignore`，否则下一次 `git add .` 文件又回来了。
+- `-f` 只出现在"有未提交修改却仍要删"的分支上，它是**破坏性**的：未提交的改动会一起消失。
+- 目录分支都需要 `-r`，这是 Git 防止误删整个目录树的保护机制（不加会 `fatal: not removing 'xxx' recursively without -r`）。
+
+### 0.3 三个命令的效果对照
+
+| 命令 | 工作区文件 | 索引（暂存区） | HEAD | 之后 `git status` 显示 |
+| --- | --- | --- | --- | --- |
+| `rm b.txt`（系统删除） | 消失 | 仍保留条目 | 不变 | `Changes not staged for commit: deleted` |
+| `git rm b.txt` | 消失 | 移除条目 | 不变 | `Changes to be committed: deleted` |
+| `git rm --cached b.txt` | **保留** | 移除条目 | 不变 | `Untracked files: b.txt` |
+| `git rm -f b.txt`（有修改时） | 消失（含未提交修改） | 移除条目 | 不变 | `Changes to be committed: deleted` |
+| `git rm -n b.txt`（演习） | 保留 | 不变 | 不变 | 无变化（只打印将删除的文件） |
+
+图解说明（读表要点）：
+
+- 区分 `rm` 与 `git rm` 的关键是**索引里那条记录在不在**：两者磁盘上都没文件了，但前者索引还留着，所以是"未暂存"；后者索引也删了，所以是"已暂存"。
+- `--cached` 是唯一让"文件还在磁盘、Git 却当它不存在"的写法，它把一个 tracked 文件降级成 untracked。
+- `-f` 与默认行为的差别只在"工作区有未提交修改时是否放行"，它**不改变**最终结果形态。
+- `-n`（dry-run）是这张表里唯一"什么都不改"的选项，批量删除前先跑它。
+
+### 0.4 删除在对象模型里到底是什么
+
+```text
+Git 对象模型（删除操作只影响 tree，不删除旧对象）
+
+  commit  3a1f9c2  ──tree──►  root tree
+    │                              ├── docs/  ──► subtree
+    │                              │                ├── a.md  ──► blob  (旧对象仍在 objects/ 里)
+    │                              │                └── b.md  ──► blob  (旧对象仍在)
+    │                              └── b.txt  ──► blob
+    │ parent
+    ▼
+  commit  9f0b1e4（删除后）──tree──►  root tree'
+                                         ├── docs/  ──► subtree'   ← 里面已经没有 a.md/b.md
+                                         └── (b.txt 条目消失)
+
+关键点：
+  · 「删除」= 生成一棵不含该路径的新 tree，旧的 tree/blob/commit 对象原封不动留在对象库
+  · 所以历史里永远能取回被删的文件（git checkout HEAD~1 -- b.txt）
+  · 磁盘空间不会立刻释放，需要 git gc / git repack（甚至重写历史）才可能回收
+  · blob 只有在没有任何 tree 引用、且过了 gc 的保护期后才会被真正清理
+```
+
+图解说明：
+
+- Git 是**内容寻址**的对象库：`blob` 存文件内容、`tree` 存目录结构、`commit` 存一次快照的元信息。删除操作不"擦除"任何对象，只是让新的 `tree` 不再指向那个路径。
+- 因为旧对象还在，所以"删了也能找回"不是运气，而是设计使然——只要能定位到删除前的 commit。
+- 反过来说，删除大文件**不会让仓库变小**；仓库体积只和对象库里的对象数量有关。
+- 这也是"要从历史里彻底抹掉敏感文件"必须改写历史（`git filter-repo`）的原因：正常删除只改未来，不改过去。
+
 ## 一、背景与基本认识
 
 在日常开发中，“删除文件”看似最简单，却是 Git 里**语义最容易被搞错**的操作之一。原因是：文件系统里的“删除”和版本库里的“删除”是两件事。
@@ -362,6 +478,33 @@ git push origin --delete branch-name
 12. **版本差异**：`git restore`（2.23+）取代了 `git checkout --` 的撤销职责；`--pathspec-from-file`、`--sparse` 等是较新特性，**以具体版本为准**。
 
 ---
+
+## 六点五、恢复决策树：删错了怎么救回来
+
+```mermaid
+flowchart TD
+    A[发现文件被误删] --> B{提交了吗?}
+    B -->|没有，只 git rm 了| C[git restore --staged 文件<br/>把删除从暂存区撤回]
+    C --> D[git restore 文件<br/>把磁盘文件恢复]
+    B -->|没有，是手动 rm 的| E[git restore 文件<br/>直接恢复工作区]
+    B -->|已经 commit 了| F{推送了吗?}
+    F -->|没有 push| G[git checkout HEAD~1 -- 文件<br/>或 git restore --source=HEAD~1 文件]
+    G --> H[git commit -m 恢复误删的文件]
+    F -->|已经 push| I{团队里别人拉了吗?}
+    I -->|不确定| J[不要 reset --hard<br/>用一次新提交把文件加回来]
+    I -->|确认没人拉| K[可考虑 git revert 该提交<br/>或 reset 后强推]
+    J --> L[新提交 + push<br/>历史线性、零风险]
+    K --> L
+    B -->|已经 commit 多次| M[git log --diff-filter=D --summary -- 文件<br/>定位删除它的那次提交]
+    M --> G
+```
+
+图解说明：
+
+- 第一个分叉「提交了吗」是恢复成本的分水岭：**未提交**时文件内容仍在对象库里，`git restore` 一步到位；**已提交**则要先定位删除前的 commit。
+- `--diff-filter=D` 是"找删除记录"的专用过滤，它让 `git log` 只列出真正发生过删除的提交，避免在几百条历史里翻找。
+- 走到"已经 push"这一支时，最稳的做法是**再加一次提交把文件补回来**（即上图 J 分支），而不是改写历史——改写会让所有协作者的历史与本地分叉。
+- 只有在确认没人拉取、且确实是刚推上去的错误提交时，才考虑 `git revert`（生成反向提交，安全）或 `reset` + 强推（有风险，需要团队同步）。
 
 ## 七、小结
 

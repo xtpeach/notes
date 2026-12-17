@@ -7,9 +7,127 @@ source: OneNote 本地全文索引导出
 
 # k8s部署nginx自动更新域名及解除后端依赖
 
+> **一句话**：字面量 `proxy_pass` 的主机名在 nginx **启动时**解析并永久缓存，与 K8s Service 动态变化的特性冲突；改用 `resolver` + **变量**把解析推迟到请求时并按 `valid=` 周期刷新，就同时解开了"启动依赖后端"和"IP 不更新"两个问题——代价是域名必须写 FQDN、路径必须自己 `rewrite`。
+
 k8s部署nginx自动更新域名及解除后端依赖
 
 **总结：service 要先于 nginx 创建**
+
+## 零、先看图：解析时机决定一切
+
+### 0.1 字面量 vs 变量：解析发生在什么时候
+
+```text
+【字面量写法】 proxy_pass http://api-server-svc:8080/;
+
+    nginx 启动
+       │
+       ├── 读配置 → 遇到字面量主机名
+       ├── 调用系统解析器 getaddrinfo("api-server-svc")
+       │        └── 走 /etc/resolv.conf 的 search 补全 → api-server-svc.txwl-ops.svc.cluster.local
+       │
+       ├── 解析成功 → IP 被永久缓存进 upstream      ✓ 启动成功
+       └── 解析失败 → 启动直接报错退出              ✗ 依赖后端 Service 先存在
+
+    运行期
+       └── 后端 Pod 重建 → Endpoint IP 变了
+              └── nginx 仍用启动时缓存的旧 IP → 502 / 连接失败  ✗ 不会自动恢复
+
+【变量写法】 set $apiserver api-server-svc.txwl-ops.svc.cluster.local;
+            resolver 10.96.0.10 valid=5s ipv6=off;
+            proxy_pass http://$apiserver:8080;
+
+    nginx 启动
+       │
+       ├── 读配置 → 主机名在变量里，**不解析**
+       └── 启动成功 ✓（后端 Service 不存在也能起来）
+
+    每次请求
+       │
+       ├── 变量触发解析 → 用 resolver 指定的 DNS（集群 CoreDNS）
+       │        └── **不走** /etc/resolv.conf 的 search / ndots → 必须写 FQDN
+       ├── 结果按 valid=5s 缓存
+       └── 缓存过期后重新解析 → 跟上新 Endpoint IP  ✓ 约 5 秒内自动恢复
+```
+
+图解说明：
+
+- 两条路径的唯一区别是**解析发生在启动时还是请求时**；这一字之差同时决定了"能不能脱离后端启动"和"IP 变了会不会自动跟上"。
+- 字面量写法走**系统解析器**，因此享受 `/etc/resolv.conf` 里 `search` 与 `ndots` 的自动补全——这解释了为什么短名 `api-server-svc` 在字面量写法下能用。
+- 变量写法走 nginx **内置异步解析器**，它只认 `resolver` 指定的 DNS，**不应用 search 域补全**，所以必须写 FQDN，否则报 `no resolver defined to resolve`。
+- `valid=5s` 意味着后端 IP 变化后有**最长约 5 秒**的不可用窗口——这是"最终一致"而不是"瞬时切换"。
+
+### 0.2 一次请求的完整链路
+
+```mermaid
+sequenceDiagram
+    participant U as 客户端
+    participant N as nginx Pod
+    participant D as CoreDNS
+    participant S as api-server-svc
+    participant P as 后端 Pod
+    U->>N: GET /api/a/b/c
+    Note over N: location /api 命中
+    Note over N: rewrite ^/api/(.*)$ /$1 break → /a/b/c
+    Note over N: proxy_pass http://$apiserver:8080
+    N->>D: 解析 api-server-svc.txwl-ops.svc.cluster.local
+    D-->>N: A 记录（ClusterIP 或 Endpoint IP）
+    Note over N: 结果缓存 valid=5s
+    N->>S: 转发 /a/b/c
+    S->>P: Service 负载均衡到某个后端 Pod
+    P-->>S: 响应
+    S-->>N: 响应
+    N-->>U: 200 OK
+    Note over P: 后端 Pod 重建，IP 变化
+    Note over N: 缓存过期（≤5s）后重新解析
+    U->>N: 再次 GET /api/a/b/c
+    N->>D: 重新解析
+    D-->>N: 新 IP
+    N->>P: 转发到新 Pod ✓ 自动恢复
+```
+
+图解说明：
+
+- 请求进入 nginx 后先 `rewrite` 剥掉 `/api` 前缀（变量写法下必须自己做），再触发 DNS 解析，然后经 Service 负载均衡到某个后端 Pod。
+- 解析结果按 `valid=` 缓存，所以**同一时刻不是每次请求都查 DNS**；这既降低 CoreDNS 压力，也带来短暂的滞后窗口。
+- 下半段展示自愈过程：后端 Pod 重建 → IP 变化 → 缓存过期 → 重新解析 → 自动恢复，**全程无需重启 nginx**。
+- 注意 `resolver` 最好写 **CoreDNS 的 ClusterIP**（如 `10.96.0.10`）而不是域名：写域名会重新引入"CoreDNS Service 必须先存在"的启动期依赖。
+
+### 0.3 两种写法的取舍对照
+
+| 维度 | 字面量 `proxy_pass http://svc:8080/` | 变量 + `resolver` + `rewrite` |
+| --- | --- | --- |
+| 解析时机 | 启动时解析一次，永久缓存 | 请求时解析，按 `valid=` 刷新 |
+| 启动是否依赖后端 Service | **是**（Service 必须先创建） | 否 |
+| 后端 IP 变化后 | 不更新，一直打旧 IP | 缓存过期后自动跟上 |
+| 能否用短域名 | 能（走 search 域补全） | **不能**，必须写 FQDN |
+| 路径前缀处理 | nginx 自动做 location 前缀替换 | **不自动**，必须自己 `rewrite` |
+| 额外配置 | 无 | `resolver` + `set` + `rewrite` |
+| DNS 压力 | 无（启动后不再查） | 按 `valid=` 周期性查询 |
+| 故障恢复窗口 | 不会恢复 | 最长约 `valid` 时间 |
+| 适用场景 | 后端固定、启动顺序可控 | K8s 动态 Endpoint（推荐） |
+
+图解说明（读表要点）：
+
+- 字面量写法并非"错"，它只是**把域名解析固化在启动那一刻**，与 K8s 动态 Endpoint 天然冲突。
+- 变量写法换来两项能力（脱离后端启动 + 自动跟上 IP），代价是三项额外配置（`resolver`、`set`、`rewrite`）与一个必须记住的约束（写 FQDN）。
+- "路径前缀处理"这一行是变量写法最常被漏掉的部分：漏了 `rewrite` 就直接 404。
+- `valid=` 的取值是权衡：太小增加 CoreDNS 压力与延迟，太大故障恢复慢；服务规模大时建议适当调大并配合多副本。
+
+### 0.4 域名写法能否被 resolver 解析
+
+| 写法 | 含义 | 字面量（系统解析器） | 变量 + resolver |
+| --- | --- | --- | --- |
+| `api-server-svc` | 当前命名空间的 Service | ✅（search 域补全） | ❌（不补全） |
+| `api-server-svc.txwl-ops` | 指定命名空间 | ✅（search 域补全） | ❌（不补全） |
+| `api-server-svc.txwl-ops.svc.cluster.local` | 完全限定域名 FQDN | ✅ | ✅ |
+
+图解说明：
+
+- K8s 的完整格式是 `<service>.<namespace>.svc.<cluster-domain>`，`cluster.local` 是默认集群域（可通过 CoreDNS 配置修改）。
+- 短名能用的唯一原因是容器 `/etc/resolv.conf` 里的 `search` 行与 `ndots:5`——这是**系统解析器**的行为。
+- nginx 内置解析器不走 `getaddrinfo`，因此 `search` 与 `ndots` 全部失效，写短名会得到 `no resolver defined to resolve api-server-svc` 或解析超时。
+- 结论一句话：**用了 `resolver` 就必须写 FQDN**；写在 `set` 变量里的是域名，不带 `http://` 与端口。
 
 ## 一、背景与问题
 

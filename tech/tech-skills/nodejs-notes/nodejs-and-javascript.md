@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # node.js 与 JavaScript 的关系
 
+> **一句话**：ECMAScript 定义语言、V8 执行语言、Node.js 提供宿主 API 与事件循环——三层各管一段，Node.js 不是新语言，只是让 JS 能离开浏览器运行。
+
 ## 一、背景：一句话定义
 
 node.js 是一个基于 Chrome V8 引擎的 JavaScript 运行时环境。
@@ -18,6 +20,24 @@ node.js 是一个基于 Chrome V8 引擎的 JavaScript 运行时环境。
 - **Node.js** 不是语言，也不是新语法，而是一个**让 JavaScript 能在浏览器之外运行的宿主环境（host）**。
 
 历史上 JavaScript 只能跑在浏览器里，能力被沙箱严格限制（不能读写文件、不能监听端口、不能起子进程）。Node.js 的出现，把 JavaScript 从「网页脚本」解放成了**通用服务端语言**：同一门语言既能写前端，也能写后端、命令行工具、桌面应用（Electron）、爬虫、构建工具链（Webpack/Vite/ESLint 全是 Node 写的）。
+
+```mermaid
+flowchart TD
+    A["ECMAScript 规范<br/>定义语言：语法/类型/对象模型"] --> B["V8 引擎<br/>执行语言：解析/编译/优化/GC"]
+    B --> C["宿主环境<br/>提供能力"]
+    C --> D["浏览器宿主<br/>DOM / BOM / WebGL / fetch"]
+    C --> E["Node.js 宿主<br/>fs / http / net / process"]
+    D --> F["同一门 JS 语言<br/>两端语法完全一致"]
+    E --> F
+    F --> G["差异只在全局对象与可用 API"]
+```
+
+图解说明：
+
+- 三层各管一段：规范定义"语言长什么样"，V8 负责"把它跑起来"，宿主决定"它能做什么"。
+- 浏览器与 Node.js 是**并列的两个宿主**，不是上下级关系——这解释了两端能力为何不同。
+- 最下面一行是核心结论：语法与语言特性两端通用，差异只在宿主提供的 API。
+- 判断某段代码能不能跨端跑，看它用了哪一层的 API：只碰语言特性就能跨，用了 DOM 或 `fs` 就不能。
 
 ## 二、核心概念：语言、引擎、运行时、宿主
 
@@ -68,6 +88,28 @@ Node.js 在 V8 之上额外提供：
 - Node.js **不是** JavaScript 的一个版本或方言。写 `node app.js` 时，被执行的仍是标准 JavaScript，只是宿主换成了 Node。
 - Node.js **不是**「V8 的封装」那么简单。V8 只管执行，I/O 与事件循环完全由 Node 自己实现，这部分是 Node 的核心价值。
 - Node.js **不是**「单线程」那么简单：JS 主线程是单线程，但 libuv 内部有线程池处理文件 I/O、DNS、加密等阻塞操作；`worker_threads` 还能真正起多线程；`child_process` 则直接开子进程。
+
+```text
+"单线程"这个词到底指什么
+
+  JS 主线程        单线程 ── 执行你的 JS 代码（栈 + 堆）
+  libuv 线程池     多线程 ── 文件 I/O / DNS / 加密等阻塞操作
+  worker_threads   真多线程 ── 每个 worker 有独立的 V8 与事件循环
+  child_process    多进程 ── 操作系统级隔离
+
+  关键区分：
+    "JS 执行单线程"  ✓ 对 → 主线程不能被阻塞
+    "Node 整个单线程" ✘ 错 → I/O 在线程池里并行
+
+  推论：CPU 密集任务会卡住主线程 → 用 worker_threads 或子进程绕开
+```
+
+图解说明：
+
+- 「Node 是单线程」这句话只在「JS 主线程」这一层成立，其他三层都是并行的。
+- 线程池负责把阻塞型系统调用挪出主线程，这正是事件循环不被卡住的原因。
+- `worker_threads` 是真正的多线程（每个 worker 有独立 V8 实例），`child_process` 则是进程级隔离。
+- 这张图也解释了「CPU 密集任务怎么办」：主线程跑不动，就交给 worker 或子进程。
 
 ## 三、详细机制
 
@@ -139,6 +181,30 @@ console.log(add(1, 2)); // 3
 
 两者可以互操作（ESM 中 `import` CJS 模块通常可行，反过来需要动态 `import()`），具体边界行为以具体版本为准。
 
+```mermaid
+flowchart TD
+    A["require('xxx')"] --> B{是核心模块?<br/>fs / http / path}
+    B -->|是| C["直接返回内置模块"]
+    B -->|否| D{是相对/绝对路径?<br/>./ 或 /}
+    D -->|是| E["按文件解析<br/>补全 .js / .json / 目录 index"]
+    D -->|否| F["在 node_modules 里<br/>逐级向上查找"]
+    F --> G["当前目录 node_modules"]
+    G --> H{"找到?"}
+    H -->|否| I["父目录 node_modules<br/>一路向上到根"]
+    H -->|是| J["读该包 package.json 的 main / exports"]
+    I --> H
+    J --> K["缓存到 require.cache<br/>第二次直接返回"]
+    C --> K
+    E --> K
+```
+
+图解说明：
+
+- 解析顺序是「核心模块 → 路径 → node_modules 逐级向上」，这是 `Cannot find module` 排查的依据。
+- node_modules 的**逐级向上查找**解释了为什么包会装在项目根目录就能被深层文件找到。
+- 找到后读 `package.json` 的 `main` / `exports` 字段确定入口文件。
+- 结果会缓存在 `require.cache`，所以同一模块多次 `require` 只执行一次——这是单例模式的基础。
+
 ### 3.4 事件循环：Node.js 的「独门武器」
 
 Node.js 靠事件循环在单线程上实现高并发。一次 I/O 的大致流程：
@@ -179,6 +245,29 @@ process.nextTick(() => console.log('4 nextTick'));
 
 要点：**`process.nextTick` 优先于 Promise 微任务，两者都优先于宏任务**；`setTimeout(0)` 与 `setImmediate` 的先后在主模块中不确定，在 I/O 回调内 `setImmediate` 通常先执行。
 
+```mermaid
+flowchart TD
+    A["事件循环一轮"] --> B["timers 阶段<br/>setTimeout / setInterval 到期回调"]
+    B --> M1["清空微任务<br/>nextTick → Promise"]
+    M1 --> C["pending callbacks<br/>上一轮遗留的系统回调"]
+    C --> M2["清空微任务"]
+    M2 --> D["poll 阶段<br/>取 I/O 完成回调<br/>无回调则按需阻塞"]
+    D --> M3["清空微任务"]
+    M3 --> E["check 阶段<br/>setImmediate 回调"]
+    E --> M4["清空微任务"]
+    M4 --> F["close callbacks<br/>socket close 之类"]
+    F --> G{"还有任务?"}
+    G -->|是| A
+    G -->|否| H["进程退出"]
+```
+
+图解说明：
+
+- 六个阶段顺时针轮转，**每个阶段之间都会清空微任务队列**，这是微任务总能先于下一个阶段宏任务的原因。
+- poll 是唯一会「阻塞等待」的阶段——没有 I/O 时它会歇着，而不是空转烧 CPU。
+- `process.nextTick` 排在 Promise 微任务之前，所以输出里 4 先于 3。
+- `setTimeout(0)` 与 `setImmediate` 谁先取决于进入 timers 阶段时定时器是否已到期，主模块里不确定、I/O 回调里 `setImmediate` 通常先。
+
 ### 3.5 异步编程的三个阶段
 
 Node.js 的写法经历了「回调 → Promise → async/await」的演进，但三者底层仍是同一套事件循环：
@@ -211,6 +300,31 @@ main();
 ```
 
 Node.js 现代版本提供了 `fs.promises` 版本的 API（如 `fs.promises.readFile`），让回调 API 不用手写 Promise 包装。
+
+```text
+三种写法的等价关系
+
+  回调        fs.readFile(path, (err, data) => {...})
+              缺点：嵌套深（回调地狱）、错误处理分散
+
+  Promise     new Promise((resolve, reject) => fs.readFile(...))
+              优点：可链式 .then().catch()，可组合 Promise.all
+              缺点：需要手工包装回调 API
+
+  async/await async () => { const d = await fs.promises.readFile(path) }
+              优点：写法像同步，try/catch 统一处理错误
+              底层：仍是 Promise + 事件循环，只是语法糖
+
+  现代推荐：直接用 fs.promises.xxx，省掉手工包装
+  铁律：三者底层是同一套事件循环 —— 主线程依然不能被阻塞
+```
+
+图解说明：
+
+- 三种写法是**同一机制的三层语法糖**，从回调到 async/await 只是可读性提升，没有改变执行模型。
+- `await` 只暂停当前 async 函数，不会阻塞主线程——这是最容易被误解的一点。
+- 现代 Node 提供的 `fs.promises` 让第三种写法不必再手工包装 Promise。
+- 无论哪种写法，底层的铁律不变：同步阻塞 API（`*Sync`）会真的卡住事件循环。
 
 ## 四、典型示例
 
@@ -261,6 +375,30 @@ node server.js
 
 注意：这段代码里**没有任何「多线程」**，但它能同时处理成千上万个连接——这是事件循环 + 非阻塞 I/O 的功劳。
 
+```mermaid
+sequenceDiagram
+    participant C1 as 客户端 1
+    participant C2 as 客户端 2
+    participant E as 事件循环（单线程）
+    participant T as libuv 线程池
+    C1->>E: HTTP 请求 1
+    Note over E: 回调登记，立即返回<br/>主线程继续
+    C2->>E: HTTP 请求 2（同时到达）
+    Note over E: 同样登记回调
+    E->>T: 阻塞型操作交给线程池<br/>（文件读 / DNS / 加密）
+    T-->>E: 完成事件回到 poll 阶段
+    E-->>C1: 响应 1
+    E-->>C2: 响应 2
+    Note over E: 全程只有一个 JS 线程在跑<br/>并发靠"不阻塞"而非"多线程"
+```
+
+图解说明：
+
+- 两个请求同时到达时，主线程只是「登记回调」就立刻返回，所以第二个请求不用排队等第一个完成。
+- 真正会阻塞系统调用（文件、DNS、加密）被丢给 libuv 线程池，完成后以事件形式回到事件循环。
+- 全程只有一个 JS 线程在执行——**并发的来源是"不阻塞"而不是"多线程"**。
+- 这也说明为什么一个 `while(true)` 就能让整个服务卡死：主线程被占住，事件循环转不动。
+
 ### 4.4 同步 vs 异步的性能差异
 
 ```js
@@ -291,6 +429,28 @@ for (let i = 0; i < 100; i++) {
 6. **不要阻塞事件循环**：避免在请求处理路径上使用 `*Sync` 系列 API（`fs.readFileSync`、`crypto.pbkdf2Sync` 等）和大循环；否则所有并发请求都会被拖慢。
 7. **Node.js 与浏览器仍存在规范差异**：例如 `EventTarget`/`fetch`/`AbortController` 在较新 Node.js 版本中已可用，但具体实现与浏览器不完全一致；跨端代码要做条件判断与测试。
 8. **命名**：官方写法是 Node.js（早期写作 NodeJS），社区口语常直接说 node；npm 是 Node.js 自带的包管理器，不是 Node.js 的一部分，而是配套工具。
+
+```text
+"这段代码能不能在 Node 里跑" 快速判断
+
+  用到的 API                         浏览器   Node.js
+  ─────────────────────────────────────────────────────
+  console / JSON / Math / Promise     ✓        ✓      语言内置，两端通用
+  setTimeout / setInterval            ✓        ✓      两端都有，行为略有差异
+  window / document / localStorage    ✓        ✘      DOM/BOM，Node 无
+  fs / path / child_process           ✘        ✓      Node 专属
+  process / Buffer / __dirname        ✘        ✓      Node 专属
+  fetch / AbortController             ✓        ✓*     新版 Node 有，实现不完全一致
+
+  跨端写法：typeof process !== 'undefined' 做分支判断
+```
+
+图解说明：
+
+- 表里把 API 分成三类：语言内置（两端通用）、浏览器专属、Node 专属，跨端代码只应依赖第一类。
+- 新版 Node 也提供了 `fetch` 等 Web API，但**实现与浏览器不完全一致**，跨端代码要做条件判断与测试。
+- 判断宿主的标准写法是检查 `process.versions.node` 是否存在。
+- 前端库要在 Node 里跑通常需要 jsdom 这类模拟环境，本质是给 Node 补上 DOM/BOM。
 
 ## 六、小结
 

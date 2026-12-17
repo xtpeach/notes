@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # jvm组成
 
+> **一句话**：JVM 是一台由「类加载子系统 + 运行时数据区 + 执行引擎 + JNI/本地方法库」拼成的虚拟计算机，线上问题基本都能归到这五个部件中的某一个。
+
 JVM（Java Virtual Machine，Java 虚拟机）是 Java 平台"一次编写，到处运行"（Write Once, Run Anywhere）的核心。它并不是一个神秘的黑盒，而是一台由 **类加载子系统、运行时数据区、执行引擎、本地方法接口、本地方法库** 五大部件构成的"虚拟计算机"。理解这五个部件各自的职责与协作方式，是排查 `OutOfMemoryError`、`StackOverflowError`、GC 停顿、类加载冲突等生产问题的基础。
 
 需要说明的是，本文按《Java 虚拟机规范》（Java Virtual Machine Specification）的**逻辑结构**来描述。具体实现（HotSpot、OpenJ9、GraalVM 等）在物理存储上可能与逻辑划分不完全一致，且不同 JDK 版本之间存在差异（例如 JDK 8 之前方法区以永久代实现，JDK 8 起改为元空间）。涉及版本敏感的内容，本文会明确标注"以具体版本为准"。
@@ -45,6 +47,51 @@ JVM（Java Virtual Machine，Java 虚拟机）是 Java 平台"一次编写，到
 
 用一句话概括数据流：**类加载子系统** 把字节码读进来变成运行时数据结构放进 **运行时数据区**；**执行引擎** 反复从运行时数据区取出指令执行，执行过程中产生的垃圾由执行引擎里的 **垃圾回收器** 回收；执行引擎碰到需要调用 C/C++ 实现的能力时，通过 **本地方法接口（JNI）** 进入 **本地方法库**。
 
+```mermaid
+flowchart TD
+    SRC[".java 源文件"] --> JAVAC["javac 前端编译器"]
+    JAVAC --> CLS[".class 字节码"]
+    CLS --> CL["类加载子系统<br/>加载 / 链接 / 初始化"]
+    CL -->|生成运行时数据结构| MDA["运行时数据区"]
+    MDA --> EE["执行引擎"]
+    EE --> INT["解释器<br/>启动快、跑得慢"]
+    EE --> JIT["JIT 即时编译器<br/>C1 / C2 / 分层编译"]
+    EE --> GC["垃圾回收器<br/>回收堆中不可达对象"]
+    GC -->|回收| MDA
+    EE -->|遇到 native 方法| JNI["本地方法接口 JNI"]
+    JNI --> LIB["本地方法库 C/C++"]
+```
+
+图解说明：
+
+- 这张图与上面的 ASCII 图是同一件事的两种画法：横向看是「源码 → 字节码 → JVM」，纵向看是 JVM 内部五大部件的协作。
+- 执行引擎是「三合一」的：解释器负责冷启动，JIT 负责热点提速，GC 负责回收——三者都围绕运行时数据区转。
+- JNI 是唯一一条**离开 JVM 托管内存**的出口，也是本地内存泄漏与进程直接崩溃的来源。
+
+```mermaid
+sequenceDiagram
+    participant App as Java 代码
+    participant CL as 类加载子系统
+    participant MA as 方法区/元空间
+    participant Heap as 堆
+    participant EE as 执行引擎
+    App->>CL: 请求加载 com.example.Foo
+    CL->>CL: 读取 .class 字节流
+    CL->>MA: 生成类型信息、运行时常量池
+    CL->>Heap: 生成 java.lang.Class 对象
+    EE->>MA: 取字节码指令
+    EE->>Heap: 取操作数、创建对象
+    EE->>EE: 解释执行 / JIT 编译执行
+    EE->>Heap: 产生垃圾对象
+    EE->>EE: GC 可达性分析 + 回收
+```
+
+图解说明：
+
+- 一次类加载会**同时**在方法区（元空间）留下类型信息、在堆里留下 `Class` 对象——这是「同一个类在堆和方法区都有痕迹」的原因。
+- 执行引擎的每一次取指令、取操作数都要回到运行时数据区，所以内存区域布局直接决定执行效率。
+- GC 也挂在执行引擎这条线上：它读的是堆里的引用关系，写回的是回收后的堆布局。
+
 ## 二、类加载子系统（Class Loader Subsystem）
 
 ### 2.1 职责
@@ -66,6 +113,32 @@ JVM（Java Virtual Machine，Java 虚拟机）是 Java 平台"一次编写，到
 ```
 
 注意"解析"阶段的位置在规范中是弹性的，某些实现会把它推迟到首次使用某个符号引用时（惰性解析）。
+
+```mermaid
+stateDiagram-v2
+    [*] --> 加载
+    加载 --> 验证: 链接开始
+    验证 --> 准备: 字节码合法
+    准备 --> 解析: 静态变量已置零值
+    解析 --> 初始化: 符号引用 → 直接引用
+    初始化 --> 使用: 执行 &lt;clinit&gt;()
+    使用 --> 卸载: 类加载器不可达且无实例
+    卸载 --> [*]
+    note right of 准备
+      static int a = 5
+      此阶段 a == 0
+    end note
+    note right of 初始化
+      真正执行 static 块
+      JVM 保证线程安全
+    end note
+```
+
+图解说明：
+
+- 「准备」只给静态变量分配内存并置**零值**，赋值语句留到「初始化」阶段的 `<clinit>()` 才执行——这是面试最常考的细节。
+- 「解析」在规范中位置弹性，实现可以推迟到首次用到某个符号引用时才做（惰性解析）。
+- 「卸载」条件极苛刻：类加载器本身不可达、堆中无该类的实例、也没有其他地方引用它；只要类加载器泄漏，它加载的所有类都卸不掉。
 
 ### 2.3 双亲委派模型（Parents Delegation Model）
 
@@ -110,6 +183,57 @@ jdk.internal.loader.ClassLoaders$PlatformClassLoader
 `getParent()` 返回 `null` 表示父加载器是引导类加载器，因为引导类加载器不是 Java 对象。
 
 **打破双亲委派**的典型场景：JDBC 的 SPI（`java.sql.Driver` 由引导类加载器加载，但实现类在应用 classpath 中）、Tomcat 的 WebAppClassLoader（每个 Web 应用一套类加载器实现应用隔离与热部署）、OSGi 的网状类加载模型。
+
+```mermaid
+sequenceDiagram
+    participant App as 业务代码
+    participant AC as 应用程序类加载器
+    participant EC as 扩展/平台类加载器
+    participant BC as 引导类加载器
+    App->>AC: loadClass("com.example.Foo")
+    AC->>EC: 先委派给父加载器
+    EC->>BC: 继续向上委派
+    BC--xEC: 找不到（不在核心类库）
+    EC--xAC: 我也找不到
+    AC->>AC: 自己加载（classpath 命中）
+    AC-->>App: 返回 Class 对象
+    Note over App,BC: 委派是「自下而上」，加载是「自上而下」<br/>父加载器加载不到才轮到子加载器
+```
+
+图解说明：
+
+- 委派方向与加载方向**相反**：请求自下而上传递，真正的加载动作自上而下落地。
+- 好处是同一个全限定名最终只会由「最顶层能加载它的那一级」加载，保证 `java.lang.Object` 全局唯一、防止核心类被覆盖。
+- 打破双亲委派的本质是**让子加载器优先于父加载器**（或让加载顺序变成网状），代价是必须自己处理类重复加载与类型不兼容问题。
+
+```text
+双亲委派树形结构（逻辑示意）
+
+                [ 引导类加载器 Bootstrap ]
+                 加载 java.lang.* 等核心类
+                   getClassLoader() == null
+                            |
+                            v
+              [ 扩展 / 平台类加载器 Extension ]
+                 加载 lib/ext 或模块路径下的类
+                            |
+                            v
+            [ 应用程序类加载器 Application ]
+                 加载 -classpath / -cp 上的类
+                            |
+                            v
+                [ 自定义类加载器 Custom ]
+                 网络 / 加密字节码 / 热部署目录
+
+  向上：委派请求（"爸你先来"）
+  向下：加载失败后回退（"爸不行我自己上"）
+```
+
+图解说明：
+
+- 树中每一层都只在自己负责的搜索范围内找类，找不到就往下回退——所以「找不到」是一个正常的回退信号，不是错误。
+- 引导类加载器不是 Java 对象（由 C/C++ 实现），因此 `getParent()` 拿到的是 `null`，`String.class.getClassLoader()` 也返回 `null`。
+- Tomcat 的 WebAppClassLoader 是在「应用程序类加载器」下面再挂一层，且**优先自己加载**（先看 WEB-INF/classes 与 WEB-INF/lib），这样才能做到应用隔离与热部署。
 
 ### 2.4 常用诊断命令
 
