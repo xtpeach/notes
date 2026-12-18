@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # MyBatis<JDBC类型>
 
+> **一句话**：JDBC 类型是 Java 与数据库之间的中立类型层，MyBatis 用 `jdbcType` 声明「这一列/这个参数按哪种 JDBC 类型处理」，再由 TypeHandler 完成实际转换——显式写清 `javaType` + `jdbcType`，就能把隐式推断变成显式契约。
+
 > 说明：本篇由 OneNote 骨架笔记整理扩写，保留原有全部要点（JDBCType 枚举清单、JDBC Type → Java Type → Oracle → MySQL 对照表）。
 
 ## 一、背景：JDBC 类型为什么重要
@@ -20,6 +22,42 @@ Java 是强类型语言，而关系数据库是按自己的类型系统存储数
 - 插入 `null` 时必须显式指定 `jdbcType`，否则驱动不知道该用什么类型（在 Oracle 上尤其致命）；
 - 同一个 Java 类型在不同数据库里对应的列类型不同（`boolean` 在 MySQL 可能是 `tinyint(1)`，在 Oracle 可能是 `NUMBER(1)`）；
 - 精度、时区、字符集相关的问题（`DATE`/`TIMESTAMP`、`NUMBER` 精度、`CLOB`/`BLOB`）都源于类型映射不当。
+
+一次读写的完整转换链路（看清 `jdbcType` 到底卡在哪一环）：
+
+```mermaid
+flowchart LR
+    subgraph J["Java 侧"]
+        O["Java 对象<br/>String / Integer / BigDecimal / LocalDate"]
+    end
+    subgraph M["MyBatis 层"]
+        T["TypeHandler<br/>类型处理器"]
+        R["jdbcType 声明<br/>JdbcType.VARCHAR 等"]
+    end
+    subgraph D["JDBC 标准层"]
+        PS["PreparedStatement.setXxx<br/>ResultSet.getXxx"]
+        TY["java.sql.Types<br/>中立类型常量"]
+    end
+    subgraph DB["数据库侧"]
+        DRV["驱动 Driver<br/>厂商实现"]
+        COL["具体列类型<br/>Oracle NUMBER / MySQL tinyint(1)"]
+    end
+    O -->|"setNonNullParameter"| T
+    R -->|"决定调用哪个 setXxx"| T
+    T --> PS
+    PS --> TY
+    TY --> DRV
+    DRV --> COL
+    COL -->|"getNullableResult"| DRV
+    DRV --> T
+    T --> O
+```
+
+图解说明：
+
+- **`jdbcType` 只作用在 MyBatis ↔ JDBC 这一段**，它不会改变数据库的列类型（列类型由 DDL 决定），只是告诉 TypeHandler 与驱动「按哪种标准类型解释」。
+- `java.sql.Types` 是**中立层**：Java 代码永远只面对它，Oracle 的 `NUMBER`、MySQL 的 `tinyint(1)` 都由驱动翻译成同一个常量——这是 JDBC 能做到「一套 API 多种数据库」的关键。
+- 读与写走的是**同一条链的反方向**：写入用 `setNonNullParameter`，读取用 `getNullableResult`；两者必须成对实现，否则会出现「写进去读出来不一样」的往返（round-trip）问题。
 
 ## 二、MyBatis 的 JdbcType 枚举（原文清单）
 
@@ -47,6 +85,51 @@ DECIMAL      TIME         NULL         CURSOR       ARRAY
 | 布尔 | `BIT`、`BOOLEAN` |
 | 日期时间 | `DATE`、`TIME`、`TIMESTAMP` |
 | 其他/特殊 | `NULL`、`OTHER`、`UNDEFINED`、`CURSOR`、`ARRAY` |
+
+按「值域 / 长度阶梯」记比按字母表记快得多：
+
+```text
+【整数家族】宽度递增，Java 侧类型跟着变宽
+   TINYINT ──► SMALLINT ──► INTEGER ──► BIGINT
+     byte        short         int         long
+   （MySQL 有）  （两家都有）  （两家都有）  （Java long）
+
+【定点 / 浮点家族】精度与可表示范围是两条不同的轴
+   精确（十进制）                近似（二进制）
+   NUMERIC / DECIMAL            REAL → FLOAT → DOUBLE
+        ↓                           ↓
+   java.math.BigDecimal      float → double → double
+   （金额、利率必须用这边）    （有精度误差，别存钱）
+
+【字符家族】定长 → 变长 → 超长；N 前缀 = Unicode
+   CHAR      （定长，不足补空格）
+   VARCHAR   （变长）          ← 最常用
+   LONGVARCHAR（超长，老类型）
+   NCHAR / NVARCHAR / NCLOB    ← N = National，Unicode 字符
+   CLOB      （大文本）
+
+【二进制家族】结构与字符家族一一对应
+   BINARY → VARBINARY → LONGVARBINARY → BLOB
+   全部映射到 byte[]
+
+【日期时间家族】三者语义完全不同，别混用
+   DATE       → java.sql.Date       只到「日」
+   TIME       → java.sql.Time       只到「时:分:秒」
+   TIMESTAMP  → java.sql.Timestamp  日期 + 时间 + 纳秒
+   （注：Oracle 的 DATE 列本身含时分秒，这是跨库迁移的头号坑）
+
+【兜底 / 特殊】
+   UNDEFINED  未指定 jdbcType
+   NULL       显式 SQL NULL
+   OTHER      驱动不认识的类型 → 配自定义 TypeHandler
+   CURSOR / ARRAY  游标与数组（数据库特有，依赖驱动支持）
+```
+
+图解说明：
+
+- 记住「阶梯」方向就够用：整数看**宽度**（byte→long），字符/二进制看**定长→变长→超大**，浮点看**精确 vs 近似**。
+- `N` 前缀（`NCHAR`/`NVARCHAR`/`NCLOB`）表示 Unicode 字符集，在多语言场景与 `CLOB` 区分开；Oracle 的 `NVARCHAR2`、MySQL 的 `utf8mb4` 都属于这一类的具体实现。
+- 「兜底三兄弟」区分方式：`UNDEFINED` = 我没写，`NULL` = 我明确要传 SQL NULL，`OTHER` = 驱动不认识、需要自定义 TypeHandler 接管。
 
 其中 `OTHER`、`UNDEFINED`、`NULL` 属于「兜底」类型：`OTHER` 常用于驱动无法识别的自定义类型（配合自定义 `TypeHandler`），`NULL` 表示显式的 SQL `NULL`，`UNDEFINED` 表示未指定 jdbcType。
 
@@ -99,6 +182,61 @@ DECIMAL      TIME         NULL         CURSOR       ARRAY
 - **日期时间三者不是一回事**：`DATE`（日期）、`TIME`（时间）、`TIMESTAMP`（日期+时间）对应 Java 的 `java.sql.Date`、`java.sql.Time`、`java.sql.Timestamp`，它们都是 `java.util.Date` 的子类，但语义不同；日常开发中更推荐用 Java 8 的 `LocalDate`/`LocalTime`/`LocalDateTime`（MyBatis 3.4.5 及以上内置了对应 TypeHandler，具体支持情况以版本为准）。
 - **`CLOB` / `BLOB` 对应 `java.sql.Clob` / `java.sql.Blob`**。实际开发中更常用 `String` / `byte[]` 映射大字段，MyBatis 会自动处理读写；直接用 `Clob`/`Blob` 对象操作更灵活但代码更复杂。
 
+这张表为什么「不是一一映射」——三列之间是**多对多**关系：
+
+```mermaid
+flowchart LR
+    subgraph JAVA["Java 类型（一个 Java 类型可对应多个 JDBC 类型）"]
+        J1["String"]
+        J2["BigDecimal"]
+        J3["byte[]"]
+        J4["java.sql.Date"]
+    end
+    subgraph JDBC["JDBC 标准类型（中立层）"]
+        K1["CHAR / VARCHAR / LONGVARCHAR<br/>NCHAR / NVARCHAR / CLOB"]
+        K2["NUMERIC / DECIMAL"]
+        K3["BINARY / VARBINARY<br/>LONGVARBINARY / BLOB"]
+        K4["DATE"]
+        K5["TIMESTAMP"]
+    end
+    subgraph ORA["Oracle 列类型"]
+        O1["CHAR / VARCHAR2 / LONG / CLOB"]
+        O2["NUMBER（一个类型覆盖<br/>整数 / 小数 / 定点）"]
+        O3["RAW / BLOB"]
+        O4["DATE（含时分秒！）"]
+        O5["TIMESTAMP"]
+    end
+    subgraph MY["MySQL 列类型"]
+        M1["CHAR / VARCHAR / TEXT"]
+        M2["DECIMAL / NUMERIC"]
+        M3["BINARY / VARBINARY / BLOB"]
+        M4["DATE（只到日）"]
+        M5["DATETIME / TIMESTAMP"]
+    end
+    J1 --> K1
+    J2 --> K2
+    J3 --> K3
+    J4 --> K4
+    J4 --> K5
+    K1 --> O1
+    K1 --> M1
+    K2 --> O2
+    K2 --> M2
+    K3 --> O3
+    K3 --> M3
+    K4 --> O4
+    K4 --> M4
+    K5 --> O5
+    K5 --> M5
+    O2 -.同一个 NUMBER<br/>Java 侧可能是 BigDecimal / Long / Double.-> J2
+```
+
+图解说明：
+
+- 「多对多」有两层含义：一是**一个 Java 类型对应多个 JDBC 类型**（`String` 可以是 `VARCHAR` 也可以是 `CLOB`），二是**同一个数据库类型对应多个 Java 类型**（Oracle `NUMBER` 读出来可能是 `BigDecimal`、`Long` 或 `Double`，取决于列的精度/标度）。
+- 所以「不写 `javaType`/`jdbcType`」时 MyBatis 只能猜，猜错的典型表现是 `NUMBER` 读成 `BigDecimal` 而你期望 `Long`。
+- 最容易跨库踩坑的一格是 `DATE`：Oracle 的 `DATE` **含时分秒**，MySQL 的 `DATE` **只到日**——同一份 DDL 语义、同一个 JDBC 常量，行为却不同。
+
 ## 四、详细用法：jdbcType 在 MyBatis 中出现在哪里
 
 ### 4.1 在 `<resultMap>` 中指定列的 JDBC 类型
@@ -145,6 +283,46 @@ org.springframework.jdbc.UncategorizedSQLException:
 
 这正是「给可能为 null 的字段补上 jdbcType」这条最佳实践的由来。
 
+同一个 `null` 参数，两条截然不同的路径：
+
+```text
+【写了 jdbcType】#{balance, jdbcType=DECIMAL}
+   参数值 = null
+       ↓
+   MyBatis 已知目标类型 DECIMAL
+       ↓
+   调用 PreparedStatement.setNull(index, Types.DECIMAL)
+       ↓
+   驱动按 DECIMAL 告诉数据库「这是一个空的十进制值」
+       ↓
+   插入成功 ✔
+
+【没写 jdbcType】#{balance}
+   参数值 = null
+       ↓
+   MyBatis 只能按 javaType 推断；推断不出就退到 UNDEFINED / ObjectTypeHandler
+       ↓
+   调用 PreparedStatement.setNull(index, Types.NULL 或 Types.OTHER)
+       ↓
+   驱动不知道该用什么类型
+       ↓
+   Oracle 抛「Error setting null parameter」✘
+   （MySQL 多数情况能容忍，Oracle 通常不行 —— 所以这是跨库迁移最隐蔽的坑）
+
+【非 null 情况】#{balance, jdbcType=DECIMAL}
+   参数值 = 12.34
+       ↓
+   TypeHandler.setNonNullParameter → ps.setBigDecimal(index, 12.34)
+       ↓
+   jdbcType 不再起作用（setNull 才是它唯一必须的场合）
+```
+
+图解说明：
+
+- `jdbcType` 的**唯一强制场景就是传 `null`**：非 null 时 TypeHandler 能从 Java 对象本身确定该调哪个 `setXxx`，null 时则完全无从判断。
+- 这解释了为什么「测试时都是非 null 值、一上线就报 `Error setting null parameter`」——问题在数据而不是代码。
+- 建议：**所有可能为 null 的字段一律写 `jdbcType`**，成本极低（多几个字符），收益是彻底消除这类线上事故。
+
 ### 4.3 `javaType` 与 `jdbcType` 与 TypeHandler 的关系
 
 MyBatis 查找 TypeHandler 的优先级大致是：
@@ -153,6 +331,29 @@ MyBatis 查找 TypeHandler 的优先级大致是：
 2. 按 `javaType` + `jdbcType` 精确匹配注册的 TypeHandler；
 3. 按 `javaType` 匹配；
 4. 兜底使用 `ObjectTypeHandler`/`UnknownTypeHandler`。
+
+查找过程是一条「由精确到模糊」的降级链：
+
+```mermaid
+flowchart TD
+    A["拿到一个映射任务<br/>javaType=J / jdbcType=K"] --> B{"第 1 级<br/>result / 参数上<br/>显式写了 typeHandler?"}
+    B -->|是| C["直接用它<br/>最精确，不受全局注册影响"]
+    B -->|否| D{"第 2 级<br/>按 javaType + jdbcType<br/>二维精确匹配"}
+    D -->|命中| E["用该 TypeHandler<br/>如 String + VARCHAR → StringTypeHandler"]
+    D -->|未命中| F{"第 3 级<br/>只按 javaType 匹配"}
+    F -->|命中| G["用该 TypeHandler<br/>忽略 jdbcType 差异"]
+    F -->|未命中| H["第 4 级 兜底<br/>ObjectTypeHandler / UnknownTypeHandler"]
+    H --> I["行为不可控<br/>可能读出意料之外的 Java 类型"]
+    E --> J["执行 setNonNullParameter<br/>或 getNullableResult"]
+    G --> J
+    C --> J
+```
+
+图解说明：
+
+- 降级链越往后越「不精确」：第 3 级只看 Java 类型，同一类型在不同列上会走同一个处理器；第 4 级基本等于「交给驱动自己猜」。
+- 排查「读出来的类型不对」时，**优先怀疑落在第 3/4 级**：把 `javaType` + `jdbcType` 显式写全，看问题是否消失。
+- 全局注册（`mybatis-config.xml` 的 `<typeHandlers>`）会影响所有同类型字段，属于第 2/3 级，会被第 1 级的局部指定覆盖——所以「只想改一个字段」时不要全局注册。
 
 常用内置 TypeHandler（均位于 `org.apache.ibatis.type` 包）：
 
@@ -298,6 +499,44 @@ DEBUG [main] - <==    Updates: 1
 
 可以看到 null 参数被按声明的 jdbcType 设置；如果不声明，Oracle 驱动就可能抛出前面提到的 `Error setting null parameter` 异常。
 
+这条 `insertUser` 从调用到落库的完整时序：
+
+```mermaid
+sequenceDiagram
+    participant A as 业务代码
+    participant M as MyBatis
+    participant TH as TypeHandler
+    participant PS as PreparedStatement
+    participant DB as 数据库（Oracle / MySQL）
+    A->>M: userMapper.insertUser(u)
+    M->>M: 解析 UserMapper.xml<br/>找到 id=insertUser 的语句
+    M->>M: 把 #{userName, jdbcType=VARCHAR} 等<br/>解析成 ParameterMapping 列表
+    Note over M: 打印 ==> Preparing: INSERT ... (?, ?, ?, ?)
+    loop 每个参数
+        M->>M: 按 javaType + jdbcType<br/>查 TypeHandler 注册表
+        M->>TH: setParameter(index, value, jdbcType)
+        alt value != null
+            TH->>PS: setNonNullParameter<br/>ps.setXxx(index, value)
+        else value == null
+            TH->>PS: ps.setNull(index, Types.DECIMAL)
+            Note over PS: 靠 jdbcType 才能填第二个参数
+        end
+    end
+    Note over M: 打印 ==> Parameters: xtpeach(String), null, null, null
+    M->>PS: executeUpdate()
+    PS->>DB: 带参 SQL（预编译，参数不拼进 SQL 文本）
+    DB-->>PS: 影响行数 1
+    PS-->>M: 返回 1
+    Note over M: 打印 <== Updates: 1
+    M-->>A: 返回 1
+```
+
+图解说明：
+
+- 参数**从不拼接进 SQL 文本**，而是以 `?` 占位 + `setXxx` 的方式传给数据库——这也是 `#{}` 能防 SQL 注入的根本原因（`${}` 才会拼接，才有注入风险）。
+- 打印 `Parameters:` 那一行是排查类型问题最直接的入口：括号里就是参数实际的 Java 类型，`null` 没有类型正是需要 `jdbcType` 的信号。
+- 整条链路里 `jdbcType` 只在 `value == null` 那一格起了决定性作用，其他时候都是「可选的精确化提示」。
+
 ### 示例 2：核对实际使用的 TypeHandler
 
 ```bash
@@ -387,6 +626,29 @@ public class StatusTypeHandler extends BaseTypeHandler<Status> {
 4. 检查数据库列的实际类型（`DESC table` / `SHOW COLUMNS`），确认与预期的 JDBC 类型一致；
 5. 换驱动版本或升级 MyBatis 后回归验证；仍无法确定时，写一个最小复现用例单独验证 TypeHandler。
 
+把五步串成一张排查决策图：
+
+```mermaid
+flowchart TD
+    A["现象：读出的类型 / 值不对<br/>或插入时报错"] --> B{"日志里 Parameters:<br/>打印的 Java 类型符合预期?"}
+    B -->|否| B1["问题在写入侧<br/>检查 javaType / jdbcType / 自定义 TypeHandler"]
+    B -->|是| C{"resultMap 的 column<br/>与 property 写对了吗?"}
+    C -->|否| C1["列名大小写 / 别名 / 拼写错误<br/>改 resultMap"]
+    C -->|是| D{"补全 javaType + jdbcType<br/>后问题消失?"}
+    D -->|是| D1["确认是 TypeHandler 自动推断选错<br/>保留显式声明作为契约"]
+    D -->|否| E{"数据库列的实际类型<br/>与预期一致吗?"}
+    E -->|否| E1["DDL 与预期不符<br/>或跨库迁移漏改<br/>改 DDL / 调整 Java 类型"]
+    E -->|是| F{"换驱动版本或升级 MyBatis<br/>后仍复现?"}
+    F -->|是| F1["写最小复现用例<br/>单独验证 TypeHandler 行为"]
+    F -->|否| F2["属于版本差异<br/>锁定版本 + 回归验证关键查询"]
+```
+
+图解说明：
+
+- 排查顺序是「**从近到远**」：先看 MyBatis 日志（离代码最近），再看映射配置，再看 DDL（离代码最远），不要一上来就怀疑数据库。
+- 第 3 步「补全 `javaType`/`jdbcType` 后问题是否消失」是**分水岭**：消失说明是推断选错，不消失说明问题在类型映射之外（多半是 DDL 或驱动）。
+- 涉及金额、精度、时区、大字段的字段，排查完必须补一个**读写往返单测**（写入再读出，断言值与类型一致），防止问题复发。
+
 ## 八、补充：不同数据库的典型差异速查
 
 ### 8.1 Oracle
@@ -405,6 +667,44 @@ public class StatusTypeHandler extends BaseTypeHandler<Status> {
 - `DATETIME` 不做时区换算，`TIMESTAMP` 会按连接时区换算；跨时区部署时必须明确 `serverTimezone` 等连接参数；
 - 字符串类型 `CHAR`/`VARCHAR`/`TEXT` 系列，长度与字符集（`utf8mb4`）会影响存储与比较行为；
 - 二进制类型 `BINARY`/`VARBINARY`/`BLOB` 系列对应 `byte[]`，注意 `BINARY` 不足长度时会补零。
+
+同一份 Java 代码在两个库上的行为差异对照：
+
+```text
+                        Oracle                        MySQL
+                ┌─────────────────────────┐   ┌─────────────────────────┐
+  布尔          │ 无原生 BOOLEAN 列类型     │   │ BOOLEAN = tinyint(1)     │
+                │ 常用 NUMBER(1) / CHAR(1) │   │ 读出可能是 Boolean/Integer│
+                │ → 需自定义 TypeHandler    │   │ → 依赖驱动与配置          │
+                └─────────────────────────┘   └─────────────────────────┘
+  数值          │ NUMBER 一统天下             │   │ DECIMAL(10,2) 精度确定    │
+                │ 精度/标度不同 → BigDecimal  │   │ TINYINT/SMALLINT/INT/     │
+                │ 或 Long 或 Double           │   │ BIGINT 各司其职           │
+                └─────────────────────────┘   └─────────────────────────┘
+  日期          │ DATE 含 时:分:秒  ★         │   │ DATE 只到「日」            │
+                │ TIMESTAMP 含纳秒            │   │ DATETIME 不做时区换算     │
+                │                             │   │ TIMESTAMP 按连接时区换算  │
+                └─────────────────────────┘   └─────────────────────────┘
+  空串          │ '' == NULL  ★              │   │ '' 就是空串，与 NULL 不同  │
+                │ 插入 "" 存成 NULL           │   │ 插入 "" 存成 ""            │
+                │ WHERE x = '' 永远查不到     │   │ WHERE x = '' 能查到        │
+                └─────────────────────────┘   └─────────────────────────┘
+  大字段        │ CLOB / BLOB（LONG 已不推荐）│   │ TEXT 系列 / BLOB          │
+                │ 必须在连接有效期内读完       │   │ 同样建议直接映射 String/  │
+                │                             │   │ byte[]                    │
+                └─────────────────────────┘   └─────────────────────────┘
+  null 参数     │ 未写 jdbcType 常报错 ★      │   │ 多数情况能容忍            │
+                └─────────────────────────┘   └─────────────────────────┘
+
+  ★ = 跨库迁移时最容易踩的三个坑
+```
+
+图解说明：
+
+- 三颗星是迁移时必须逐个确认的：**Oracle `DATE` 含时分秒**、**Oracle 空串即 NULL**、**Oracle 对 null 参数的 jdbcType 强制要求**。
+- 前两个是数据库的固有语义，不是 MyBatis 的 bug，**不能靠换框架解决**，只能改 DDL 或改查询条件（例如用 `IS NULL` 而不是 `= ''`）。
+- 第三个是驱动行为差异，靠在 mapper 里显式写 `jdbcType` 就能一次性根治，成本最低收益最高。
+- 跨库迁移或升级驱动后，务必重新跑一遍类型往返测试（写入再读出），**以实际验证结果为准**。
 
 ### 8.3 通用建议
 

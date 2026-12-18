@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Netty<ByteBuf>
 
+> **一句话**：`ByteBuf` 用「读写双索引 + 引用计数 + 池化 + 复合零拷贝」替换了 JDK `ByteBuffer` 的「单 position + flip()」，让网络字节容器既能自动扩容，又能被安全地传递和复用。
+
 ## 背景：为什么需要 ByteBuf
 
 网络数据的基本单位总是字节。Java NIO 提供了 `ByteBuffer` 作为它的字节容器，但是这个类使用起来过于复杂，而且也有些繁琐。
@@ -19,6 +21,28 @@ JDK `ByteBuffer` 在网络编程中确实有几处让人头疼的地方：
 2. **容量固定**。`ByteBuffer.allocate(n)` 之后容量不可变，容量不够只能新建一个更大的 buffer 并手动拷贝。
 3. **API 语义不直观**。`put`/`get` 混用绝对索引与相对索引的重载，容易误用。
 4. **无法池化、引用计数能力弱**。堆外（direct）buffer 的分配与释放代价高，JDK 只能依赖 GC 回收，容易造成堆外内存堆积。
+
+`ByteBuffer` 与 `ByteBuf` 的逐项对比：
+
+| 维度 | JDK `ByteBuffer` | Netty `ByteBuf` |
+| --- | --- | --- |
+| 索引模型 | 单 `position` + `limit` | `readerIndex` + `writerIndex` 双索引 |
+| 读写切换 | 必须 `flip()`，续写要先 `compact()` | 无需任何切换，直接读写 |
+| 容量 | 固定，扩容要新建 + 拷贝 | 可按需增长（有 `maxCapacity` 上限） |
+| 溢出行为 | `BufferOverflowException` | 可写空间不足时抛 `IndexOutOfBoundsException`，或自动扩容 |
+| 内存位置 | 堆内（`allocate`）/ 堆外（`allocateDirect`） | 堆内 / 堆外 / 复合三种模式 |
+| 生命周期 | 依赖 GC | 引用计数（`retain` / `release`）+ 可池化 |
+| 零拷贝 | 仅 `transferTo` 等系统级手段 | `slice` / `duplicate` / `CompositeByteBuf` 均为零拷贝 |
+| 链式调用 | 不支持 | 支持 |
+| 字节序 | `order()` 可切换（视版本而定） | 默认大端，提供 `readIntLE` / `writeIntLE` 系列 |
+| 泄漏定位 | 无 | `ResourceLeakDetector` 分级检测 |
+
+图解说明：
+
+- 最核心的差异是索引模型：双索引让「可读区」「可写区」同时可见，直接消灭了 `flip()` 这一类错误。
+- 引用计数 + 池化让堆外内存可以「立刻还」，而不是等 GC，这是高吞吐场景的关键。
+- `CompositeByteBuf` 提供了**逻辑拼接**的零拷贝能力，是 HTTP 头 + 体分开发送的标准做法。
+- 代价是生命周期管理变复杂：必须成对 `retain` / `release`，否则泄漏或 `IllegalReferenceCountException`。
 
 ## ByteBuf 的 API
 
@@ -61,6 +85,49 @@ ByteBuf 维护了两个不同的索引：一个用于读取，一个用于写入
 - **可写字节（writable bytes）**：`writerIndex ~ capacity`，`writableBytes()` 返回其长度，`write*()` 方法往这里写数据。
 
 读取时如果 `readableBytes()` 不足，`read*()` 会抛 `IndexOutOfBoundsException`；写入时如果 `writableBytes()` 不足，`write*()` 会抛 `IndexOutOfBoundsException`（除非缓冲区可自动扩容）。`ensureWritable(int)` 可以显式保证有足够可写空间，`capacity(int)` 则可以调整总容量。
+
+两个索引在一次「写 5 读 2」过程中的移动轨迹：
+
+```text
+初始：capacity=16，全部可写
+ +--------------------------------------------------------+
+ |                    (writable 16)                        |
+ +--------------------------------------------------------+
+ 0                   ri=0               wi=0            cap=16
+
+写入 5 字节后（writeBytes 推进 writerIndex）：
+ +---------------+---------------------------------------+
+ | readable (5)  |            writable (11)              |
+ +---------------+---------------------------------------+
+ 0             ri=0                  wi=5              cap=16
+               |<-- readableBytes -->|<-- writableBytes -->|
+
+读走 2 字节后（readByte 推进 readerIndex）：
+ +---------+-----------+--------------------------------+
+ |discard(2)|readable(3)|        writable (11)           |
+ +---------+-----------+--------------------------------+
+ 0       ri=2        wi=5                           cap=16
+           |<-- 3 -->|
+
+discardReadBytes() 之后（整体前移，代价是一次内存拷贝）：
+ +-----------+------------------------------------------+
+ |readable(3)|               writable (13)               |
+ +-----------+------------------------------------------+
+ 0       ri=0  wi=3                                 cap=16
+
+对比 JDK ByteBuffer：只有 position 一个游标，写完必须 flip() 才能读
+ +--------------------------------------------------------+
+ |  [已写数据 ...        position              ]  空白     |
+ +--------------------------------------------------------+
+        写入时 position 右移 → 读取前必须 flip() 把 limit=position、position=0
+```
+
+图解说明：
+
+- `ByteBuf` 的两个索引把「可读区」和「可写区」天然分开，因此**不需要 `flip()`**，也就不存在「忘了 flip 读到错位数据」这类 bug。
+- `discardReadBytes()` 能回收空间，但会把可读数据整体前移（一次拷贝），所以只在确实需要更多可写空间时使用。
+- `read*` / `write*` 移动索引，`get*` / `set*` 不移动——这是两个索引模型下最常见的混淆点。
+- `capacity` 是当前容量，`maxCapacity` 是扩容上限；写入超出 `capacity` 但未超 `maxCapacity` 时会自动扩容。
 
 ### 读写索引示例
 
@@ -151,6 +218,29 @@ composite.release();
 ```
 
 这也是 HTTP 分块（chunked）传输、协议头 + 协议体拼装时的标准做法。注意 `CompositeByteBuf` 并不真正把数据搬到一起，**如果调用 `array()` 会抛 `UnsupportedOperationException`**（因为可能并不存在单一支撑数组）。
+
+三种模式在「数据落点」和「是否需要拷贝」上的差别：
+
+```mermaid
+flowchart TD
+    A["需要一块 ByteBuf"] --> B{"数据要发到网络?"}
+    B -->|是| C{"是否只是拼装多段已有数据?"}
+    C -->|是| D["CompositeByteBuf<br/>逻辑拼接，零拷贝"]
+    C -->|否| E["Direct Buffer 堆外<br/>少一次拷贝，必须手动释放"]
+    B -->|否，仅进程内处理| F{"需要频繁读写/访问数组?"}
+    F -->|是| G["Heap Buffer 堆内<br/>有 array()，分配快，GC 兜底"]
+    F -->|否| E
+    D --> H["注意：array() 会抛<br/>UnsupportedOperationException"]
+    E --> I["注意：不受 GC 管理<br/>泄漏要靠 ResourceLeakDetector 查"]
+    G --> J["注意：发往网络时要多一次<br/>堆内 → 堆外的拷贝"]
+```
+
+图解说明：
+
+- 判定的第一条分界线是「数据最终要不要进内核」：要，就优先堆外，避免堆内到堆外的额外拷贝。
+- `CompositeByteBuf` 适合「头部 + 体」「多个分片」这类拼接场景，它只是把多个 `ByteBuf` 串成一条逻辑链，不搬动任何字节。
+- 堆内缓冲的唯一优势是 `array()` 可以直接拿到数组、分配便宜，适合短生命周期、纯进程内处理。
+- 三种模式都受引用计数管理，差别只在**分配成本、拷贝次数与访问方式**。
 
 ## 字节级操作
 
@@ -280,6 +370,34 @@ ByteBufAllocator alloc = PooledByteBufAllocator.DEFAULT;
 ByteBuf pooled = alloc.directBuffer(1024);
 ```
 
+池化分配器的大致结构（示意，具体分层与参数以具体版本为准）：
+
+```text
+PooledByteBufAllocator
+ └── 每个 EventLoop 线程一份 PoolThreadCache（线程本地缓存，避免竞争）
+      └── Arena（区域）
+           └── Chunk（一次向系统申请的大块内存，按页切分）
+                └── Page / Subpage（按尺寸类别继续细分）
+                     └── Run（真正分配给某个 ByteBuf 的连续内存）
+
+非池化：
+  每次 alloc → 直接向 OS 申请 → release 时直接归还
+   └─ 优点：生命周期简单、便于调试
+   └─ 缺点：堆外 malloc/free 是系统调用，高频分配时开销明显
+
+池化：
+  alloc → 先查线程本地缓存 → 命中则直接复用，否则从 Arena 的 Chunk 里切一段
+  release → 引用计数归零后把这段内存放回 Chunk，不还给 OS
+   └─ 优点：大幅减少系统调用与内存碎片，GC 压力低
+   └─ 缺点：长期持有不还会让池无意义地膨胀；跨线程长期持有会降低命中率
+```
+
+图解说明：
+
+- 池化的核心思想是「**内存不还给操作系统，只在池内循环复用**」，因此分配/释放都变成纯内存操作。
+- 每个 EventLoop 线程有自己的一份线程本地缓存，这正好契合「单线程串行」的线程模型，分配路径上几乎无锁竞争。
+- 内存按尺寸类别（size class）切分，避免产生外部碎片；碎片率可用 `INFO` 之外的 Netty 指标观测。
+- 池化缓冲区**不适合长期持有**（比如放进缓存、放进异步队列），那样会让池不断扩张，抵消池化收益。
 ## 引用计数
 
 ByteBuf 实现了 `ReferenceCounted` 接口，通过引用计数管理生命周期（尤其是堆外内存）：
@@ -296,6 +414,30 @@ buf.release();         // refCnt = 1
 buf.release();         // refCnt = 0，内存被回收，之后再访问会抛 IllegalReferenceCountException
 ```
 
+引用计数的生命周期是一个单向递减的状态机：
+
+```mermaid
+stateDiagram-v2
+    [*] --> refCnt1: 分配（refCnt = 1）
+    refCnt1 --> refCnt2: retain() 引用计数 +1
+    refCnt2 --> refCntN: 继续 retain()（异步持有/派生出切片）
+    refCntN --> refCnt2: release()
+    refCnt2 --> refCnt1: release()
+    refCnt1 --> 已回收: release() 归零 → 归还内存池或释放堆外内存
+    refCnt1 --> refCnt1: 重复 retain 但未配对 release → 泄漏
+    已回收 --> [*]
+    note right of 已回收
+        归零后再访问会抛
+        IllegalReferenceCountException
+    end note
+```
+
+图解说明：
+
+- 计数只增不减的路径只有 `retain()`；每多一个「持有者」就必须配一次 `retain()`，否则原持有者 `release()` 后对象已被回收。
+- 归零是**不可逆**的终局：内存要么回到池里，要么直接释放给操作系统。
+- 泄漏（retain 多于 release）与过度释放（release 多于 retain）是两类相反的错误，前者表现为堆外内存缓慢增长，后者表现为 `IllegalReferenceCountException`。
+- `slice()` / `duplicate()` 共享同一份引用计数，只有 `retainedSlice()` / `retainedDuplicate()` 会独立 +1。
 **责任归属原则**（非常重要）：
 
 - `channelRead()` 收到消息后，如果 handler 把消息传给下一个 handler，就交给下游负责释放；

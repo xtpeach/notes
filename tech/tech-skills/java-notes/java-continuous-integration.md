@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Java<持续集成>
 
+> **一句话**：让每一次提交都自动跑一遍「编译 → 测试 → 检查 → 打包 → 部署」，把集成风险提前暴露、把反馈缩短到分钟级。
+
 ## 一、背景：什么是持续集成
 
 **持续集成（Continuous Integration，CI）** 指的是一种软件开发实践：团队成员频繁地（通常每次提交）把代码变更合并到主干，并且每一次合并都会自动触发一次构建与验证（编译、单元测试、静态检查、打包）。与之配套的两个概念是：
@@ -24,6 +26,39 @@ source: OneNote 本地全文索引导出
 ```
 
 前四步属于 CI，后面的部署动作属于 CD。本笔记原始记录的重点正是最后这一步——**Jenkins 构建产物自动拷贝到 Tomcat 目录完成部署**。
+
+把这条流水线按 CI／CD 的分界画出来：
+
+```mermaid
+flowchart LR
+    subgraph CI["CI —— 持续集成：验证代码能不能用"]
+        direction LR
+        C1[拉取代码<br/>git fetch / reset] --> C2[编译<br/>mvn compile]
+        C2 --> C3[单元测试<br/>surefire]
+        C3 --> C4[静态检查<br/>Checkstyle / SpotBugs / Sonar]
+        C4 --> C5[打包<br/>mvn package → .war]
+    end
+    subgraph CD["CD —— 持续交付/部署：把产物送上线"]
+        direction LR
+        D1[归档制品<br/>archiveArtifacts / Nexus] --> D2[部署测试环境<br/>cp 到 webapps]
+        D2 --> D3[冒烟测试<br/>curl 健康检查]
+        D3 --> D4{人工确认?}
+        D4 -->|是| D5[部署生产]
+        D4 -->|否| D6[回滚上一版本]
+    end
+    C5 --> D1
+    D5 --> F[反馈：构建状态通知<br/>邮件 / IM / 面板]
+    D6 --> F
+```
+
+图解说明：
+
+- 分界线在「打包」之后：CI 只回答「这次提交能不能用」，CD 才回答「怎么把它送上去」。
+- 「人工确认」是持续交付与持续部署的唯一区别——保留这一道闸门，流水线就停留在持续交付。
+- 每一环都必须能**失败**：任何一步返回非零退出码，整条流水线就该中断并通知，否则 CI 会退化成「永远绿灯」。
+- 回滚不是补救动作而是流水线的一部分——没有回滚路径的自动部署，等于把风险直接压到生产。
+
+
 
 ## 二、核心概念与原理
 
@@ -53,6 +88,38 @@ mvn -o clean package
 
 > `-DskipTests` 与 `-Dmaven.test.skip=true` 的区别：前者**会编译**测试代码但跳过执行，后者连测试代码的编译也跳过。需要确认 CI 上使用哪一种。
 
+Maven 的生命周期是一条**单向阶段链**，执行某个阶段会先跑完它之前的所有阶段：
+
+```text
+  validate → compile → test → package → verify → install → deploy
+     │         │        │        │         │         │        │
+     │         │        │        │         │         │        └─ 推送到远程仓库
+     │         │        │        │         │         └─ 装进本地仓库 ~/.m2
+     │         │        │        │         └─ 跑集成测试 / 质量检查
+     │         │        │        └─ 产出 target/*.jar 或 *.war
+     │         │        └─ surefire 跑单元测试
+     │         └─ javac 编译主代码
+     └─ 校验 pom 是否合法
+
+  mvn package  = 跑完 validate → compile → test → package
+  mvn install  = 在 package 之后继续 verify → install
+  mvn clean    = 不属于这条链，它是独立的清理生命周期
+
+  构件从哪来（CI 节点尤其要关注）：
+     本地仓库 ~/.m2/repository  →  未命中
+     公司私服 Nexus/Artifactory →  未命中
+     中央仓库 / 镜像（阿里云）  →  下载并逐层缓存
+```
+
+图解说明：
+
+- 阶段是**累积**的：`mvn package` 不只是打包，它已经把编译和单元测试都跑了一遍，所以 CI 里 `mvn clean package` 是最小可用命令。
+- `clean` 属于另一条生命周期，必须显式写；长期运行的 Agent 上不 clean 会让 `target/` 累积旧产物。
+- `-DskipTests` 与 `-Dmaven.test.skip=true` 的差别正在这张图上：前者在 `test` 阶段跳过执行，后者连测试代码的编译也一起跳过。
+- CI 节点能否访问外网决定了仓库配置：走不通就得配私服镜像或用 `-o` 离线构建。
+
+
+
 ### 2. CI 服务器：Jenkins
 
 Jenkins 是 Java 生态里最常用的开源 CI 服务器，本质是一个可编排任务的服务端。核心概念：
@@ -66,6 +133,41 @@ Jenkins 是 Java 生态里最常用的开源 CI 服务器，本质是一个可�
 | 制品（Artifact） | 构建产物，如 `.war`、`.jar` |
 
 Jenkins 默认工作目录在 Linux 上是 `/var/lib/jenkins/`，因此**老版本 Jenkins 的任务工作区路径通常是 `/root/.jenkins/workspace/<任务名>/`**（root 用户直接运行时），这正是原始笔记里那条 `cp` 命令的来源。
+
+一次构建从「有人提交」到「有人知道结果」的完整时序：
+
+```mermaid
+sequenceDiagram
+    participant D as 开发者
+    participant G as Git 仓库
+    participant J as Jenkins
+    participant A as Agent 节点
+    participant T as Tomcat
+    participant N as 通知渠道
+    D->>G: git push（提交代码）
+    alt Webhook 触发
+        G->>J: 推送事件（立即）
+    else Poll SCM
+        J->>G: 定时轮询（如 H/5 * * * *）
+        G-->>J: 有变更
+    end
+    J->>A: 分配节点，分配 Workspace
+    A->>G: Checkout / reset 到目标分支
+    A->>A: mvn -B clean package（编译 + 测试）
+    A->>T: 部署产物（cp / Manager 接口）
+    T-->>A: 应用加载结果
+    A-->>J: 构建状态（退出码 + 测试报告）
+    J->>N: 成功 / 失败通知
+    N-->>D: 邮件 / IM / 面板红绿灯
+    Note over D,J: 失败时开发者应能在几分钟内拿到日志
+```
+
+图解说明：
+
+- 触发方式决定反馈延迟：Webhook 是秒级，Poll SCM 最坏要等一个轮询周期。
+- Jenkins 与 Agent 是「调度 + 执行」的分工：Master 排任务，实际编译跑在 Agent 的 Workspace 里。
+- 反馈闭环的终点是**人**：没有通知的 CI 等于没做，失败必须主动推到开发者面前。
+- 「构建状态」靠退出码与测试报告共同判断——脚本里少了 `set -e`，Jenkins 会把失败误判成成功。
 
 ### 3. 部署方式：WAR 包丢进 Tomcat
 
@@ -110,6 +212,41 @@ cp /root/.jenkins/workspace/demo2/target/demo2.war /home/apache-tomcat-7.0.86/we
 构建：Execute shell → mvn clean package
 构建后操作：Execute shell → cp ... webapps/
 ```
+
+那行 `cp` 命令背后，文件在两个「世界」之间搬运：
+
+```text
+   Jenkins 节点（构建侧）                       Tomcat 服务器（运行侧）
+ ┌──────────────────────────────┐        ┌──────────────────────────────────┐
+ │ /root/.jenkins/workspace/    │        │ /home/apache-tomcat-7.0.86/       │
+ │   demo2/                     │        │   webapps/                       │
+ │     ├─ src/                  │        │     ├─ demo2.war   ← cp 覆盖到这里│
+ │     ├─ pom.xml               │        │     └─ demo2/      ← 自动解压目录 │
+ │     └─ target/               │        │   logs/catalina.out              │
+ │         └─ demo2.war ────────┼── cp ──┼─►                                 │
+ └──────────────────────────────┘        └──────────────────────────────────┘
+                                                  │ autoDeploy=true 轮询检测
+                                                  ▼
+                                        发现 demo2.war 更新
+                                                  │
+                                        卸载旧应用 → 解压 WAR → 加载上下文
+                                                  │
+                                        上下文路径 = 文件名 = /demo2
+                                                  │
+                                        访问 http://host:8080/demo2/
+
+ 三个易错点：
+   ① 残留的 webapps/demo2/ 目录可能保留旧资源 → 部署前先 rm -rf
+   ② Jenkins 用户对 webapps/ 没写权限 → cp: Permission denied
+   ③ WAR 文件名决定上下文路径 → 改名 ROOT.war 就是根路径部署
+```
+
+图解说明：
+
+- 构建侧的产物在 `target/`（Maven 默认输出目录），运行侧只认 `webapps/` 下的 WAR，两个目录分属不同生命周期。
+- Tomcat 的 `autoDeploy` 是「检测到 WAR 更新就重新部署」，所以纯 `cp` 也能生效——但它没有任何失败检测，覆盖期间的请求可能受影响。
+- 文件名即上下文路径：想换访问路径就改文件名，想部署成根应用就改叫 `ROOT.war`（同时要注意与已有 `ROOT/` 目录冲突）。
+- 先删旧解压目录是必要动作：残留目录里的旧静态资源不会因为 WAR 更新而消失。
 
 ### 2. 写成脚本时的关键细节
 
@@ -271,6 +408,35 @@ INFO: Deployment of web application archive .../demo2.war has finished in 3,214 
 4. **代码质量平台**：SonarQube 做持续的代码异味、重复率、复杂度分析。
 5. **构建产物的可重复性**：同一个 commit 两次构建应当产出等价结果，这要求固定插件版本、使用 `dependency:tree` 排查依赖漂移、避免依赖 `SNAPSHOT`。
 
+质量门禁在流水线中的位置与拦截逻辑：
+
+```mermaid
+flowchart TD
+    S[mvn -B clean verify] --> G1{单元测试通过?}
+    G1 -->|否| F1[中断：测试失败<br/>归档 surefire 报告]
+    G1 -->|是| G2{Checkstyle / SpotBugs / PMD<br/>无阻断级问题?}
+    G2 -->|否| F2[中断：代码规范或缺陷]
+    G2 -->|是| G3{依赖漏洞扫描<br/>无高危 CVE?}
+    G3 -->|否| F3[中断：依赖安全]
+    G3 -->|是| G4{SonarQube 质量门通过?<br/>新增代码覆盖率/重复率/问题数}
+    G4 -->|否| F4[中断：waitForQualityGate<br/>abortPipeline]
+    G4 -->|是| G5{产物可复现?<br/>无 SNAPSHOT / 版本锁定}
+    G5 -->|否| F5[告警：依赖漂移]
+    G5 -->|是| P[放行 → 归档制品 → 部署]
+    F1 --> N[通知开发者]
+    F2 --> N
+    F3 --> N
+    F4 --> N
+    F5 --> N
+```
+
+图解说明：
+
+- 门禁是**串联**的：任何一关失败都应立即中断，越靠前的关越便宜（编译 < 测试 < 静态检查 < 质量门）。
+- SonarQube 的质量门通常只看**新增代码**（New Code），这样历史债务不会让流水线永远红着。
+- 覆盖率是参考指标不是目标：把阈值定成「必须 100%」只会催生无意义断言测试。
+- 「产物可复现」这一关最容易被忽略：同一个 commit 在不同时间解析出不同依赖版本，是最难排查的一类线上差异。
+
 一个带质量门禁的构建脚本示例（作为参考，具体插件版本以项目实际为准）：
 
 ```bash
@@ -306,6 +472,28 @@ cp target/demo2.war "${ARCHIVE_DIR}/demo2-${BUILD_NO}.war"
 - **Jenkins Archive Artifacts**：每次构建自动保存产物，可在 Jenkins 页面直接下载任意历史版本；
 - **Nexus / Artifactory**：把 WAR 或镜像推送到制品库，作为跨环境、跨团队的统一来源；
 - **Docker Registry**：容器化后推送镜像，回滚就是「换一个 tag 重新拉取」。
+
+归档与回滚的关系，以及三种留痕方式的取舍：
+
+```mermaid
+flowchart LR
+    B[构建 #42 产出 demo2.war] --> A1["Jenkins Archive Artifacts<br/>按构建号存，可页面下载"]
+    B --> A2["Nexus / Artifactory<br/>跨环境跨团队统一来源"]
+    B --> A3["Docker Registry<br/>容器化后按 tag 留痕"]
+    A1 --> R[出问题时回滚]
+    A2 --> R
+    A3 --> R
+    R --> R1["文件式：把 #41 的 war 拷回 webapps"]
+    R --> R2["镜像式：Deployment 改回上一个 tag"]
+    R --> R3["注意：数据库变更通常不能靠回滚包撤销"]
+```
+
+图解说明：
+
+- 三种留痕方式可以并存：Jenkins 归档适合临时取包，制品库适合跨环境分发，镜像仓库是容器化后的标准答案。
+- `cp` 式部署最大的隐患就是**覆盖即丢失**，没有归档就没有回滚，只能靠重新构建——而重新构建未必得到同一个产物。
+- 回滚只解决「代码与配置」，数据库结构与数据变更往往需要配套的补偿脚本，必须提前设计。
+- 判断回滚方案是否合格的标准很简单：**出问题时能在几分钟内回到上一个已知可用版本**。
 
 有了归档，回滚脚本就很简单：
 

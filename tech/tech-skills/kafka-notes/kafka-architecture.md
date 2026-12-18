@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Kafka基础架构
 
+> **一句话**：Kafka 就是一段段「能分区、能复制、能按 offset 反复读」的追加写日志——生产端往里追加，消费端按位移拉取，所有扩展能力都是分区、副本、消费者组这三个维度叠出来的。
+
 Kafka基础架构
 
 ## 一、背景与整体视图
@@ -20,6 +22,67 @@ Kafka 的架构可以用一句话概括：**生产者（Producer）把消息写�
 3. **面向分区横向扩展**：Topic 的读写能力、存储能力都随分区数线性扩展；同一分区只能被组内一个消费者消费，所以"扩展消费能力"等价于"增加分区 + 增加消费者"。
 
 下面按"集群—主题—分区—副本—生产者—消费者—元数据管理"逐层展开。
+
+### 1.1 全景关系图
+
+```mermaid
+flowchart TB
+    subgraph P[生产者侧]
+        P1[Producer 1]
+        P2[Producer 2]
+    end
+    subgraph C[消费者侧]
+        G1["Consumer Group A<br/>订单系统"]
+        G2["Consumer Group B<br/>积分系统"]
+    end
+    subgraph K[Kafka 集群]
+        B1[Broker 1]
+        B2[Broker 2]
+        B3[Broker 3]
+        B1 --- T[Topic: order-events]
+        B2 --- T
+        B3 --- T
+        T --> PA[Partition 0<br/>Leader: B1]
+        T --> PB[Partition 1<br/>Leader: B2]
+        T --> PC[Partition 2<br/>Leader: B3]
+    end
+    P1 --> PA
+    P2 --> PB
+    P1 --> PC
+    PA --> G1
+    PB --> G1
+    PC --> G2
+    PA --> G2
+    PB --> G2
+```
+
+图解说明：
+
+- Topic 是逻辑名，物理上被切成若干 Partition，Partition 才是真正落盘、真正并行的单位。
+- 一个 Partition 在同一时刻只被某个消费者组里的一个消费者消费，所以**组内是分摊、组间是广播**。
+- 消费者组 A 只分到 P0/P1，说明它只有两个成员在干活——想提升消费能力要么加消费者、要么加分区。
+- 生产者不关心某个分区在哪台 Broker，它只从元数据里拿到「该分区的 Leader 是谁」，然后直连。
+
+### 1.2 分区、副本、位移的三层坐标
+
+```text
+Topic（逻辑）
+ └── Partition 0（物理目录 order-events-0）
+      ├── 副本链：Leader(Broker1) ──同步──> Follower(Broker2)、Follower(Broker3)
+      └── 日志内容（offset 单调递增，箭头为追加写方向）
+          0 ── 1 ── 2 ── 3 ── 4 ── 5 ── 6 ── 7  ← LEO = 8（下一条待写入）
+                              ▲           ▲
+                              │           └── HW = 7（消费者只能读到 7 之前）
+                              └── Consumer Group 提交的 offset = 3（下次从 3 读）
+          └────────── 已提交区 ──────────┘└─ 未提交区（Follower 还没追上）
+```
+
+图解说明：
+
+- 一条消息有三个坐标：**哪个 Topic、哪个 Partition、哪个 offset**，三者合起来才能唯一定位。
+- LEO 是「写到哪里了」，HW 是「同步到哪里了」，消费者只看得到 HW 之前的数据——这就是「已提交」的定义。
+- 消费位移（Consumer Offset）与日志偏移量（Log Offset）是两回事：前者存在 `__consumer_offsets`，后者是消息在分区里的位置。
+- LAG = LEO − 已提交 offset，就是图中「待消费区」的长度，是积压的唯一度量。
 
 ## 二、集群层：Broker 与 Controller
 
@@ -74,6 +137,31 @@ kafka-metadata-quorum.sh --bootstrap-server localhost:9092 describe --status
 ```
 
 后者在 KRaft 模式下可以输出当前的 quorum 状态（Leader 是谁、有哪些 Voter）。
+
+### 2.3 元数据管理：ZooKeeper 模式 vs KRaft 模式
+
+```mermaid
+flowchart LR
+    subgraph ZK["ZooKeeper 模式（传统）"]
+        Z1[Broker 1] --> ZC[(ZooKeeper 集群)]
+        Z2[Broker 2<br/>兼任 Controller] --> ZC
+        Z3[Broker 3] --> ZC
+        ZC -->|临时节点 + Watch| Z2
+    end
+    subgraph KR["KRaft 模式（较新）"]
+        K1[Broker 1] --> KM[内部 Topic<br/>__cluster_metadata]
+        K2[Broker 2<br/>Controller = Raft Leader] --> KM
+        K3[Broker 3] --> KM
+    end
+    ZK -.->|架构演进| KR
+```
+
+图解说明：
+
+- ZK 模式下元数据在外部 ZooKeeper，Controller 由某个 Broker 兼任；Controller 挂掉要重新选主并**从 ZK 全量加载元数据**，集群规模大时恢复偏慢。
+- KRaft 模式把元数据变成内部日志 `__cluster_metadata`，由内置 Raft 组复制与选主，不再依赖外部组件。
+- 两种模式下「同一时刻只有一个 Controller」这条不变——**分区 Leader 选举只能有一个决策者**，否则会出现双主写入。
+- 升级路径：是否支持 KRaft、KRaft 在各版本的成熟度差异较大，升级前务必读对应版本的官方文档。
 
 ## 三、主题层：Topic 与 Partition
 
@@ -163,6 +251,58 @@ Kafka 维护两个关键偏移量：
 
 - **LEO（Log End Offset）**：每个副本各自日志的末端；
 - **HW（High Watermark，高水位）**：所有 ISR 副本都已同步到的最小 LEO。**消费者只能读到 HW 之前的数据**，这是 Kafka 承诺"已提交消息不丢失"的基础。
+
+```text
+            Leader 日志        Follower-2 日志     Follower-3 日志（落后）
+            ┌─┬─┬─┬─┬─┬─┐    ┌─┬─┬─┬─┬─┬─┐    ┌─┬─┬─┬─┐
+消息 offset │0│1│2│3│4│5│    │0│1│2│3│4│5│    │0│1│2│3│
+            └─┴─┴─┴─┴─┴─┘    └─┴─┴─┴─┴─┴─┘    └─┴─┴─┴─┘
+LEO             = 6               = 6               = 4
+                         └─────── min(6,6,4) = 4 ───────┘
+HW（可读边界）   = 4  →  消费者只能读到 offset 0..3
+
+   ▲ offset 4、5 已写入 Leader，但 Follower-3 还没追上
+     → 这两条对消费者不可见，Leader 此刻宕机也不会造成"已读数据丢失"
+     → 若 Follower-3 长时间追不上（超过 replica.lag.time.max.ms），被移出 ISR
+```
+
+图解说明：
+
+- HW 取的是 **所有 ISR 副本 LEO 的最小值**，落后副本会把可读边界往下拉。
+- 图中 Follower-3 只到 offset 3，所以 HW=4，消费者看不到 4 和 5——即使 Leader 已经把它们写进本地日志。
+- 这条规则正是「已提交消息不丢」的物理保障：能被消费者读到的消息，必然已被多数副本持有。
+- 副本落后时先被移出 ISR（不影响可用性，只影响 HW 推进速度），追上后重新加入。
+
+### 4.2.1 写入与确认流程（acks 的差别）
+
+```mermaid
+sequenceDiagram
+    participant P as Producer
+    participant L as Leader 副本
+    participant F as Follower 副本
+    participant C as Consumer
+    P->>L: Produce(batch, acks=1)
+    L->>L: 追加写本地 .log，更新 LEO
+    L-->>P: ACK（acks=1：写到 Leader 即返回）
+    F->>L: Fetch（主动拉取，非 Leader 推送）
+    L-->>F: 返回新消息
+    F->>F: 写入本地，更新自己的 LEO
+    L->>L: 推进 HW = min(各 ISR 的 LEO)
+    P->>L: Produce(batch, acks=all)
+    L->>L: 追加写
+    L-->>F: 等待 ISR 全部确认
+    F-->>L: 已同步
+    L-->>P: ACK（acks=all：ISR 全确认才返回）
+    C->>L: Fetch(from HW)
+    L-->>C: 返回 HW 之前的数据
+```
+
+图解说明：
+
+- `acks=1` 在「Leader 写完本地日志」时就返回，Follower 还没跟上——此刻 Leader 宕机就丢数据。
+- `acks=all` 要等 ISR 全部确认，代价是延迟更高，但配合 `min.insync.replicas` 才能真正保证不丢。
+- Follower 是**主动 Fetch** 的（与生产者 push 相反），同步节奏由 Follower 自己控制，避免被 Leader 压垮。
+- 消费者只能 Fetch 到 HW 之前的数据，所以「读到的消息」天然等于「已提交的消息」。
 
 ### 4.3 acks 与数据可靠性
 
@@ -257,6 +397,58 @@ Consumer 以**组**为单位工作：同一组内，一个分区只会被一个�
 - `max.poll.records`：单次 poll 的最大条数，控制单批处理时长，避免超过 `max.poll.interval.ms`。
 
 **经典坑**：单批数据处理很慢 → 超过 `max.poll.interval.ms` → 被踢出组 → 触发再均衡 → 重新拉取同一批 → 又超时，形成"再均衡风暴"。解决办法是调小 `max.poll.records`、把重活异步化，或者改用后台线程处理 + 手动提交。
+
+#### 再均衡的状态机
+
+```mermaid
+stateDiagram-v2
+    [*] --> Joining: 消费者启动 subscribe()
+    Joining --> PreparingRebalance: Coordinator 决定再均衡
+    PreparingRebalance --> CompletingRebalance: 选出 Leader 计算分配方案
+    CompletingRebalance --> Stable: 各成员收到 Assignment
+    Stable --> PreparingRebalance: 成员加入/退出/心跳超时/分区数变化
+    Stable --> PreparingRebalance: max.poll.interval.ms 超时（主动离组）
+    PreparingRebalance --> Dead: 成员被踢出且未重新加入
+    Dead --> [*]
+    note right of PreparingRebalance
+        传统再均衡：所有分区先全部回收（stop-the-world）
+        增量式再均衡：只回收需要迁移的那部分分区
+    end note
+```
+
+图解说明：
+
+- 一个消费者组一生就在 `Stable`（正常消费）和 `PreparingRebalance`（重新分配）两个状态之间来回跳。
+- 传统再均衡期间**所有分区被回收**，整组停止消费；`CooperativeSticky` 的增量式再均衡只迁移必要分区，停顿显著更短。
+- 触发源有四类：成员加入、成员退出/崩溃、心跳超时、`max.poll.interval.ms` 超时；Topic 分区数变化也会触发。
+- 再均衡完成后各成员拿到新的 Assignment，从上次提交的位移继续拉取——所以未提交的那批会被重复消费，这就是「下游必须幂等」的根因。
+
+#### 分区分配的直观示意
+
+```text
+Topic 有 4 个分区 P0..P3
+
+情况一：消费者数 < 分区数（并行度吃不满分区）
+  C1 ── P0, P1, P2
+  C2 ── P3
+
+情况二：消费者数 = 分区数（最理想，一对一）
+  C1 ── P0    C2 ── P1    C3 ── P2    C4 ── P3
+
+情况三：消费者数 > 分区数（多出来的消费者纯空闲）
+  C1 ── P0    C2 ── P1    C3 ── P2    C4 ── P3
+  C5 ── （无分区，闲置等待，别的成员挂了它才接手）
+
+再均衡时（Sticky 策略）：
+  变化前  C1[P0,P1]  C2[P2,P3]
+  C3 加入 → 只从 C1、C2 各迁一个分区给 C3，P1/P2 保持不动
+```
+
+图解说明：
+
+- 分区数是消费并行度的**硬上限**，消费者加到超过分区数就只是白占资源。
+- Sticky 策略的核心是「尽量少动」：只迁移必要的分区，避免全量重新分配带来的抖动与重复消费窗口。
+- 分配结果由组内 Leader 消费者算出，再由 Coordinator 下发，所以**分配策略是客户端配置**，改动后要重启消费者才生效。
 
 ### 6.3 位移提交
 

@@ -31,6 +31,63 @@ source: OneNote 本地全文索引导出
 
 **具体以所用版本为准。**
 
+### 规范与实现的分层
+
+```mermaid
+flowchart TD
+    A[业务代码<br/>Repository / EntityManager] --> B[JPA 规范 API<br/>javax.persistence → jakarta.persistence]
+    B --> C{实现由第三方提供}
+    C --> C1[Hibernate<br/>最主流，Spring Data JPA 默认底层]
+    C --> C2[EclipseLink<br/>Java EE 参考实现]
+    C --> C3[OpenJPA<br/>Apache]
+    C1 --> D[JDBC / DataSource]
+    C2 --> D
+    C3 --> D
+    D --> E[(关系型数据库)]
+    S[Spring Data JPA] -.不是实现，是 Repository 抽象层.-> B
+```
+
+图解说明：
+
+- JPA 只是**接口规范**（注解 + API），真正干活的 ORM 实现是 Hibernate / EclipseLink / OpenJPA 之一。
+- Spring Data JPA 站在更上面一层：它帮你生成 Repository 实现，底层仍然调用 JPA 的 `EntityManager`。
+- 换实现理论上只需换依赖和方言配置，但 `@GenericGenerator` 这类 Hibernate 专有注解会把你锁死在 Hibernate 上。
+
+### 一个实体长什么样（映射关系示意）
+
+```mermaid
+erDiagram
+    ORDER ||--o{ ORDER_ITEM : "1 对多"
+    ORDER ||--|| ORDER_ACCOUNT : "共享主键 1 对 1"
+    CUSTOMER ||--o{ ORDER : "1 对多"
+    ORDER {
+        Long id PK "IDENTITY / SEQUENCE / uuid"
+        String orderNo "assigned 业务主键"
+        Long customerId FK
+        BigDecimal amount
+    }
+    ORDER_ITEM {
+        Long id PK
+        Long orderId FK
+        String sku
+        Integer quantity
+    }
+    ORDER_ACCOUNT {
+        Long id PK "foreign 策略，取自 ORDER.id"
+        String accountNo
+    }
+    CUSTOMER {
+        Long id PK
+        String name
+    }
+```
+
+图解说明：
+
+- 实体类上的 `@Entity` / `@Table` / `@Id` / `@Column` 就是把这张 ER 图「翻译」成 Java 类；ORM 再把它翻译回 SQL。
+- 关联关系（`@OneToMany` / `@ManyToOne` / `@OneToOne`）对应图中的连线，`mappedBy` 决定哪一侧是「外键持有方」。
+- 主键列的类型与生成策略必须匹配：`uuid`/`assigned` 常用 `String`，`identity`/`sequence` 用 `Long`。
+
 ### 1.2 为什么主键生成策略值得单独讲
 
 主键（Primary Key）是实体的唯一标识，它的设计直接决定了：
@@ -56,6 +113,48 @@ source: OneNote 本地全文索引导出
 ```
 
 **关键约束**：`@GeneratedValue` 中的 `generator` 属性值，必须与 `@GenericGenerator` 中的 `name` 属性一致，否则 Hibernate 找不到生成器，启动或首次持久化时会报异常。
+
+### 注解配对关系（写错就启动失败）
+
+```mermaid
+flowchart LR
+    A["@GeneratedValue<br/>generator = paymentableGenerator"] -->|按名称查找| B["@GenericGenerator<br/>name = paymentableGenerator<br/>strategy = uuid"] --> C{策略注册表里<br/>有这个名字吗?}
+    C -->|有| D[实例化对应生成器<br/>并按 parameters 配置]
+    C -->|没有| E[抛 MappingException /<br/>UnknownIdentifierGeneratorException]
+    D --> F[persist 时生成主键]
+```
+
+图解说明：
+
+- 两处名称必须**逐字符一致**，这是最常见的报错来源之一。
+- `strategy` 短名要在 Hibernate 的策略注册表里存在（Hibernate 6 起可用策略有变化），拼错同样会抛异常。
+- `parameters` 是给具体策略传参的通道：`sequence` 传序列名、`foreign` 传属性名、`select` 传 key 列名。
+
+### 主键什么时候拿到？（决定 SQL 形态与批量插入能力）
+
+```text
+A. 插入前就确定（预取号）
+   sequence / hilo / seqhilo / uuid / assigned / increment
+   ┌──────────────┐   ┌────────────────────┐   ┌──────────────┐
+   │ 生成主键值    │──►│ insert ... values   │──►│ 事务提交      │
+   └──────────────┘   └────────────────────┘   └──────────────┘
+     ↑ select nextval(...) 或内存计算
+   → Hibernate 知道 ID，JDBC batching 可用
+
+B. 插入后才能确定（数据库回填）
+   identity / select / guid / sequence-identity
+   ┌──────────────┐   ┌────────────────────┐   ┌──────────────┐
+   │ insert ...   │──►│ 取回自增/触发器/函数 │──►│ 事务提交      │
+   └──────────────┘   └────────────────────┘   └──────────────┘
+                        ↑ getGeneratedKeys / 再发一条 select
+   → 每条 insert 必须单独执行才能拿回 ID，批量插入被打断
+```
+
+图解说明：
+
+- 判断一个策略能不能批量插入，只看一件事：**主键是在 `INSERT` 之前还是之后确定的**。
+- A 类策略可以在内存里攒一批 SQL 再一起 flush；B 类策略必须一条一条执行并立刻取回主键。
+- 这就是 `IDENTITY` 在大批量写入时明显慢于 `sequence` 的根本原因，与数据库性能无关。
 
 ---
 
@@ -310,6 +409,66 @@ GENERATORS.put("sequence-identity", SequenceIdentityGenerator.class);
 | `uuid.hex` | `UUIDHexGenerator` | 否 | 否 | 是 | 已废弃 |
 | `sequence-identity` | `SequenceIdentityGenerator` | 序列/自增 | **是** | 是 | 低 |
 | `native` | 按方言选择 | 视方言 | 视方言 | 是 | 高 |
+
+### 13 种策略的分类脑图（按「号从哪来」分）
+
+```mermaid
+mindmap
+  root((Hibernate 主键生成策略))
+    内存生成
+      uuid 字符串全局唯一
+      uuid.hex 已废弃
+      increment 集群不安全
+    数据库序列
+      sequence
+      seqhilo
+      sequence-identity
+    数据库自增列
+      identity
+      native 按方言自动选
+    辅助表
+      hilo 需额外表
+      TableGenerator JPA 标准
+    数据库函数
+      guid MySQL uuid / SQL Server newid
+    触发器
+      select
+    程序赋值
+      assigned
+    关联取值
+      foreign 共享主键
+```
+
+图解说明：
+
+- 分类维度只有一个：**ID 到底是谁算出来的**——内存、序列、自增列、辅助表、数据库函数、触发器，还是你的程序。
+- 越靠「数据库端」越依赖数据库特性（影响可移植性），越靠「内存端」越灵活但要自己考虑分布式唯一性。
+- 面试/选型时记住三档：**单库简单用 identity，批量写入用 sequence，分布式用 uuid 或外部发号器 + assigned**。
+
+### 选型决策树
+
+```mermaid
+flowchart TD
+    A[要选主键生成策略] --> B{需要分库分表<br/>或全局唯一?}
+    B -->|是| C{主键要有业务含义吗?}
+    C -->|是| C1[assigned + 雪花算法/发号器]
+    C -->|否| C2[uuid 或 uuid 主键]
+    B -->|否| D{数据库支持序列吗?<br/>Oracle / PostgreSQL / MySQL 8+}
+    D -->|支持| E{大批量写入?}
+    E -->|是| E1[sequence + 大 allocationSize]
+    E -->|否| E2[sequence 简单配置]
+    D -->|不支持| F{能接受禁用批量插入?}
+    F -->|可以| F1[identity]
+    F -->|不可以| F2[uuid 或 TABLE 策略]
+    C2 --> G[注意索引页分裂与存储成本]
+    E1 --> H[allocationSize 必须与<br/>数据库 INCREMENT BY 一致]
+```
+
+图解说明：
+
+- 先问「要不要全局唯一」，再问「数据库给不给序列」，最后才问「批量插入能不能妥协」——顺序不能反。
+- 分布式场景选 `uuid` 时要接受它的代价：随机分布导致 B+ 树页分裂、字符串索引更费空间。
+- 走 `sequence` 这条路时，**`allocationSize` 与数据库 `INCREMENT BY` 必须一致**，否则主键快速耗尽撞车。
 
 > **版本提示**：Hibernate 6.x 起 `@GenericGenerator` 被标记为 `@Deprecated`，部分策略（如 `hilo`、`seqhilo`、`sequence-identity`、`select`、`guid`）的可用性与行为也有调整。Hibernate 官方推荐迁移到 JPA 标准注解（`@GeneratedValue` + `@TableGenerator` / `@SequenceGenerator`）或自定义 `@IdGeneratorType`。**实际可用策略请以具体 Hibernate 版本的 `StandardIdentifierGeneratorFactory` 注册表为准。**
 
@@ -589,7 +748,109 @@ javax.persistence.GeneratedValue → jakarta.persistence.GeneratedValue
 
 ---
 
-## 六、小结
+## 六、补充：持久化上下文、缓存与事务（主键策略之外的 ORM 主线）
+
+主键生成只是 ORM 的一环。要真正理解「为什么 `persist()` 之后没写库」「为什么改个字段就自动 `update`」，需要补上持久化上下文（Persistence Context）这一课。
+
+### 6.1 实体在持久化上下文中的四种状态
+
+```mermaid
+stateDiagram-v2
+    [*] --> 瞬时态: new 对象
+    瞬时态 --> 托管态: persist / merge
+    托管态 --> 持久态: flush / 提交事务
+    托管态 --> 脱管态: detach / 事务结束 / clear
+    脱管态 --> 托管态: merge
+    脱管态 --> 瞬时态: remove 之后
+    托管态 --> 瞬时态: remove
+    持久态 --> [*]: 数据库中已落库
+```
+
+图解说明：
+
+- **瞬时态（Transient）**：只是普通 Java 对象，容器不认识它，也没有主键。
+- **托管态（Managed）**：进了持久化上下文，容器会**自动比对快照**，属性变了就在 flush 时生成 `UPDATE`——这就是「脏检查」。
+- **脱管态（Detached）**：主键还在但脱离了上下文，改它不会自动落库，必须 `merge()` 回来。
+- `persist` 只让对象进上下文，**真正的 SQL 通常在事务提交（flush）时才发**——这解释了「persist 之后立刻查库可能查不到」的困惑。
+
+### 6.2 一次 persist 到底产生了什么 SQL
+
+```mermaid
+sequenceDiagram
+    participant U as 业务代码
+    participant EM as EntityManager<br/>持久化上下文
+    participant ID as 主键生成器
+    participant DB as 数据库
+    U->>EM: persist(order)
+    EM->>ID: 取主键
+    alt 预取号（sequence / uuid / assigned）
+        ID->>DB: select nextval(...) 或内存计算
+        ID-->>EM: 返回 ID
+        EM->>EM: 登记快照，标记待插入
+    else 数据库回填（identity / guid）
+        EM->>DB: insert 立即执行
+        DB-->>EM: 返回自增 ID
+    end
+    Note over U,DB: 后续 setter 改动 → 脏检查标记
+    U->>EM: 事务提交 / flush
+    EM->>DB: 按 action queue 发 insert / update / delete
+    DB-->>U: 事务提交完成
+```
+
+图解说明：
+
+- 「持久化上下文」本质是一个**带快照的 Map**：key 是实体，value 是加载/保存时的属性快照，用来判断是否需要 `UPDATE`。
+- 预取号策略下 `persist()` 之后立刻就能拿到 ID（因为已经取过号了），回填类策略则必须等 `INSERT` 执行完。
+- 提交时的 SQL 顺序不是代码顺序，而是 Hibernate 按 action queue 排序（通常 insert → update → delete），以尽量满足外键约束。
+
+### 6.3 一级缓存、二级缓存与事务的关系
+
+```text
+查询链路（越靠左越快，越靠右越慢）
+
+  业务代码 getById(1)
+     │
+     ▼
+  ┌───────────────────────────┐
+  │ 一级缓存（持久化上下文）    │  作用域 = 当前 EntityManager / 事务
+  │  命中 → 直接返回，零 SQL     │  必然存在，同一事务内查两次只有一条 SQL
+  └───────────────────────────┘
+     │ 未命中
+     ▼
+  ┌───────────────────────────┐
+  │ 二级缓存（SessionFactory级）│  作用域 = 整个应用，需显式开启 + 配置缓存插件
+  │  命中 → 返回缓存副本         │  跨事务共享，存在脏读/失效风险
+  └───────────────────────────┘
+     │ 未命中
+     ▼
+  ┌───────────────────────────┐
+  │ 数据库                     │  发 select
+  └───────────────────────────┘
+
+事务边界与缓存的关系
+  事务开始 ──► 一级缓存生效 ──► 提交/回滚 ──► 一级缓存清空
+  回滚后：实体退回脱管态，缓存里的修改全部作废
+```
+
+图解说明：
+
+- **一级缓存必然存在**且与事务同生共死：这就是「同一事务内两次 `find` 同一条记录只发一条 SQL」的原因。
+- 二级缓存跨事务共享，必须显式配置缓存实现并处理失效策略，否则容易读到过期数据。
+- 缓存与主键策略的关系：主键一旦确定（预取号策略），实体就能在 `INSERT` 之前进入一级缓存；回填类策略则要等数据库返回。
+
+### 6.4 与主键策略相关的缓存/事务坑
+
+| 场景 | 现象 | 原因 |
+| --- | --- | --- |
+| `IDENTITY` + 批量 persist | 批量插入失效 | 每条 insert 必须立刻执行以取回主键 |
+| `increment` + 多实例 | 主键重复、唯一约束冲突 | 每个实例各自 `SELECT max(id)` 初始化内存计数器 |
+| `allocationSize` 与序列 `INCREMENT BY` 不一致 | 主键空洞、撞车 | Hibernate 以为一次取 N 个，数据库一次只加 1 |
+| `assigned` 忘记赋值 | `IdentifierGenerationException` | Hibernate 不负责生成，null 主键直接报错 |
+| 事务回滚后读取实体 | 读到的是内存对象而非库中数据 | 一级缓存里的对象在回滚后已脱管 |
+
+---
+
+## 七、小结
 
 - **两套注解**：`@GeneratedValue`（JPA 标准，4 个枚举：`TABLE` / `SEQUENCE` / `IDENTITY` / `AUTO`）+ `generator` 名称；`@GenericGenerator`（Hibernate 扩展，`name` / `strategy` / `parameters`）。二者通过 `generator` ↔ `name` 配对使用。
 - **13 种 Hibernate 策略**：`uuid`、`hilo`、`assigned`、`identity`、`select`、`sequence`、`seqhilo`、`increment`、`foreign`、`guid`、`uuid.hex`（废弃）、`sequence-identity`、`native`。

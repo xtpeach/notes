@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Netty<传输>
 
+> **一句话**：传输是「字节如何在网络上流动」的抽象；Netty 用同一套 `Channel` / `ChannelPipeline` / `ChannelHandler` API 覆盖 NIO、Epoll、OIO、Local、Embedded，迁移传输通常只改两行代码。
+
 ## 传输是什么
 
 流经网络的数据总是具有相同的类型：字节。这些字节是如何流动的主要取决于我们所说的网络传输——一个帮助我们抽象底层数据传输机制的概念。用户并不关心这些细节；他们只想确保他们的字节被可靠地发送和接收。
@@ -133,6 +135,28 @@ EventLoopGroup group = new NioEventLoopGroup();                  // ① OioEvent
 
 因为 Netty 为每种传输的实现都暴露了相同的 API，所以无论选用哪一种传输的实现，你的代码都仍然几乎不受影响。在所有的情况下，传输的实现都依赖于 `interface Channel`、`ChannelPipeline` 和 `ChannelHandler`。
 
+```mermaid
+flowchart TD
+    APP["业务代码<br/>ChannelHandler + ChannelPipeline"] --> API["统一抽象层<br/>Channel / EventLoop / ChannelFuture"]
+    API --> T1["NIO 传输<br/>java.nio + Selector"]
+    API --> T2["Epoll 传输<br/>JNI epoll（仅 Linux）"]
+    API --> T3["OIO 传输<br/>java.net 阻塞流"]
+    API --> T4["Local 传输<br/>JVM 内管道"]
+    API --> T5["Embedded 传输<br/>无真实网络，测试用"]
+    T1 --> K1["内核：select/poll/epoll"]
+    T2 --> K1
+    T3 --> K2["内核：阻塞 read/write + SO_TIMEOUT 切片"]
+    T4 --> K3["JVM 内存队列"]
+    T5 --> K4["直接调用"]
+```
+
+图解说明：
+
+- 上层业务代码只认 `Channel` / `Pipeline` / `Handler` 三个抽象，换传输时**一行 Handler 代码都不用改**。
+- NIO 与 Epoll 最终都落到内核的多路复用上，差别在于 NIO 要经过 JDK 的抽象层（为了跨平台做了妥协），Epoll 直接走 JNI 调用原生 `epoll()`。
+- OIO 底层是阻塞调用，Netty 靠 `SO_TIMEOUT` 把阻塞「切片」成看似异步的行为，本质仍是阻塞模型。
+- Local 与 Embedded 完全不碰网络：一个走 JVM 内注册表，一个直接在当前线程派发事件。
+
 ## 传输 API
 
 传输 API 的核心是 `interface Channel`，它被用于所有的 I/O 操作。Channel 类的层次结构如下：
@@ -216,6 +240,33 @@ for (int i = 0; i < 5; i++) {
 // 出站消息仍然会按 pipeline 顺序串行通过 Handler。
 ```
 
+`write` 与 `flush` 分离时，数据在 pipeline 上的旅程：
+
+```mermaid
+sequenceDiagram
+    participant U as 业务线程
+    participant E as EventLoop 线程
+    participant P as ChannelPipeline（出站 Handler）
+    participant B as ChannelOutboundBuffer
+    participant S as Socket
+    U->>E: channel.write(msg) 立即返回 ChannelFuture
+    Note over U: 不阻塞，可以继续做别的事
+    E->>P: 在 EventLoop 线程上把 msg 交给出站 Handler
+    P->>B: 编码后的字节进入出站缓冲区（尚未发出）
+    U->>E: channel.flush()
+    E->>B: 取出待发送数据
+    B->>S: 写入 Socket
+    S-->>E: 写完成 / 失败
+    E-->>U: 触发 ChannelFutureListener 回调
+    Note over B,S: 对端消费慢时缓冲区膨胀，<br/>isWritable() 变 false 触发背压
+```
+
+图解说明：
+
+- `write()` 只是「入队」，`flush()` 才真正触发系统调用——这就是批量写可以多次 `write()` 后一次 `flush()` 的原因。
+- 出站 Handler 的编码逻辑运行在 **EventLoop 线程**上，而不是调用 `write()` 的业务线程上，因此多线程并发写时消息顺序取决于它们进入 EventLoop 任务队列的先后。
+- `ChannelOutboundBuffer` 是背压的关键：它膨胀到高水位时 `channel.isWritable()` 返回 `false`，业务应暂停生产，否则可能 OOM。
+- `ChannelFuture` 在数据真正写完（或失败）后才完成，所以监听器里能拿到真实的发送结果。
 ## 内置的传输
 
 Netty 内置了一些可开箱即用的传输。因为并不是它们所有的传输都支持每一种协议，所以你必须选择一个和你的应用程序所用的协议相容的传输。
@@ -227,6 +278,32 @@ Netty 内置了一些可开箱即用的传输。因为并不是它们所有的�
 | OIO | `io.netty.channel.socket.oio` | 使用 `java.net` 包作为基础——使用阻塞流 |
 | Local | `io.netty.channel.local` | 可以在 VM 内部通过管道进行通信的本地传输 |
 | Embedded | `io.netty.channel.embedded` | Embedded 传输，允许使用 ChannelHandler 而又不需要一个真正的基于网络的传输。这在测试你的 ChannelHandler 实现时非常有用 |
+
+```mermaid
+flowchart TD
+    A["要选哪种传输?"] --> B{"跑在 Linux 上?"}
+    B -->|是| C{"能引入 native 依赖<br/>且追求高负载性能?"}
+    C -->|是| D["Epoll<br/>EpollEventLoopGroup + EpollSocketChannel"]
+    C -->|否| E["NIO"]
+    B -->|否| E["NIO<br/>NioEventLoopGroup + NioSocketChannel"]
+    E --> F{"只是做单元测试?"}
+    F -->|是| G["Embedded<br/>EmbeddedChannel"]
+    F -->|否| H{"同 JVM 内通信?"}
+    H -->|是| I["Local<br/>LocalServerChannel / LocalChannel"]
+    H -->|否| J{"是否在迁移阻塞式遗留代码?"}
+    J -->|是| K["OIO<br/>OioEventLoopGroup（仅过渡）"]
+    J -->|否| L["回到 NIO / Epoll"]
+    D --> M{"需要 UDP?"}
+    M -->|是| N["NioDatagramChannel / EpollDatagramChannel"]
+```
+
+图解说明：
+
+- 默认答案是 **NIO**：跨平台、无额外依赖，性能已经足够好。
+- 只有在「Linux + 高负载 + 愿意维护 native 依赖」三个条件同时满足时，Epoll 才值得换。
+- Local 传输只能用于同一个 JVM 内部，且客户端与服务端必须都用它；Embedded 根本不产生网络流量。
+- OIO 只有一个正当理由：遗留代码里有无法改造的阻塞调用，需要一个过渡期。
+- 需要 UDP 时，传输选择的是 `DatagramChannel` 系列，它没有「连接建立」阶段。
 
 ### NIO——非阻塞 I/O
 
@@ -240,6 +317,42 @@ NIO 提供了一个所有 I/O 操作的全异步的实现。它利用了自 NIO 
 - Channel 可用于写数据。
 
 选择器运行在一个检查状态变化并对其做出相应响应的线程上，在应用程序对状态的改变做出响应之后，选择器将会被重置，并将重复这个过程。
+
+这就是经典的 **Reactor 模型**——「一个事件循环 + 一堆注册的句柄」：
+
+```text
+单线程 Reactor（JDK NIO 原始用法）
+┌───────────────────────────────────────────────┐
+│  Reactor 线程                                  │
+│   while(true) {                                │
+│     selector.select()  ← 阻塞，直到有事件就绪    │
+│     for (key : selectedKeys) {                 │
+│        读就绪  → read()  → 业务处理 → write()    │
+│        写就绪  → 把缓冲区剩余数据写完             │
+│        接受就绪 → accept() → 注册新 Channel      │
+│     }                                          │
+│   }                                            │
+└───────────────────────────────────────────────┘
+        ▲            ▲             ▲
+        │            │             │
+   Channel A     Channel B     Channel C   …（数千个非阻塞连接）
+
+主从 Reactor（Netty 的 boss / worker）
+┌───────────────┐        ┌──────────────────────────────┐
+│ boss Reactor   │ accept │ worker Reactor 1（线程 1）    │
+│ 只处理         ├───────►│   负责一批 Channel 的读写      │
+│ OP_ACCEPT      │        └──────────────────────────────┘
+│                │        ┌──────────────────────────────┐
+│                ├───────►│ worker Reactor 2（线程 2）    │
+└───────────────┘        └──────────────────────────────┘
+```
+
+图解说明：
+
+- 单线程 Reactor 的所有事情（accept、读写、业务）都在一个线程上，任何一个耗时操作都会拖垮全部连接。
+- Netty 把「accept」单独拆给 `bossGroup`，把「读写 + 业务」交给 `workerGroup`，也就是主从 Reactor——这是它并发能力的主要来源。
+- 每个 worker Reactor 线程内部仍然是单线程串行的，所以绑定到它的 Channel 之间**不需要加锁**。
+- 若业务逻辑很重，正确做法不是把 worker 线程数调大，而是再挂一层独立的业务线程池（`EventExecutorGroup`）。
 
 `class java.nio.channels.SelectionKey` 定义的位模式，一组应用程序正在请求通知的状态变化集：
 
@@ -275,6 +388,28 @@ ctx.writeAndFlush(new DefaultFileRegion(raf.getChannel(), 0, file.length()))
    .addListener(ChannelFutureListener.CLOSE);
 ```
 
+两种路径的内存拷贝次数对比：
+
+```text
+普通发送（read 文件 → 用户空间 → write 套接字）
+  [文件系统缓存] ──copy──► [堆内 byte[]] ──copy──► [内核 Socket 缓冲区] ──► 网卡
+                              ▲
+                        数据进了用户空间，业务可以随便改
+
+零拷贝（DefaultFileRegion / transferTo / sendfile）
+  [文件系统缓存] ──────────────────────► [内核 Socket 缓冲区] ──► 网卡
+                        ▲
+              完全不经过用户空间，所以：
+              · 省掉 2 次拷贝与多次上下文切换
+              · 但业务层无法在发送前做任何加工（不能加密、不能压缩、不能改内容）
+```
+
+图解说明：
+
+- 零拷贝的「零」指的是**数据不进入用户空间**，而不是真的一个字节都不拷贝——内核内部的拷贝通常还在。
+- 因为数据不进用户空间，发送前无法加工，所以对已加密/已压缩的文件系统不可用；反过来传输一个本身已加密的文件没问题。
+- 只有 NIO 与 Epoll 传输支持这一特性，OIO 不支持。
+- 代价是 API 只能传「文件的一段」而不是任意 `ByteBuf`，因此它是 FTP/HTTP 大文件场景的专用优化。
 ### Epoll——用于 Linux 的本地非阻塞传输
 
 正如我们之前所说的，Netty 的 NIO 传输基于 Java 提供的异步/非阻塞网络编程的通用抽象。虽然这保证了 Netty 的非阻塞 API 可以在任何平台上使用，但它也包含了相应的限制，因为 JDK 为了在所有系统上提供相同的功能，必须做出妥协。
@@ -302,6 +437,34 @@ Netty 的 OIO 传输实现代表了一种折中：它可以通过常规的传输
 在 `java.net` API 中，你通常会有一个用来接受到达正在监听的 `ServerSocket` 的新连接的线程。会创建一个新的和远程节点进行交互的套接字，并且会分配一个新的用于处理相应通信流量的线程。这是必需的，因为某个指定套接字上的任何 I/O 操作在任意的时间点上都可能会阻塞。使用单个线程来处理多个套接字，很容易导致一个套接字上的阻塞操作也捆绑了所有其他的套接字。
 
 Netty 利用了 `SO_TIMEOUT` 这个 Socket 标志，它指定了等待一个 I/O 操作完成的最大毫秒数。如果操作在指定的时间间隔内没有完成，则将会抛出一个 `SocketTimeoutException`。Netty 将捕获这个异常并继续处理循环。在 EventLoop 下一次运行时，它将再次尝试。这实际上也是类似于 Netty 这样的异步框架能够支持 OIO 的唯一方式。
+
+```text
+OIO 的「伪异步」是怎么做出来的
+┌──────────────────────────────────────────────────────────┐
+│ EventLoop 线程                                            │
+│   for (socket : 本轮要处理的连接) {                         │
+│      try {                                                 │
+│          socket.read()   ← 阻塞，最多等 SO_TIMEOUT 毫秒     │
+│          读到了 → 处理 → write()                            │
+│      } catch (SocketTimeoutException e) {                  │
+│          没读到 → 什么都不做，下一轮再来                      │
+│      }                                                     │
+│   }                                                        │
+└──────────────────────────────────────────────────────────┘
+      ▲                     ▲
+   Socket A              Socket B   ← 同一线程里轮询
+
+对比 NIO：
+   线程不阻塞在任何单个 socket 上，select() 一次性返回
+   「哪些已经就绪」，然后只处理就绪的那些。
+```
+
+图解说明：
+
+- OIO 的关键在于**把一个长阻塞切成很多个短阻塞**，每次超时后线程有机会去看别的连接。
+- 但它的轮询是「挨个问」，连接数多了之后大量时间浪费在等待超时上，伸缩性远不如 NIO/Epoll。
+- 语义上 OIO 仍然可能在一个 `read()` 上真的卡满 `SO_TIMEOUT` 毫秒，这段时间该线程上的其他连接完全无法处理。
+- 所以 OIO 只适合作为「遗留代码过渡期」的方案，长期还是应该迁移到 NIO 或 Epoll。
 
 ### 用于 JVM 内部通信的 Local 传输
 

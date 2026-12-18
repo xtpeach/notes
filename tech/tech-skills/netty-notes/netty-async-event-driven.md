@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Netty<异步和事件驱动>
 
+> **一句话**：异步 + 事件驱动 = 「操作立即返回，完成时再通知你」+「用少量线程监听大量连接上的事件」，两者结合才让 Netty 能以任意顺序响应任意时刻产生的事件。
+
 ## 背景：Java 网络编程的演进
 
 早期的网络编程开发人员，需要花费大量的时间去学习复杂的 C 语言套接字库，去处理它们在不同操作系统上出现的古怪问题。虽然最早的 Java（1995——2002）引入了足够多的面向对象 façade（门面）来隐藏一些棘手的细节问题，但是创建一个复杂的客户端/服务器协议仍然需要大量的样板代码（以及相当多的底层研究才能使它整个流畅地运行起来）。
@@ -55,6 +57,29 @@ while ((request = in.readLine()) != null) {          // ③ 阻塞，直到读�
 ```
 
 让我们考虑一下这种方案的影响。第一，在任何时候都可能有大量的线程处于休眠状态，只是等待输入或者输出数据就绪，这可能算是一种资源浪费。第二，需要为每个线程的调用栈都分配内存，其默认值大小区间为 64KB 到 1MB，具体取决于操作系统。第三，即使 Java 虚拟机（JVM）在物理上可以支持非常大数量的线程，但是远在到达该极限之前，上下文切换所带来的开销就会带来麻烦，例如，在达到 10000 个连接的时候。
+
+```mermaid
+flowchart LR
+    subgraph BIO["阻塞 I/O：一连接一线程"]
+        A1["ServerSocket.accept()"] --> A2["Thread-1<br/>read() 阻塞等待"]
+        A1 --> A3["Thread-2<br/>read() 阻塞等待"]
+        A1 --> A4["Thread-N<br/>read() 阻塞等待"]
+    end
+    subgraph NIO["非阻塞 I/O：一个线程管多个连接"]
+        B1["Selector.select()"] --> B2["就绪集合"]
+        B2 --> B3["Thread-1 依次处理<br/>就绪的 Channel"]
+        B4["Channel 1..N<br/>全部注册在同一个 Selector"] --> B1
+    end
+    BIO -.->|线程数 = 连接数<br/>大量线程空转休眠| C["内存 + 上下文切换开销"]
+    NIO -.->|线程数 ≪ 连接数<br/>只处理就绪者| D["资源利用率高，可支撑十万级连接"]
+```
+
+图解说明：
+
+- 左边 BIO 的每个线程绝大部分时间停在 `read()` 上「等数据」，既占内存（每线程调用栈）又不干活。
+- 右边 NIO 的线程只在 `select()` 返回就绪集合后被唤醒，只对**已经就绪**的 Channel 做读写。
+- 线程数与连接数解耦，是 NIO 能支撑十万级连接的根本原因，而不是「NIO 的 read 更快」。
+- 代价是编程模型变复杂：必须写成状态机 + 回调，这就是 Netty 帮你封装的部分。
 
 虽然这种并发方案对于支撑中小数量的客户端来说还算可以接收，但是为了支撑 100000 或者更多的并发连接所需要的资源使得它很不理想。幸运的是，还有一种方案。
 
@@ -170,6 +195,48 @@ Netty 拥有一个充满活力并且不断壮大的用户社区，其中不乏�
 
 这些构建块代表了不同类型的构造：资源、逻辑以及通知。你的应用程序将使用它们来访问网络以及流经网络的数据。
 
+```mermaid
+mindmap
+  root((Netty 核心组件))
+    资源
+      Channel
+        NioSocketChannel
+        NioServerSocketChannel
+        EpollSocketChannel
+        EmbeddedChannel
+      ByteBuf
+        堆内 / 堆外
+        引用计数与池化
+    通知
+      回调
+        ChannelHandler 回调方法
+      Future
+        ChannelFuture
+        ChannelPromise
+        ChannelFutureListener
+    逻辑
+      ChannelHandler
+        入站 Inbound
+        出站 Outbound
+      ChannelPipeline
+        入站：头 → 尾
+        出站：尾 → 头
+    线程模型
+      EventLoop
+        单线程
+        任务队列
+      EventLoopGroup
+        bossGroup 接受连接
+        workerGroup 读写业务
+```
+
+图解说明：
+
+- 四个组件分别回答四个问题：**连接是什么**（Channel）、**谁来处理**（ChannelHandler + Pipeline）、**什么时候好了**（回调 / Future）、**在哪个线程上跑**（EventLoop）。
+- 「通知」这一支有两条互补路径：回调是「框架主动调你的方法」，Future 是「你拿到一个句柄，等它完成后被通知」。
+- Pipeline 是唯一把「逻辑」组织起来的东西，它决定事件的先后顺序。
+- `ByteBuf` 虽不在原文的四要素里，但它是数据的载体，生命周期由引用计数管理，和「通知」机制一起构成了 Netty 的内存模型。
+
 对于每个组件来说，我们都将提供一个基本的定义，并且在适当的情况下，还会提供一个简单的示例代码来说明它的用法。
 
 ### Channel
@@ -251,6 +318,32 @@ future.addListener(new ChannelFutureListener() {
 
 如果你把 `ChannelFutureListener` 看作是回调的一个更加精细的版本，那么你是对的。事实上，回调和 Future 是相互补充的机制；它们相互结合，构成了 Netty 本身的关键构建块之一。
 
+`ChannelFuture` / `ChannelPromise` 的生命周期是一个典型的状态机：
+
+```mermaid
+stateDiagram-v2
+    [*] --> 未完成: 发起异步操作（connect / write / bind）
+    未完成 --> 未完成: addListener() 追加监听器（可多次）
+    未完成 --> 未完成: await() / sync() 阻塞等待
+    未完成 --> 成功: setSuccess() / 操作正常完成
+    未完成 --> 失败: setFailure(cause) / 抛出异常
+    成功 --> [*]: 依次回调所有监听器 operationComplete()
+    失败 --> [*]: 回调监听器，可用 cause() 取异常
+    note right of 未完成
+        未完成状态下：
+        · isDone() = false
+        · sync() 会阻塞当前线程
+        · 在 EventLoop 线程里 sync() 可能死锁
+    end note
+```
+
+图解说明：
+
+- 一个 `ChannelFuture` 只有三种终局：成功、失败、被取消；未完成态可以反复追加监听器。
+- 监听器**只会被调用一次**，因此在回调里判断 `isSuccess()` 是标准写法。
+- `ChannelPromise` 是可写版本，Handler 内部用它回填结果（`setSuccess()` / `setFailure()`），普通业务代码只读 `ChannelFuture`。
+- `sync()` / `await()` 是阻塞的，只应在引导阶段使用；在 Handler 回调里对未完成的 future 调用 `sync()` 极易死锁，因为完成它的正是当前线程。
+
 ### 事件和 ChannelHandler
 
 Netty 使用不同的事件来通知我们状态的改变或者是操作的状态。这使得我们能够基于已经发生的事件来触发适当的动作。这些动作可能是：
@@ -294,6 +387,39 @@ Netty 是一个网络编程框架，所以事件是按照它们与入站或出�
 
 Netty 的 `ChannelHandler` 为处理器提供了基本的抽象，我们会在适当的时候对 `ChannelHandler` 进行更多的说明，但是目前你可以认为每个 `ChannelHandler` 的实例都类似于一种为了响应特定事件而被执行的回调。
 
+一条入站消息在 pipeline 上的完整事件传播时序：
+
+```mermaid
+sequenceDiagram
+    participant S as Socket / Selector
+    participant EL as EventLoop 线程
+    participant H1 as Decoder
+    participant H2 as 业务 Handler
+    participant H3 as 后续 Handler
+    S->>EL: select() 返回「读就绪」
+    EL->>H1: fireChannelRead(ByteBuf)
+    H1->>H1: 解码：字节 → POJO
+    H1->>H2: fireChannelRead(POJO)
+    H2->>H2: 业务逻辑处理
+    alt 需要向下游继续传递
+        H2->>H3: fireChannelRead(POJO)
+        H3-->>H2: 处理完毕
+    else 业务就地消费
+        H2->>H2: 释放消息引用（或交给 SimpleChannelInboundHandler 自动释放）
+    end
+    EL->>H1: fireChannelReadComplete()
+    H1->>H2: fireChannelReadComplete()
+    H2->>EL: 可在此统一 flush()
+    Note over EL,H3: 全程在同一个 EventLoop 线程上串行执行
+```
+
+图解说明：
+
+- 传播的每一步都靠 Handler **显式调用** `ctx.fireXxx(...)`（或 `super.xxx(ctx)`）完成，忘了调用事件就此中断。
+- `channelReadComplete` 表示「本轮批量读取结束」，是统一 `flush()` 的最佳时机，能减少系统调用次数。
+- 整条链在同一个 `EventLoop` 线程上串行执行，所以链上的 Handler 之间共享状态不需要加锁。
+- 某个 Handler 抛异常时，事件会转成 `exceptionCaught` 沿链继续传播，因此链上最好有兜底实现。
+
 Netty 提供了大量预定义的可以开箱即用的 `ChannelHandler` 实现，包括用于各种协议（如 HTTP 和 SSL/TLS）的 `ChannelHandler`。在内部，`ChannelHandler` 自己也使用了事件和 Future，使得它们也成为了你的应用程序将使用的相同抽象的消费者。
 
 ### 1. Future、回调和 ChannelHandler
@@ -311,6 +437,38 @@ Netty 通过触发事件将 Selector 从应用程序中抽象出来，消除了�
 - 安排进一步的动作。
 
 `EventLoop` 本身只由一个线程驱动，其处理了一个 Channel 的所有 I/O 事件，并且在该 `EventLoop` 的整个生命周期内都不会改变。这个简单而强大的设计消除了你可能有的在 `ChannelHandler` 实现中需要进行同步的任何顾虑，因此，你可以专注于提供正确的逻辑，用来在有感兴趣的数据要处理的时候执行。如同我们在详细探讨 Netty 的线程模型时将会看到的，该 API 是简单而紧凑的。
+
+从网卡到一个字节被业务代码处理，中间经过的全部环节：
+
+```text
+  网卡
+   │  ① 内核协议栈收到数据，放入 Socket 接收缓冲区
+   ▼
+  Selector / epoll
+   │  ② 事件通知：某个 fd 读就绪（Netty 把它封装成 EventLoop 的一轮循环）
+   ▼
+  EventLoop 线程
+   │  ③ 从 Socket 读出字节到 ByteBuf（堆外内存，池化分配）
+   ▼
+  ChannelPipeline
+   │  ④ fireChannelRead(buf)：入站方向，头 → 尾
+   ├──► Decoder       字节 → POJO（同时解决粘包/拆包）
+   ├──► Aggregator    半包 → 完整消息
+   └──► BusinessHandler   业务逻辑（你的代码在这里）
+          │
+          │ ⑤ ctx.writeAndFlush(resp)：出站方向，尾 → 头
+          ▼
+        Encoder       POJO → 字节
+          ▼
+        Head → Socket 发送缓冲区 → 网卡
+```
+
+图解说明：
+
+- 第 ① 步在操作系统内核里完成，应用层完全无感知；第 ② 步是「什么时候有活干」的通知机制。
+- 第 ③～⑤ 步全部发生在**同一个 EventLoop 线程**上，串行、不需要锁，这也是 `ByteBuf` 能安全传递的前提。
+- 第 ④ 步的「头 → 尾」与第 ⑤ 步的「尾 → 头」方向相反，是 pipeline 最容易记混的地方。
+- 业务 Handler 是唯一「只关心业务」的一层，其余各层都是 Netty 提供的可复用组件。
 
 一个最小的 `EventLoopGroup` 使用示意：
 

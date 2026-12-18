@@ -9,6 +9,8 @@ source: OneNote 本地全文索引导出
 
 class文件中的各组成字段简单说明
 
+> **一句话**：class 文件就是「一个魔数 + 一个版本门禁 + 一张常量池 + 几个索引 + 三张成员表 + 一张可扩展属性表」的紧凑二进制结构，读懂它就等于读懂了 `javap -v` 的全部输出。
+
 ## 一、背景：为什么需要理解 class 文件格式
 
 Java 之所以能够实现「一次编写，到处运行」（Write Once, Run Anywhere），核心在于它把源代码编译成了一种与平台无关的中间格式——字节码（bytecode）。javac 编译器把 `.java` 源文件编译成 `.class` 文件，JVM 再把 `.class` 文件解释执行或即时编译成本地机器码。
@@ -52,6 +54,58 @@ ClassFile {
 1. `constant_pool_count` 的值是「常量池条目数 + 1」，真正的条目数是 `constant_pool_count - 1`。这是历史遗留设计：索引 0 被保留为「不指向任何常量」的哨兵值，方便表示 `this_class` 等字段为空的情况。
 2. `interfaces`、`fields`、`methods`、`attributes` 都是「计数 + 数组」的形式，前一个 u2 指明个数。
 3. 常量池是唯一一个条目长度**不固定**的结构，所以它的每个条目都自带一个 tag 字节指明类型。
+
+```text
+class 文件的物理排布（从偏移 0 开始，大端序，无对齐填充）
+
+ 偏移  长度   字段                        说明
+ ──────────────────────────────────────────────────────────────
+  0     4    magic                       0xCAFEBABE，文件格式识别
+  4     2    minor_version               次版本号（在前）
+  6     2    major_version               主版本号（在后），52 = JDK 8
+  8     2    constant_pool_count         常量池条目数 + 1
+ 10     *    constant_pool[...]          条目长度不固定，靠 tag 自描述
+  *     2    access_flags                位掩码，public/final/interface/abstract...
+  *     2    this_class                  → CONSTANT_Class
+  *     2    super_class                 → CONSTANT_Class（Object 为 0）
+  *     2    interfaces_count            直接实现的接口个数
+  *     *    interfaces[...]             每个 u2 → CONSTANT_Class
+  *     2    fields_count                本类声明的字段数
+  *     *    fields[...]                 field_info：标志 + name_index + descriptor_index + 属性
+  *     2    methods_count               本类声明的方法数
+  *     *    methods[...]                method_info：结构同 field_info，Code 属性在属性里
+  *     2    attributes_count            类级属性个数
+  *     *    attributes[...]             SourceFile / InnerClasses / BootstrapMethods / Signature...
+ ──────────────────────────────────────────────────────────────
+  长度不固定的只有三处：常量池、四个「计数 + 数组」、以及每张表里的属性
+```
+
+图解说明：
+
+- 除常量池与属性外，其余字段**长度都是编译期固定的**，所以解析器可以按偏移顺序一路读下去。
+- 「计数 + 数组」这个模式出现四次（interfaces / fields / methods / attributes），是 class 格式最主要的结构套路。
+- 字段表与方法表**只包含本类声明的成员**，继承来的要靠 `super_class` 一层层往上找。
+
+```mermaid
+flowchart TD
+    A["读取 class 文件字节流"] --> B{"magic == 0xCAFEBABE ?"}
+    B -->|否| C["ClassFormatError<br/>Incompatible magic value"]
+    B -->|是| D{"major_version <= 当前 JVM 支持的最高版本 ?"}
+    D -->|否| E["UnsupportedClassVersionError"]
+    D -->|是| F["解析 constant_pool_count<br/>与 constant_pool 条目"]
+    F --> G["解析 access_flags / this_class / super_class / interfaces"]
+    G --> H["解析 fields 表"]
+    H --> I["解析 methods 表<br/>取出 Code 属性里的字节码"]
+    I --> J["解析 attributes 表<br/>未知属性静默忽略"]
+    J --> K["进入类加载：验证 → 准备 → 解析 → 初始化"]
+    F -.->|"Long / Double 占两个槽位<br/>遍历必须跳过一个索引"| F
+```
+
+图解说明：
+
+- 前两道关卡（魔数、版本）都是**格式门禁**，通过之后才轮到常量池与成员表的语义解析。
+- 常量池遍历时最容易错的就是 `CONSTANT_Long` / `CONSTANT_Double` 占双槽——漏跳一个索引，后面全部错位。
+- 属性表「未知属性静默忽略」这条规则，正是 Java 能在不破坏二进制兼容的前提下持续演进的根本原因。
 
 ## 三、逐字段详解
 
@@ -160,6 +214,57 @@ cp_info {
 - **`CONSTANT_Long` 和 `CONSTANT_Double` 占两个常量池槽位。** 因为它们是 8 字节（u8），而其它常量最多 4 字节。为了保证索引能对齐到槽位，规范规定这两种常量占 2 个索引位，其后的索引要跳过 1 个。理解了这一点，才能理解为什么 `constant_pool_count` 与实际条目数不总是简单地差 1。这是排查「常量池索引错位」的经典坑。
 - `CONSTANT_Utf8` 的长度是 u2，因此单个字符串最长 65535 字节（按字节计，不是按字符计）。所以 Java 的标识符、字符串字面量、`Signature` 属性长度都受此限制，标识符超长会编译报错 `identifier too long`，方法签名超长会报 `code too large` 一类的错误。
 - 常量池的「引用链」结构：`CONSTANT_Methodref` → `CONSTANT_Class`（类名，指向 `CONSTANT_Utf8`）+ `CONSTANT_NameAndType`（方法名 + 描述符，两者都指向 `CONSTANT_Utf8`）。也就是说**方法引用本身不含任何内存地址**，只有名字和签名，这就是「符号引用」的字面含义。
+
+```mermaid
+flowchart LR
+    M["#25 CONSTANT_Methodref<br/>tag=10"] --> C["#26 CONSTANT_Class<br/>tag=7"]
+    M --> NT["#27 CONSTANT_NameAndType<br/>tag=12"]
+    C --> U1["#28 CONSTANT_Utf8<br/>com/demo/Helper"]
+    NT --> U2["#29 CONSTANT_Utf8<br/>doWork"]
+    NT --> U3["#30 CONSTANT_Utf8<br/>()V"]
+    U1 -.->|"解析阶段"| D1["类元数据地址"]
+    U2 -.->|"解析阶段"| D2["方法表项 / vtable 槽位"]
+    U3 -.->|"解析阶段"| D2
+    M -.->|"符号引用 → 直接引用"| D2
+```
+
+图解说明：
+
+- 整条链上**一个内存地址都没有**，全是名字与描述符——这就是「符号引用」与平台无关、可以写死在 class 文件里的原因。
+- 真正的地址要到**解析阶段**才填上，而且解析是惰性的：第一次执行到该调用点才解析，结果会缓存进常量池条目。
+- `CONSTANT_Utf8` 是这条链的叶子节点，所有名字最终都落在它身上，所以它也是常量池里数量最多的条目。
+
+```text
+常量池条目结构（每个条目都是 cp_info）
+
+  ┌─────┬──────────────────────────────┐
+  │ tag │ info[]（长度随 tag 变化）      │
+  │ u1  │                              │
+  └─────┴──────────────────────────────┘
+   1  Utf8          u2 length + bytes[]
+   3  Integer       u4
+   4  Float         u4
+   5  Long          u8   ← 占两个常量池槽位
+   6  Double        u8   ← 占两个常量池槽位
+   7  Class         u2 name_index
+   8  String        u2 string_index
+   9  Fieldref      u2 class_index + u2 name_and_type_index
+  10  Methodref     u2 class_index + u2 name_and_type_index
+  11  InterfaceMethodref  同上
+  12  NameAndType   u2 name_index + u2 descriptor_index
+  15  MethodHandle  u1 reference_kind + u2 reference_index
+  16  MethodType    u2 descriptor_index
+  17  Dynamic       u2 bootstrap_method_attr_index + u2 name_and_type_index
+  18  InvokeDynamic 同上
+  19  Module        u2 name_index
+  20  Package       u2 name_index
+```
+
+图解说明：
+
+- tag 是**自描述**的关键：解析器读到 1 字节 tag 才知道后面该读多长，因此常量池不能按固定步长遍历。
+- `Long` 与 `Double` 占两个槽位，意味着 `constant_pool_count` 与「条目个数」之间还差一个由它们引入的偏移量。
+- `15/16/17/18` 这几个 tag 是 Java 7 之后才有的（`Dynamic` 是 JDK 11），老版本 class 文件里不会出现——这也是版本号与 tag 合法性检查要放在一起做的原因。
 
 #### 3.2 描述符（Descriptor）速查
 
@@ -358,6 +463,40 @@ class 级常见属性：
 | `Deprecated` | 已废弃标记 |
 | `Synthetic` | 编译器生成 |
 | `Module` / `ModulePackages` / `ModuleMainClass` | module-info.class 的模块描述（JDK 9+） |
+
+```mermaid
+mindmap
+  root((属性表 attributes))
+    类级
+      SourceFile 源文件名
+      InnerClasses 内部类关系
+      EnclosingMethod 匿名类所在方法
+      BootstrapMethods invokedynamic 引导方法
+      Signature 泛型签名
+      RuntimeVisibleAnnotations 注解
+      Module / ModulePackages 模块描述
+    字段级
+      ConstantValue 编译期常量值
+      Signature 泛型签名
+      Synthetic 编译器生成
+      Deprecated 废弃标记
+    方法级
+      Code 字节码 + max_stack / max_locals
+      Exceptions 声明的受检异常
+      LineNumberTable 字节码与源码行号映射
+      LocalVariableTable 局部变量名与槽位
+      StackMapTable 类型验证帧
+      MethodParameters 参数名
+    扩展性
+      未识别属性静默忽略
+      二进制向后兼容的关键
+```
+
+图解说明：
+
+- 属性表是 class 格式中**扩展性最强的部分**：规范定义标准属性，但实现可以自定义，未识别的属性会被静默忽略。
+- 调试体验几乎全靠属性：`LineNumberTable` 决定异常栈能不能打印行号，`LocalVariableTable` 决定调试器能不能看到变量名。
+- `Code` 属性只挂在方法上，`abstract` / `native` 方法没有它——因为它们根本没有方法体。
 
 ## 四、典型示例：手工解析一个 class 文件
 

@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Nginx<HTTPS>
 
+> **一句话**：HTTPS = HTTP over TLS，靠「证书验证身份 + 非对称加密协商密钥 + 对称加密承载数据」三件事解决窃听、篡改、冒充；Nginx 是最常见的 TLS 终结点。
+
 Nginx<HTTPS>
 
 http://www.nginx.cn/doc/
@@ -61,6 +63,60 @@ HTTPS 其实是有两部分组成：HTTP + SSL / TLS，也就是在 HTTP 上又�
 
 因此更精确的一句话总结是：**非对称加密负责「验证身份 + 安全协商密钥」，对称加密负责「高效承载数据」**。这也是为什么握手阶段会有明显的额外往返（TLS 1.2 需要 2 个 RTT，TLS 1.3 优化到 1 个 RTT），而握手完成后的传输开销很小。
 
+```mermaid
+sequenceDiagram
+    participant C as 客户端（浏览器）
+    participant S as Nginx（TLS 终结点）
+    Note over C,S: ① TCP 三次握手（1 个 RTT，不属于 TLS）
+    C->>S: ClientHello<br/>版本 / 密码套件列表 / client_random / SNI
+    S->>S: 按 SNI 选 server 块与证书
+    S-->>C: ServerHello（选定版本与套件 / server_random）
+    S-->>C: Certificate（服务器证书 + 中间 CA 链）
+    C->>C: ② 校验证书链：签名 → 根 CA<br/>核对域名（CN/SAN）、有效期、吊销状态
+    alt 校验失败
+        C-->>S: 报警告 / 直接断开
+        Note over C: 浏览器显示「不安全连接」
+    else 校验通过
+        C->>S: ClientKeyExchange（用服务器公钥加密的 pre-master secret）
+        Note over C,S: 双方用 client_random + server_random + pre-master<br/>派生同一份对称会话密钥
+        C->>S: ChangeCipherSpec + Finished
+        S-->>C: ChangeCipherSpec + Finished
+        Note over C,S: ③ 之后全部走对称加密（AES 等），开销很小
+        C->>S: HTTP 请求（加密）
+        S-->>C: HTTP 响应（加密）
+    end
+```
+
+图解说明：
+
+- 整个握手里**最贵的是证书校验与私钥运算**（RSA 私钥解密、签名验证），这也是 TLS 消耗 CPU 的来源。
+- 非对称加密只在握手阶段出现一次，用来「验证身份 + 协商密钥」；业务数据一律走对称加密，所以传输阶段开销很小。
+- SNI 让服务器在 ClientHello 阶段就知道客户端要哪个域名，从而在同一个 IP 上选对证书。
+- 证书链校验失败会直接中断握手，浏览器报错；常见原因是自签名、缺中间 CA、域名不匹配、证书过期、系统时间不准。
+
+```text
+握手往返次数与「首次访问延迟」
+
+  明文 HTTP：
+    [TCP 1 RTT] ──▶ [HTTP 请求/响应]                = 1 RTT 即可拿到数据
+
+  HTTPS（TLS 1.2，完整握手）：
+    [TCP 1 RTT] ──▶ [TLS 2 RTT] ──▶ [HTTP 请求/响应]  = 3 RTT 才拿到数据
+
+  HTTPS（TLS 1.3）：
+    [TCP 1 RTT] ──▶ [TLS 1 RTT] ──▶ [HTTP 请求/响应]  = 2 RTT
+
+  HTTPS + 会话复用（ssl_session_cache 命中）：
+    [TCP 1 RTT] ──▶ [简化握手 1 RTT] ──▶ [HTTP]       = 2 RTT，省掉证书传输与校验
+```
+
+图解说明：
+
+- 握手多出来的 RTT 就是「HTTPS 比 HTTP 慢」的直觉来源，但只发生在**建立连接的阶段**。
+- TLS 1.3 把完整握手压到 1 个 RTT，是优先启用它的主要理由之一。
+- `ssl_session_cache` + `ssl_session_timeout` 让老客户端跳过完整握手，对高并发站点收益明显。
+- 真正影响体验的往往不是 RTT 次数，而是握手期间的 CPU 开销与证书体积（证书链越长，传输越多）。
+
 ### 4. 证书体系与信任链
 
 证书链通常是这样的三层结构：
@@ -78,6 +134,60 @@ HTTPS 其实是有两部分组成：HTTP + SSL / TLS，也就是在 HTTP 上又�
 - **DV（Domain Validation，域名验证）**：只验证域名控制权，签发快，免费证书多属此类。
 - **OV（Organization Validation，组织验证）**：额外验证组织真实身份。
 - **EV（Extended Validation，扩展验证）**：验证最严格，历史上浏览器会显示绿色地址栏，现在已基本不再有视觉差异。
+
+```text
+证书链的验证方向（客户端视角）
+
+  操作系统/浏览器内置信任库
+      └── 根 CA 证书（自签名，公钥公开分发）
+             │  用根 CA 公钥验证中间 CA 证书上的签名
+             ▼
+          中间 CA 证书
+             │  用中间 CA 公钥验证服务器证书上的签名
+             ▼
+          服务器证书  —— 里面装着：域名(CN/SAN) + 服务器公钥 + 有效期
+             │
+             ▼
+   客户端再用这张证书里的【公钥】加密 pre-master secret 发给服务器
+   服务器用【私钥】解密 —— 私钥永远不离开服务器
+
+  ⚠ 信任的根不是「证书本身」，而是「从根 CA 一路签下来的签名链」
+```
+
+图解说明：
+
+- 证书本身不「可信」，可信的是「签名链能一路验到内置根 CA」；这就是自签名证书浏览器不认的原因。
+- 服务器在握手时下发的通常是「服务器证书 + 中间 CA」，根 CA 一般不下发（客户端本地已有）。
+- 因此 Nginx 的 `ssl_certificate` 指向的应该是**合并后的 fullchain**；只放服务器证书会让部分客户端报 `unable to get local issuer certificate`。
+- 校验除了签名还看三件事：域名是否匹配（现代浏览器主要看 SAN）、是否在有效期内、是否被吊销。
+
+```text
+证书、私钥、配置三者必须对齐
+
+  server_name www.daj.com
+        │  必须与证书里的域名一致
+        ▼
+  ssl_certificate     ssl/server.crt   ← 证书链（含中间 CA），发给客户端
+  ssl_certificate_key ssl/server.key   ← 私钥，与证书成对，只留在服务器
+        │
+        ├─ 权限：chmod 600，属主设为运行 Nginx 的用户
+        ├─ 不能带口令（否则启动/reload 要人工输入）
+        └─ 不进版本库、不进日志
+
+  常见错配：
+    证书域名 ≠ server_name        → 浏览器报域名不匹配
+    私钥与证书不是一对            → 启动报 key mismatch
+    证书链缺中间 CA               → 部分客户端报 unable to get local issuer
+    证书过期                      → 全站 HTTPS 直接失效
+```
+
+图解说明：
+
+- 域名一致性是硬要求：证书绑定的是域名，不是 IP 也不是端口，换域名必须重签。
+- 私钥去掉口令是为了让 systemd 能自动拉起与 reload，代价是文件本身不再有口令保护，只能靠文件权限兜底。
+- `ssl_certificate` / `ssl_certificate_key` 的路径相对 **prefix** 解析（不是相对配置文件目录），写相对路径时最容易踩坑。
+- 证书续期必须自动化（ACME 客户端 + reload 钩子），手动续期迟早会忘。
+
 
 ---
 
@@ -210,7 +320,37 @@ openssl req -x509 -nodes -newkey rsa:2048 \
 - 使用 ACME 协议的免费证书服务（如 Let's Encrypt），配合 `certbot`、`acme.sh` 等客户端自动签发和续期，通常还能自动改写 Nginx 配置；
 - 企业内网自建 CA，把根证书分发到员工设备的信任库中。
 
-无论哪种方式，最终你都会得到两个文件：**证书链文件**（服务器证书 + 中间 CA，常见后缀 `.crt`/`.pem`/`.fullchain.pem`）与**私钥文件**（`.key`）。这两个文件的权限务必收紧：
+```mermaid
+flowchart TD
+    A[需要证书] --> B{用途?}
+    B -->|本地开发 / 内网测试| C[自签名证书]
+    B -->|公网生产站点| D[受信任 CA 签发]
+    C --> C1[openssl genrsa 生成私钥<br/>-des3 加口令保护]
+    C1 --> C2[openssl req -new 生成 CSR<br/>填写身份信息与域名]
+    C2 --> C3[cp 备份带口令的原始私钥<br/>server.key.org]
+    C3 --> C4[openssl rsa 去掉口令<br/>覆盖 server.key]
+    C4 --> C5[openssl x509 -req -signkey 自签名<br/>产出 server.crt]
+    C5 --> C6[chmod 600 收紧私钥权限]
+    D --> D1{渠道?}
+    D1 -->|商业 CA| E[提交 CSR + 域名验证<br/>拿到证书与证书链]
+    D1 -->|免费 ACME| F[certbot / acme.sh 自动签发<br/>配置自动续期与 reload 钩子]
+    D1 -->|企业内网| G[自建 CA<br/>根证书分发到员工信任库]
+    E --> H[拼成 fullchain<br/>服务器证书在前]
+    F --> H
+    G --> H
+    H --> I[Nginx 配置 ssl_certificate / ssl_certificate_key]
+    I --> J[nginx -t → reload]
+    C6 --> I
+```
+
+图解说明：
+
+- 自签名链路的五步对应原文第 1~6 步：genrsa → req → 备份 → 去口令 → x509 自签名，顺序不能颠倒（后一步依赖前一步的产物）。
+- 备份 `server.key.org` 是为了在口令忘记时仍能救回私钥；去口令那一步会覆盖 `server.key`。
+- 公网生产必须用受信任 CA：免费 ACME 客户端能自动签发与续期，是目前的主流做法。
+- 无论哪种渠道，最终产物都是两个文件：**证书链（fullchain）** 与 **私钥**，权限必须收紧。
+
+，最终你都会得到两个文件：**证书链文件**（服务器证书 + 中间 CA，常见后缀 `.crt`/`.pem`/`.fullchain.pem`）与**私钥文件**（`.key`）。这两个文件的权限务必收紧：
 
 ```bash
 chmod 600 server.key

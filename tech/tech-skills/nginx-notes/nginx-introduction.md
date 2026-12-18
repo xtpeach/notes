@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Nginx<介绍>
 
+> **一句话**：Nginx 是一个「master 管多个单线程 worker、worker 跑事件循环」的模块化服务器：既能直接提供静态资源，也能做反向代理、负载均衡、TLS 终结与四层/邮件代理。
+
 Nginx<介绍>
 
 ## 〇、背景与定位
@@ -20,6 +22,36 @@ Nginx（读作 "engine x"）由俄罗斯程序员 Igor Sysoev 开发，最初是
 3. **负载均衡**：在多个后端之间分发流量并做故障隔离。
 
 下面按原文的五个部分（HTTP 基础功能、其他 HTTP 功能、邮件代理、支持的操作系统、结构与扩展）逐一展开说明。
+
+### 三种角色在同一套架构里的位置
+
+```mermaid
+flowchart LR
+    C[客户端<br/>浏览器 / App / 爬虫] -->|HTTP/HTTPS| N[Nginx<br/>接入层]
+    C2[邮件客户端] -->|IMAP/POP3/SMTP| N
+
+    subgraph Nginx 内部
+      N --> S1[静态资源<br/>sendfile + expires + gzip]
+      N --> S2[TLS 终结<br/>证书 / SNI / 会话复用]
+      N --> S3[限流与访问控制<br/>limit_req / allow / auth_basic]
+      N --> S4[缓存<br/>proxy_cache / fastcgi_cache]
+      N --> S5[四层/邮件代理<br/>stream / mail]
+    end
+
+    S1 --> D1[(磁盘文件)]
+    S4 --> D2[(缓存目录)]
+    N -->|proxy_pass| B1[应用服务器 1]
+    N -->|proxy_pass| B2[应用服务器 2]
+    N -->|fastcgi_pass| B3[PHP-FPM]
+    N -->|uwsgi_pass| B4[uWSGI / Tomcat]
+```
+
+图解说明：
+
+- 客户端只看到 Nginx 一个入口，真实后端被完全隐藏——这是「反向代理」的本质。
+- 静态资源、TLS、限流、缓存这些「非业务」工作全部前移到 Nginx，应用服务器只负责业务逻辑。
+- 右边一列后端可以任意扩缩容，Nginx 侧通过 `upstream` 统一管理，业务代码无感。
+- 邮件代理与 `stream` 四层代理和 `http` 上下文并列，需要编译时启用，是同一套进程模型的不同用法。
 
 ---
 
@@ -65,6 +97,34 @@ server {
 }
 ```
 
+### · CGI 与 FastCGI 的差别（补充图解）
+
+```text
+CGI —— 每个请求 fork 一个进程
+
+  请求1 ──▶ 启动 cgi 进程 ──▶ 初始化解释器/加载库 ──▶ 处理 ──▶ 退出
+  请求2 ──▶ 启动 cgi 进程 ──▶ 初始化解释器/加载库 ──▶ 处理 ──▶ 退出
+  请求3 ──▶ 启动 cgi 进程 ──▶ 初始化解释器/加载库 ──▶ 处理 ──▶ 退出
+            └──────── 每次都要付出创建+初始化+销毁成本 ────────┘
+  高并发下：进程数暴涨、内存吃紧、创建/销毁开销压垮 CPU
+
+FastCGI —— 进程常驻，请求通过 socket 复用进程
+
+              ┌──────────── 常驻进程池 ────────────┐
+  请求1 ─────▶│ 进程 A │ 进程 B │ 进程 C │ 进程 D   │
+  请求2 ─────▶│ （已初始化，随时可接活）           │
+  请求3 ─────▶└────────────────────────────────────┘
+              └────── 只需一次初始化，之后反复复用 ──────┘
+  高并发下：进程数可控（pm.max_children），无重复初始化
+```
+
+图解说明：
+
+- CGI 的成本在「每次请求都要 fork + 初始化解释器 + 退出」，请求越多浪费越大。
+- FastCGI 把解释器常驻在内存里，请求通过 socket 分配给池中进程，只做「传参数 → 拿结果」。
+- `pm.max_children` 这类池大小参数直接决定并发上限，设太小会排队、设太大会吃光内存。
+- Nginx 侧对应的就是 `fastcgi_pass`（PHP-FPM）、`uwsgi_pass`（Python）、`scgi_pass`，机制相同、语法相似。
+
 ### · 模块化的结构。过滤器包括 gzipping，byte ranges，chunked responses，以及 SSI-filter。在 SSI 过滤器中，到同一个 proxy 或者 FastCGI 的多个子请求并发处理
 
 Nginx 的能力由模块拼装而成：核心模块负责事件循环与 HTTP 框架，功能模块（`ngx_http_gzip_module`、`ngx_http_rewrite_module`、`ngx_http_proxy_module`、`ngx_http_ssl_module`、`ngx_http_stub_status_module` 等）各自提供一组指令。**哪些模块可用取决于编译时的 `--with-*` 参数**，用 `nginx -V` 可以查看。
@@ -77,6 +137,27 @@ Nginx 的能力由模块拼装而成：核心模块负责事件循环与 HTTP �
 - **SSI（Server Side Includes）**：服务端包含，允许在 HTML 中嵌入 `<!--# include file="..." -->` 之类的片段，由 Nginx 在返回前拼装（`ssi on;`）。
 
 「到同一个 proxy 或者 FastCGI 的多个子请求并发处理」是指 SSI 触发的多个子请求（subrequest）可以并行发往后端，而不是串行等待，从而缩短整体响应时间。
+
+```text
+响应从后端出来之后，还要经过一串「过滤器」才发给客户端
+
+  后端/磁盘 ──▶ [响应头阶段] ──▶ [响应体阶段] ──▶ socket ──▶ 客户端
+                   │                  │
+                   │                  ├── gzip 过滤器      （压缩正文）
+                   │                  ├── SSI 过滤器       （拼装片段）
+                   │                  ├── addition         （追加内容）
+                   │                  └── range 过滤器     （206 分段）
+                   └── add_header / expires / charset（改响应头）
+
+  没启用的过滤器不会出现在链上 → 不产生额外拷贝与 CPU 开销
+```
+
+图解说明：
+
+- 过滤器是**链式中间件**，按固定顺序依次处理响应；启用哪些取决于配置与编译进来的模块。
+- 响应头类（`add_header`、`expires`）在头阶段工作，正文类（gzip、SSI、range）在体阶段工作。
+- 每个启用的过滤器都意味着一次额外的数据加工（可能打断 sendfile 零拷贝），所以不要无脑全开。
+- SSI 触发的子请求可以**并行**发往后端，这是 Nginx 「多个子请求并发处理」的实现基础。
 
 ### · SSL 和 TLS（Transport Layer Security-传输层安全性协议） SNI（Server Name Indication，用来解决一个服务器拥有多个域名的情况） 支持
 
@@ -92,6 +173,28 @@ Nginx 的能力由模块拼装而成：核心模块负责事件循环与 HTTP �
 - **基于 IP**：一台机器配多个 IP，每个 `server` 块 `listen` 不同的 IP:端口。
 - **基于名称**：同一 IP:端口上配置多个 `server` 块，用 `server_name` 区分，Nginx 依据请求头 `Host` 选择对应的虚拟主机。这是如今最常见的做法。
 - 当 `Host` 与任何 `server_name` 都不匹配时，请求落到该监听端口的默认虚拟主机（`listen 80 default_server;`）。因此**建议显式声明一个默认 server 来兜底非法 Host**，避免把第一个 server 的内容意外暴露出去。
+
+```mermaid
+flowchart TD
+    A[连接到达 80 端口] --> B[读取 Host 请求头]
+    B --> C{精确匹配某个 server_name?}
+    C -->|是| D[命中该虚拟主机]
+    C -->|否| E{通配符匹配?<br/>*.example.com / mail.*}
+    E -->|是| F[取最长通配符]
+    E -->|否| G{正则 server_name 匹配?}
+    G -->|是| H[取书写顺序第一个]
+    G -->|否| I[落到 default_server<br/>或该端口第一个 server]
+    F --> D
+    H --> D
+    I --> J[建议 server_name _ + return 444]
+```
+
+图解说明：
+
+- 一台机器一个 IP 上可以挂多个站点，靠的就是 `Host` 头选 `server` 块，这就是「基于名称的虚拟主机」。
+- 匹配优先级是「精确 > 最长通配 > 首个正则 > 默认」，只有在正则之间才讲究书写顺序。
+- 没有兜底 server 时，非法 Host 会落到该端口的第一个 server，可能把内部站点暴露出去。
+- `return 444` 是 Nginx 特有状态码：直接关闭连接且不返回任何响应，比返回 403 更省资源。
 
 ```nginx
 # 兜底：任何未匹配的 Host 都直接关闭连接
@@ -141,6 +244,35 @@ nginx -V      # 查看版本与编译参数（确认模块是否编入）
 - **重新配置**：`nginx -s reload`（`SIGHUP`）时，master 先校验新配置，再启动新 worker，并让旧 worker 处理完存量请求后退出，客户端不会感到中断。
 - **在线升级**：Nginx 支持在不停服的前提下替换可执行文件。原理是 master 收到 `USR2` 后用新二进制再起一个 master，新旧并存；随后用 `WINCH` 让旧 worker 优雅退出，确认无误后 `QUIT` 旧 master。操作需谨慎并先在测试环境演练，**具体信号序列与步骤以所使用版本的官方文档为准**。
 - **注意**：reload 不会重新绑定已变化的监听地址/端口，也不会改变 `user`、`pid` 等启动期参数——这些需要完整重启。
+
+```mermaid
+sequenceDiagram
+    participant O as 运维人员
+    participant M as master（root）
+    participant NW as 新 worker
+    participant OW as 旧 worker
+
+    O->>M: nginx -s reload（SIGHUP）
+    M->>M: 校验新配置（相当于 nginx -t）
+    alt 配置有误
+        M-->>O: 记录错误，保持旧 worker 继续服务
+    else 配置通过
+        M->>NW: fork 一批新 worker（用新配置）
+        NW-->>M: 开始 accept 新连接
+        M->>OW: 通知优雅退出
+        OW->>OW: 处理完手头请求后关闭
+        OW-->>M: 退出
+        Note over M,OW: 整个过程客户端无中断
+    end
+```
+
+图解说明：
+
+- reload 的关键在于**先校验再切换**：配置写错时旧 worker 继续服务，不会把线上搞挂。
+- 旧 worker 不是被 kill 掉，而是「做完手上的请求再走」，所以正在传输的响应不会被掐断。
+- 但长连接（WebSocket、长时间流式响应）会一直占着旧 worker，直到它自己结束——reload 后进程数可能短暂偏高。
+- `user`、`pid`、监听端口的绑定属于启动期参数，reload 不会生效，这些必须完整重启。
+
 
 ### · 可定制的访问日志，日志写入缓存，以及快捷的日志回卷
 
@@ -235,6 +367,29 @@ http {
 
 被限流的请求会收到 `503 Service Temporarily Unavailable`（可用 `limit_req_status`/`limit_conn_status` 调整）。
 
+```mermaid
+flowchart TD
+    A[请求进入 location] --> B{limit_conn<br/>该 IP 并发连接超上限?}
+    B -->|是| X[拒绝 返回 503<br/>可用 limit_conn_status 改状态码]
+    B -->|否| C{limit_req<br/>速率是否超 rate?}
+    C -->|未超| D[放行 正常处理]
+    C -->|超出但在 burst 内| E{带 nodelay?}
+    E -->|是| D
+    E -->|否| F[排队等待 匀速放行]
+    F --> D
+    C -->|超出 burst| X
+    D --> G{limit_rate<br/>下载限速}
+    G -->|配置了| H[先全速传 limit_rate_after<br/>再按 limit_rate 限速]
+    G -->|未配置| I[全速传输]
+```
+
+图解说明：
+
+- `limit_conn` 管「同时有多少条连接」，`limit_req` 管「每秒来多少次请求」，两者常配合使用。
+- `burst` 是令牌桶的突发容量：允许短时间超过 `rate`，避免把正常用户的连续点击拦掉。
+- `nodelay` 决定 burst 内的请求是「立即放行」还是「排队匀速放行」，排队能平滑流量但增加延迟。
+- `limit_rate` / `limit_rate_after` 是另一维度：不限请求数，只限单连接的下载带宽，常用于大文件下载站。
+
 ---
 
 ## 三、IMAP/POP3 代理服务功能
@@ -286,6 +441,60 @@ master（root）：读配置、fork worker、接收信号、管理生命周期�
 - worker 单线程意味着没有锁竞争、没有线程切换开销；一个 worker 崩溃不会影响其他 worker，master 会重新 fork。
 - `worker_processes auto;` 让 Nginx 按 CPU 核心数自动设置。
 
+```mermaid
+flowchart TD
+    M[master 进程<br/>以 root 运行] -->|读配置 校验语法| C[nginx.conf]
+    M -->|fork| W1[worker 1<br/>user www]
+    M -->|fork| W2[worker 2<br/>user www]
+    M -->|fork| W3[worker N<br/>user www]
+    M -->|接收信号 SIGHUP/SIGTERM/SIGQUIT/USR2| SIG[信号处理<br/>reload / quit / 在线升级]
+    W1 --> E1[自己的 epoll 事件循环<br/>单线程 不加锁]
+    W2 --> E2[自己的 epoll 事件循环]
+    W3 --> E3[自己的 epoll 事件循环]
+    E1 --> SHM[(共享内存区<br/>缓存 / 限流计数 / session cache)]
+    E2 --> SHM
+    E3 --> SHM
+    M -.->|worker 崩溃 → 重新 fork| W1
+```
+
+图解说明：
+
+- master 只做管理（读配置、fork、收信号），**不处理任何业务请求**，所以它挂了才会真正中断服务。
+- 每个 worker 有自己独立的 epoll 事件循环和内存，worker 之间不共享请求状态，也就没有锁竞争。
+- 只有少量数据走共享内存区（缓存索引、限流计数、TLS session cache），这是 worker 之间唯一的协作点。
+- worker 以低权限用户运行、崩溃后由 master 自动重建，这两点共同支撑了「7×24 稳定」的印象。
+
+### 与 Apache 进程/线程模型的对比
+
+```text
+Apache（传统 prefork/worker MPM）—— 一个连接 = 一个进程/线程
+
+  连接数:  1     100     1000     10000
+          │      │        │         │
+  进程:  [P1]  [P1..P100]  ...   [P1..P10000]
+          └─ 每个连接都要一个进程/线程陪着
+             内存 = 连接数 × (进程/线程开销)   → 线性增长，空闲连接也占内存
+             上下文切换随连接数上升，调度成本吃 CPU
+
+Nginx —— 少量单线程 worker + 事件循环
+
+  连接数:  1     100     1000     10000
+          └──────┴────────┴─────────┘
+                    │
+  worker:      [worker1] [worker2] [worker3]   ← 数量固定 = 核数
+                    │
+              每个 worker 的 epoll 里挂着一堆 fd
+              只处理「已就绪」的事件，空闲连接几乎零成本
+```
+
+图解说明：
+
+- 决定性差别是「**连接与执行资源的绑定关系**」：Apache 是一对一，Nginx 是多对一（一个线程管很多连接）。
+- Apache 的内存随连接数线性增长，其中大量是「连着但不说话」的空闲连接（长轮询、IM、慢网、爬虫）。
+- Nginx 的成本只与「同时活跃的请求数」相关，连接从 1000 涨到 100000 时事件循环处理的就绪事件数量并不线性增长。
+- 这也解释了原文那句「10,000 个非活动 keep-alive 连接仅需约 2.5M 内存」——空闲连接在 Nginx 里只占一个结构体加缓冲区。
+
+
 ### · kqueue（FreeBSD 4.1+），epoll（Linux 2.6+），rt signals（Linux 2.2.19+），/dev/poll（Solaris 7 11/99+），select，以及 poll 支持
 
 这是 Nginx 跨平台事件机制的可选清单：
@@ -306,6 +515,31 @@ events {
 ```
 
 > 说明：`rt signals` 与早期 `/dev/poll` 相关支持在较新版本中已不再作为可选项，**以具体版本为准**。
+
+```text
+事件模型是「内核告诉 Nginx 哪些连接有数据可读/可写」的机制
+
+  select / poll（标准模型，可移植但低效）
+    每次调用都要把【全部 fd】从用户态拷进内核，内核再逐个检查
+    10000 个连接 → 每次循环都要扫 10000 个 fd，O(n)
+
+  epoll（Linux）/ kqueue（BSD、macOS）
+    一次性 register：把 fd 注册进内核的红黑树
+    之后每次只返回【已就绪】的 fd 列表，O(1) 拿到事件
+
+    worker:  epoll_wait() ──▶ [fd 12 可读] [fd 88 可写] [fd 301 可读]
+                              └── 只处理这 3 个，其余 9997 个不碰
+
+  结论：连接总数决定「注册规模」，活跃请求数才决定「每轮工作量」
+```
+
+图解说明：
+
+- 关键差别在复杂度：select/poll 是 O(n) 全量扫描，epoll/kqueue 是「注册 + 就绪列表」，连接越多差距越明显。
+- 所以「10 万连接」对 Nginx 的压力主要落在内存（结构体与缓冲区），而不是事件循环本身。
+- 事件模型一般不必显式指定，Nginx 启动时会自动挑当前平台最优的；写 `use epoll;` 只是更明确。
+- kqueue 比 epoll 多了一批扩展语义（EV_CLEAR、EV_DISABLE、NOTE_LOWAT、EV_EOF 等），这是 BSD/macOS 上更顺手的原因。
+
 
 ### · kqueue 支持的不同功能包括 EV_CLEAR，EV_DISABLE（临时禁止事件），NOTE_LOWAT，EV_EOF，有效数据的数目，错误代码
 

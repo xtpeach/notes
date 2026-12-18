@@ -9,6 +9,8 @@ source: OneNote 本地全文索引导出
 
 JVM类运行机制
 
+> **一句话**：`java` 命令先把 JVM 这个 C++ 程序拉起来，JVM 再用「双亲委派」的类加载器体系把 `.class` 字节码读进内存，经过加载、验证、准备、解析、初始化五个阶段，类才真正可用。
+
 ## 一、原笔记要点
 
 原文记录了从 `HelloWorld.class` 出发的一条链路：
@@ -149,6 +151,52 @@ ClassLoader.loadClass("com.demo.User")
    └─ 4. 解析阶段 resolveClass（可选）
 ```
 
+```mermaid
+sequenceDiagram
+    participant C as 自定义加载器 Custom
+    participant A as 应用程序加载器 App
+    participant E as 扩展/平台加载器 Ext
+    participant B as 引导加载器 Bootstrap
+    Note over C,B: 加载 com.demo.User
+    C->>A: loadClass(name) 委派给 parent
+    A->>E: loadClass(name) 委派给 parent
+    E->>B: loadClass(name) 委派给 parent
+    B-->>E: 找不到，抛 ClassNotFoundException
+    E-->>A: 自己 findClass，也找不到
+    A-->>C: 自己 findClass，找不到
+    C->>C: findClass → defineClass 生成 Class 对象
+    C-->>C: 返回 Class
+```
+
+图解说明：
+
+- 请求是**自下而上**逐层委派（Custom → App → Ext → Bootstrap），真正的加载却是**自上而下**逐层兜底。
+- 只有当所有父加载器都失败时，最底层那个加载器才会自己动手 `findClass` + `defineClass`。
+- 正是这个「先问父亲」的动作，保证了 `java.lang.Object` 这类核心类永远只有一个实现。
+
+```mermaid
+flowchart TD
+    A["loadClass(name)"] --> B{"findLoadedClass<br/>已加载过?"}
+    B -->|是| C[直接返回缓存的 Class]
+    B -->|否| D{"parent != null ?"}
+    D -->|是| E["parent.loadClass(name)"]
+    D -->|否| F["findBootstrapClassOrNull(name)"]
+    E --> G{"父加载器返回了 Class ?"}
+    F --> G
+    G -->|是| C
+    G -->|否| H["自己 findClass(name)"]
+    H --> I{"找得到?"}
+    I -->|是| J["defineClass 生成 Class 对象"]
+    I -->|否| K["抛 ClassNotFoundException"]
+    J --> C
+```
+
+图解说明：
+
+- 整条链路上有**两道缓存**：第一道是 `findLoadedClass`（避免重复加载），第二道是解析结果缓存（常量池条目被改写为直接引用）。
+- 父加载器抛出的 `ClassNotFoundException` 会被**吞掉**，不是失败终止，而是「让位」信号。
+- `parent == null` 并不代表没有父加载器，而是代表「父加载器是 Bootstrap」——这是 `Object.class.getClassLoader()` 返回 `null` 的原因。
+
 `ClassLoader.loadClass` 的源码骨架（JDK 8 风格，逻辑在后续版本基本一致）：
 
 ```java
@@ -278,6 +326,24 @@ Loading → Verification → Preparation → Resolution → Initialization
  对象                                               + 静态代码块
    └─────────────── 非强制开始，可延迟 ──────────────┘
 ```
+
+```mermaid
+flowchart LR
+    A["加载 Loading<br/>读字节码 → 方法区数据结构<br/>生成 java.lang.Class 对象"] --> B["验证 Verification<br/>文件格式 / 元数据 / 字节码 / 符号引用"]
+    B --> C["准备 Preparation<br/>static 变量分配内存 + 赋零值"]
+    C --> D["解析 Resolution<br/>符号引用 → 直接引用"]
+    D --> E["初始化 Initialization<br/>执行 &lt;clinit&gt;()"]
+    E --> F["使用 Using<br/>new / 调用 / 反射"]
+    F --> G["卸载 Unloading<br/>实例 + Class + ClassLoader 全不可达"]
+    C -.->|"可与初始化交错<br/>用到时才解析"| D
+    D -.->|"静态链接在类加载期<br/>动态链接在运行期"| E
+```
+
+图解说明：
+
+- 实线是**确定的先后顺序**，虚线表示解析阶段可以推迟到初始化之后（HotSpot 采用「用到才解析」）。
+- 前三个阶段（加载、验证、准备）**都不执行任何 Java 代码**，只有初始化阶段才真正跑 `<clinit>`。
+- 「准备赋零值、初始化赋真值」这条分界线，是 `static final` 编译期常量与普通静态变量行为差异的根源。
 
 ### 4.1 加载（Loading）
 
@@ -572,6 +638,32 @@ public class ClinitOrder {
 5. JDK 7+：`MethodHandle` 解析到 `REF_getStatic` 等类型的方法句柄时，对应类被初始化。
 6. 接口中定义了 **default 方法**（JDK 8+）时，该接口的实现类初始化前，接口要先初始化。
 
+```mermaid
+flowchart TD
+    A[执行到某条字节码或反射调用] --> B{是 new / getstatic / putstatic / invokestatic ?}
+    B -->|是| C{目标是 static final 编译期常量 ?}
+    C -->|是| D["不触发初始化<br/>ConstantValue 已在准备阶段赋值"]
+    C -->|否| E[触发初始化]
+    B -->|否| F{"是 Class.forName 反射调用 ?"}
+    F -->|是| E
+    F -->|否| G{"是主类 / MethodHandle / default 方法 ?"}
+    G -->|是| E
+    G -->|否| H[不触发初始化<br/>被动引用]
+    E --> I{"父类已初始化 ?"}
+    I -->|否| J[先初始化父类的 &lt;clinit&gt;]
+    I -->|是| K[执行本类 &lt;clinit&gt;]
+    J --> K
+    K --> L{"&lt;clinit&gt; 抛异常 ?"}
+    L -->|是| M["类标记为 Erroneous<br/>首次 ExceptionInInitializerError<br/>后续 NoClassDefFoundError"]
+    L -->|否| N[类初始化完成，可正常使用]
+```
+
+图解说明：
+
+- 判断「主动引用 vs 被动引用」的关键是**谁声明了这个静态字段**，而不是从哪个子类去访问它。
+- 编译期常量（`static final` 基本类型/String 字面量）走的是 `ConstantValue` 属性，属于**准备阶段**的产物，所以不触发 `<clinit>`。
+- `<clinit>` 一旦失败，类就进入 Erroneous 状态：第一次报 `ExceptionInInitializerError`，之后再用就是 `NoClassDefFoundError`——这条线索是排查线上「类明明在却加载不了」的关键。
+
 **不触发初始化的情况**（被动引用，经典面试题）：
 
 ```java
@@ -622,6 +714,26 @@ class Bad {
  │                              │         │      │
  └─ 由 ClassLoader 完成         └─ <clinit>  └─ new/调用  └─ ClassLoader 被回收
 ```
+
+```mermaid
+stateDiagram-v2
+    [*] --> 已加载: ClassLoader.loadClass
+    已加载 --> 已验证: 验证字节码
+    已验证 --> 已准备: static 分配内存 + 零值
+    已准备 --> 已解析: 符号引用 → 直接引用（可延后）
+    已解析 --> 已初始化: 执行 <clinit>
+    已初始化 --> 使用中: new / 调用 / 反射
+    使用中 --> 已卸载: 实例 + Class + ClassLoader 全不可达
+    已卸载 --> [*]
+    已解析 --> 初始化失败: <clinit> 抛异常
+    初始化失败 --> 初始化失败: 再次使用 → NoClassDefFoundError
+```
+
+图解说明：
+
+- 状态只能**单向推进**，没有任何一条边能回到「已加载」——同一个 ClassLoader 不会把一个类加载两次。
+- 唯一的「卡死」出口是**初始化失败**：类被永久标记为 Erroneous，除非重启 JVM。
+- 「已卸载」只对自定义类加载器加载的类可达；Bootstrap / Ext / App 加载器的类在整个 JVM 生命周期内都停在「使用中」。
 
 **类卸载的条件**（必须**同时**满足）：
 
@@ -893,6 +1005,25 @@ public class InitOrderDemo {
 - 实例代码块与字段初始化按源码顺序合并进 `<init>`。
 
 ## 七、常见问题与注意事项
+
+```mermaid
+flowchart TD
+    A[类相关报错] --> B{异常类型?}
+    B -->|ClassNotFoundException| C["类加载器主动加载找不到<br/>查 classpath / 依赖 jar"]
+    B -->|NoClassDefFoundError| D{"有 Caused by 根因?"}
+    D -->|有 ExceptionInInitializerError| E["&lt;clinit&gt; 执行失败<br/>看静态初始化代码"]
+    D -->|无根因| F["编译期有、运行期缺 jar<br/>或类被重复加载"]
+    B -->|NoSuchMethodError / NoSuchFieldError| G["编译期与运行期签名不一致<br/>依赖版本冲突，用 javap 对比"]
+    B -->|IllegalAccessError| H["JDK 9+ 模块强封装<br/>改标准 API 或 --add-opens"]
+    B -->|ClassCastException 类名相同| I["类名一样但 ClassLoader 不同<br/>打印双方 getClassLoader 对比"]
+    B -->|OutOfMemoryError: Metaspace| J["ClassLoader 泄漏导致类不卸载<br/>查 -Xlog:class+unload 与堆 dump"]
+```
+
+图解说明：
+
+- 先分清**是可检查异常还是 Error**：`ClassNotFoundException` 是主动加载失败，其余都是 JVM 在解析符号引用阶段的链接错误。
+- 同一个类报错可能落在不同阶段：找不到类（加载）、找不到方法（解析）、权限不足（解析）、类型不兼容（使用）。
+- 排查的通用动作是：**看根因链 → 打印类加载器 → 打开 `-verbose:class` / `-Xlog:class+load=info` 看类从哪来**。
 
 1. **`ClassNotFoundException` vs `NoClassDefFoundError`**
    - `ClassNotFoundException`：类加载器**主动**找不到类（`loadClass`/`forName`），是可检查异常。

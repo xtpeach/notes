@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Netty<Websocket>
 
+> **一句话**：WebSocket 用一次 HTTP 握手把连接升级为全双工长连接；在 Netty 里这件事只需要「HTTP 编解码器 + HttpObjectAggregator + WebSocketServerProtocolHandler」三件套，握手成功后 HTTP 编解码器会被自动换成帧编解码器。
+
 ## 背景：为什么需要 WebSocket
 
 HTTP 是典型的“请求-响应”协议：客户端发起请求，服务器返回响应，交互就结束了。如果服务器有新的数据要主动推给客户端，传统的 HTTP 只能靠以下几种变通手段：
@@ -26,6 +28,36 @@ WebSocket 的主要特点：
 - **浏览器原生支持**：现代浏览器都提供 `new WebSocket(url)` API。
 
 典型应用场景：IM/在线客服、实时行情与交易看板、协同编辑、在线游戏、消息推送、监控大屏。
+
+三种「让服务端主动推数据」方案的对比：
+
+```mermaid
+flowchart LR
+    subgraph P1["短轮询"]
+        A1["客户端: 有新消息吗?"] --> A2["服务端: 没有"]
+        A2 --> A3["等 1~5 秒再来"]
+        A3 --> A1
+    end
+    subgraph P2["长轮询"]
+        B1["客户端: 有新消息吗?"] --> B2["服务端: 挂住请求"]
+        B2 --> B3["有数据或超时才返回"]
+        B3 --> B1
+    end
+    subgraph P3["WebSocket"]
+        C1["一次 HTTP 握手<br/>101 Switching Protocols"] --> C2["全双工长连接"]
+        C2 --> C3["服务端随时 push 帧"]
+        C2 --> C4["客户端随时 send 帧"]
+        C3 --> C2
+        C4 --> C2
+    end
+```
+
+图解说明：
+
+- 短轮询的问题是**实时性与开销成反比**：间隔短则请求风暴，间隔长则延迟高。
+- 长轮询把「空转的请求」压到最少，但每次推送后仍要重新发起一次 HTTP 请求，头部开销与建连成本逃不掉。
+- WebSocket 只在握手时付一次 HTTP 的代价，之后双方都可以随时发帧，没有请求-响应的轮次概念。
+- 代价是连接长期驻留，必须自己处理心跳、代理超时、连接数上限与优雅关闭。
 
 ## 核心概念
 
@@ -55,6 +87,34 @@ Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=
 
 握手成功后，这条 TCP 连接上跑的就不再是 HTTP，而是 WebSocket 的二进制帧协议。
 
+```mermaid
+sequenceDiagram
+    participant B as 浏览器 / 客户端
+    participant S as Netty 服务端
+    Note over B,S: 阶段一：HTTP 握手（走普通 HTTP pipeline）
+    B->>S: GET /websocket HTTP/1.1<br/>Upgrade: websocket<br/>Connection: Upgrade<br/>Sec-WebSocket-Key: <随机 base64><br/>Sec-WebSocket-Version: 13
+    S->>S: HttpServerCodec 解码 → HttpObjectAggregator 聚合<br/>→ WebSocketServerProtocolHandler 校验路径/版本/Key
+    S->>S: Accept = Base64(SHA1(Key + GUID))
+    S-->>B: HTTP/1.1 101 Switching Protocols<br/>Upgrade: websocket<br/>Connection: Upgrade<br/>Sec-WebSocket-Accept: <计算结果>
+    B->>B: 校验 Accept 值，一致则握手成功
+    Note over S: 触发 userEventTriggered(HANDSHAKE_COMPLETE)<br/>pipeline 中 HTTP 编解码器被替换为 WebSocket 帧编解码器
+    Note over B,S: 阶段二：帧协议（全双工，随时互发）
+    B->>S: TextWebSocketFrame("hello")
+    S-->>B: TextWebSocketFrame("hello")
+    S->>B: PingWebSocketFrame
+    B-->>S: PongWebSocketFrame
+    B->>S: CloseWebSocketFrame(1000)
+    S-->>B: CloseWebSocketFrame(1000)
+    Note over B,S: 连接关闭
+```
+
+图解说明：
+
+- 阶段一完全是一次普通 HTTP 请求，所以 WebSocket 可以与普通 HTTP 服务共用同一个端口。
+- `Sec-WebSocket-Accept` 是「客户端 Key + 固定 GUID → SHA-1 → Base64」的结果，作用是确认对端确实理解 WebSocket 协议，而不是随便一个 HTTP 服务器误应答。
+- 握手完成的瞬间，服务端 pipeline 的编解码器被**原地替换**：此后 `FullHttpRequest` 不再出现，取而代之的是各种 `WebSocketFrame`。
+- 阶段二的帧没有请求-响应关系，服务端可以在任何时刻 push 数据帧，也可以主动发 Ping 做保活。
+
 ### 帧类型
 
 Netty 在 `io.netty.handler.codec.http.websocketx` 包中提供了对应的消息类型（类名以具体版本为准）：
@@ -70,6 +130,39 @@ Netty 在 `io.netty.handler.codec.http.websocketx` 包中提供了对应的消�
 | `WebSocketFrame` | 以上类型的父类 |
 
 对应的处理方式通常是：`TextWebSocketFrame` 走业务逻辑；`PingWebSocketFrame` 直接 `ctx.writeAndFlush(new PongWebSocketFrame(frame.content().retain()))`；`CloseWebSocketFrame` 关闭连接。
+
+WebSocket 帧的二进制布局（RFC 6455 的基本结构）：
+
+```text
+ 0                   1                   2                   3
+ 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
++-+-+-+-+-------+-+-------------+-------------------------------+
+|F|R|R|R| opcode|M| Payload len |    Extended payload length    |
+|I|S|S|S|  (4)  |A|     (7)     |             (16/64)           |
+|N|V|V|V|       |S|             |                               |
+| |1|2|3|       |K|             |                               |
++-+-+-+-+-------+-+-------------+ - - - - - - - - - - - - - - - +
+|     Extended payload length continued, if payload len == 127  |
++ - - - - - - - - - - - - - - - +-------------------------------+
+|                               | Masking-key, if MASK set (4B) |
++-------------------------------+-------------------------------+
+| Masking-key (continued)       |          Payload Data         |
++-------------------------------- - - - - - - - - - - - - - - - +
+:                     Payload Data continued ...                :
++---------------------------------------------------------------+
+
+opcode 常见取值：
+  0x0  延续帧（Continuation）   0x1  文本帧（Text，UTF-8）
+  0x2  二进制帧（Binary）        0x8  关闭帧（Close）
+  0x9  Ping                      0xA  Pong
+```
+
+图解说明：
+
+- 头部最小只有 2 字节：1 字节标志位（FIN + RSV + opcode）+ 1 字节（MASK 位 + 7 位长度）。
+- 长度字段是**变长**的：小于 126 用 7 位直接表示，126 表示后跟 16 位长度，127 表示后跟 64 位长度。
+- **客户端发往服务端的帧必须带掩码（MASK=1，多 4 字节 masking-key）**，服务端发往客户端的不带；Netty 的编码器会自动处理。
+- 一条逻辑消息可以拆成多帧：首帧 opcode 为 1 或 2 且 FIN=0，后续帧 opcode=0，直到 FIN=1 结束——这正是需要 `WebSocketFrameAggregator` 的原因。
 
 ### Netty 中的关键组件
 
@@ -127,7 +220,70 @@ b.group(bossGroup, workerGroup)
 2. 对 `PingWebSocketFrame` 自动回复 `PongWebSocketFrame`；
 3. 对 `CloseWebSocketFrame` 完成关闭握手并关闭连接。
 
+一条文本帧在 Netty 处理链上的完整旅程：
+
+```mermaid
+sequenceDiagram
+    participant S as Socket
+    participant C as HttpServerCodec / 帧编解码器
+    participant A as HttpObjectAggregator / WebSocketFrameAggregator
+    participant P as WebSocketServerProtocolHandler
+    participant B as 业务 Handler
+    S->>C: 原始字节
+    C->>A: 解码后的对象（HTTP 消息或帧）
+    A->>P: 聚合后的完整消息
+    alt 握手阶段
+        P->>P: 完成握手，替换编解码器
+        P-->>B: userEventTriggered(HANDSHAKE_COMPLETE)
+    else 帧阶段 - 文本/二进制帧
+        P->>B: channelRead0(TextWebSocketFrame)
+        B->>B: 业务逻辑（广播 / 回声 / 落库）
+        B->>P: ctx.writeAndFlush(new TextWebSocketFrame(...))
+        P->>C: 出站
+        C->>S: 编码后的帧字节
+    else 帧阶段 - Ping 帧
+        P->>P: 自动回 PongWebSocketFrame
+    else 帧阶段 - Close 帧
+        P->>P: 完成关闭握手
+        P->>S: 关闭 Channel
+    end
+```
+
+图解说明：
+
+- 分片帧在 `WebSocketFrameAggregator` 那一层被合并，业务 Handler 才能拿到一条完整消息。
+- `WebSocketServerProtocolHandler` 是一个「分流器」：握手请求、Ping、Close 由它自己吞掉，只有业务帧才交给下游。
+- 业务 Handler 用 `SimpleChannelInboundHandler<TextWebSocketFrame>` 时，方法返回后框架会自动释放该帧的 `ByteBuf`。
+- 若业务要把帧内容存起来或交给异步线程处理，必须先 `retain()`，否则返回后引用计数已归零。
+
 同时它会触发**用户事件**（`userEventTriggered`），典型事件是 `WebSocketServerProtocolHandler.ServerHandshakeStateEvent`（枚举值包括 `HANDSHAKE_COMPLETE`、`HANDSHAKE_TIMEOUT`、`HANDSHAKE_ERROR`），用来让业务感知“握手完成/失败”，在需要记录连接建立或做鉴权后处理时非常有用。
+
+握手前后的 pipeline 变形过程：
+
+```mermaid
+stateDiagram-v2
+    [*] --> 已连接: TCP 连接建立，pipeline 装配完成
+    已连接 --> HTTP阶段: HttpServerCodec + HttpObjectAggregator 生效
+    HTTP阶段 --> 握手成功: 收到 FullHttpRequest<br/>路径/版本/Key 校验通过<br/>回写 101
+    HTTP阶段 --> 握手失败: 路径不匹配 / 版本不支持 / 解析错误<br/>回写 400 或 404
+    握手成功 --> 帧阶段: 替换 HTTP 编解码器为 WebSocket 帧编解码器<br/>触发 HANDSHAKE_COMPLETE 事件
+    握手失败 --> [*]: 关闭连接
+    帧阶段 --> 帧阶段: TextWebSocketFrame / BinaryWebSocketFrame<br/>Ping → 自动回 Pong
+    帧阶段 --> 关闭中: 收到或发出 CloseWebSocketFrame
+    关闭中 --> [*]: 关闭握手完成，Channel 关闭
+    note right of 握手成功
+        业务 Handler 从这一刻起
+        只会收到 WebSocketFrame 子类，
+        不再出现 FullHttpRequest
+    end note
+```
+
+图解说明：
+
+- 同一个 `Channel` 的 pipeline 在生命周期内会**发生一次结构性变化**：HTTP 编解码器被移除，换成 WebSocket 帧编解码器。
+- 变化点就在握手成功的瞬间，所以业务 Handler 里不该再出现处理 `FullHttpRequest` 的代码（除非你还要提供普通 HTTP 页面）。
+- `HANDSHAKE_COMPLETE` 事件是记录连接、统计在线数、做鉴权后处理的最佳时机。
+- 帧阶段里 Ping/Pong 与 Close 帧由 `WebSocketServerProtocolHandler` 自动处理，业务 Handler 只需要关心 Text / Binary 帧。
 
 ```java
 @Override

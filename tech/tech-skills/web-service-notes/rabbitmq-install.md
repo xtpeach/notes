@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # RabbitMQ<安装>
 
+> **一句话**：RabbitMQ 安装的成败取决于两件事——**Erlang 版本与 RabbitMQ 匹配**、**装完后做完安全与资源设置**，其余问题基本都能从日志里定位。
+
 ## 一、背景：RabbitMQ 是什么，安装前要准备什么
 
 **RabbitMQ** 是一款基于 **AMQP（Advanced Message Queuing Protocol，高级消息队列协议）** 的开源消息中间件，用 **Erlang** 编写。它实现了 AMQP 0-9-1，并额外提供 STOMP、MQTT、HTTP 等协议接入。它在系统里承担的角色是：把"生产者"和"消费者"解耦，异步削峰、流量缓冲、广播通知、任务分发。
@@ -22,6 +24,29 @@ source: OneNote 本地全文索引导出
 | Docker 镜像 | 快速体验、CI、容器化环境 |
 | 通用二进制 tar 包（generic unix） | 无包管理器的系统、需要自定义路径 |
 
+四种部署方式怎么选：
+
+```mermaid
+flowchart TD
+    A["要部署 RabbitMQ"] --> B{"跑在哪里?"}
+    B -->|Windows 本机| C["官方 exe 安装包<br/>注册成 Windows 服务"]
+    B -->|Linux 生产| D{"有包管理器吗?"}
+    B -->|容器 / CI| E["Docker 镜像<br/>rabbitmq:management"]
+    D -->|有，Debian/Ubuntu/RHEL| F["发行版仓库包<br/>升级最省心"]
+    D -->|没有 / 需自定义路径| G["通用二进制 tar 包<br/>自备 Erlang 与启动脚本"]
+    C --> C1["注意 ERLANG_HOME<br/>与路径空格"]
+    F --> F1["systemd 托管<br/>配置在 /etc/rabbitmq"]
+    E --> E1["必须挂 volume<br/>并固定镜像 tag"]
+    G --> G1["必须普通用户运行<br/>自己写启动脚本"]
+```
+
+图解说明：
+
+- 四条路的**共同前提是 Erlang**，区别只在于「Erlang 与 RabbitMQ 谁来装、谁来管」——仓库包会一起装，tar 包要自备，Docker 镜像里已经打包好。
+- 生产环境优先选**发行版仓库包**：升级、依赖、服务托管都由系统包管理器负责，运维成本最低。
+- Docker 最快，但两个坑必须提前处理：**数据目录 `/var/lib/rabbitmq` 要挂 volume**（否则容器重建丢数据），**镜像 tag 要固定**（不要用 `latest`）。
+- 通用 tar 包自由度最高也最麻烦：没有 systemd 集成，需要自己设 `RABBITMQ_HOME`/`RABBITMQ_LOG_BASE`/`RABBITMQ_MNESIA_BASE` 并写启动脚本。
+
 ## 二、安装前的通用检查
 
 ### 2.1 端口
@@ -36,6 +61,32 @@ RabbitMQ 会占用多个端口，规划防火墙与安全组时要注意：
 | 4369 | EPMD（Erlang Port Mapper Daemon），节点发现 |
 | 61613 / 15674 | STOMP 文本协议 / Web-STOMP（需启用对应插件） |
 | 1883 | MQTT（需启用 `rabbitmq_mqtt` 插件） |
+
+端口与「谁该连谁」的关系：
+
+```text
+                ┌──────────────────────── 业务程序 / 客户端 ────────────────────────┐
+                │                                                                  │
+   5672  AMQP ──┼──> 业务程序（生产/消费消息）                                     │
+   15672 HTTP ──┼──> 浏览器（管理控制台）与 HTTP API                              │
+                │                                                                  │
+                └──────────────────────────────────────────────────────────────────┘
+                          │                                      │
+                   ┌──────┴───────┐                        ┌─────┴──────┐
+                   │  rabbitmq 节点│<── 25672 集群内部 ──>│  rabbitmq 节点│
+                   └──────┬───────┘                        └─────┬──────┘
+                          │                                      │
+                   4369  EPMD（节点发现，Erlang 层面）◄───────────┘
+
+   可选插件端口：61613 STOMP / 15674 Web-STOMP / 1883 MQTT（需启用对应插件）
+```
+
+图解说明：
+
+- **5672 是业务流量入口，15672 是运维入口**，这两个通常要放行；25672 与 4369 属于集群内部通信，**不应暴露到公网**。
+- 4369 是 Erlang 层的节点发现（EPMD），集群中各节点靠它互相找到对方；它不是 RabbitMQ 自己的协议，但集群必备。
+- STOMP / MQTT / Web-STOMP 端口只有在启用对应插件后才监听，没启用时连不上是正常现象。
+- 防火墙/安全组规划时最容易漏的是 25672 与 4369：单机跑没问题，一做集群就出现「节点互相发现不了」。
 
 ### 2.2 系统资源
 
@@ -69,6 +120,30 @@ RabbitMQ 会占用多个端口，规划防火墙与安全组时要注意：
    ```
    启用后需要重启服务（或 `rabbitmqctl stop_app && rabbitmqctl start_app`）。
 6. **访问控制台**：浏览器打开 `http://localhost:15672`，默认账号密码 `guest` / `guest`。注意：**`guest` 用户默认只能从本机（loopback）登录**，远程访问会被拒绝。
+
+Windows 安装的步骤链与每一步的「卡点」：
+
+```mermaid
+flowchart TD
+    A["下载 Erlang/OTP 安装包<br/>版本需与 RabbitMQ 匹配"] --> B["安装 Erlang<br/>默认 C:\Program Files\Erlang OTP"]
+    B --> C["配置 ERLANG_HOME<br/>并把 %ERLANG_HOME%\bin 加入 Path"]
+    C --> D["重新打开 cmd<br/>（旧窗口不刷新环境变量）"]
+    D --> E["安装 rabbitmq-server exe<br/>不要用 zip 便携版做服务"]
+    E --> F["管理员 cmd 进入 sbin 目录"]
+    F --> G["rabbitmq-service install"]
+    G --> H["rabbitmq-service start"]
+    H --> I["rabbitmq-plugins enable rabbitmq_management"]
+    I --> J["浏览器 http://localhost:15672<br/>guest/guest（仅本机）"]
+    C -.->|"ERLANG_HOME not set<br/>或找不到 erl.exe"| C1["改完必须重开 cmd 再 install"]
+    H -.->|"端口被占用"| H1["netstat -ano | findstr 5672"]
+```
+
+图解说明：
+
+- 这是一条**严格串行**的链：Erlang 是运行前提，服务注册依赖 `ERLANG_HOME`，管理插件依赖服务已启动。
+- 最容易翻车的是**环境变量不刷新**：改完 `ERLANG_HOME` 后旧 cmd 窗口里的变量仍是旧值，必须重开窗口再执行 `rabbitmq-service install`。
+- `rabbitmq-service install` 需要**管理员权限**，普通 cmd 会直接失败；也可以在 `services.msc` 面板里手动启动。
+- 管理插件启用后通常要重启服务（或 `rabbitmqctl stop_app && rabbitmqctl start_app`）才生效；`guest` 只能本机登录，远程访问必须新建用户。
 
 ### 3.2 常见 Windows 问题
 
@@ -240,9 +315,38 @@ heartbeat = 60
 /usr/lib/rabbitmq/            插件目录
 ```
 
+图解说明：
+
+- `/etc/rabbitmq` 是**配置与插件清单**（`rabbitmq.conf`、`enabled_plugins`），改完通常需要重启或 `reload_config`。
+- `/var/lib/rabbitmq` 是**唯一必须备份的数据目录**：mnesia 里存着队列、交换机、绑定、用户、vhost 等元数据，持久化消息也落在这里。
+- `/var/log/rabbitmq` 是排查一切问题的入口，节点启动失败、插件加载失败、资源告警都会在这里留下明确日志。
+- `/usr/sbin` 下的三个命令分工明确：`rabbitmq-server` 启停节点、`rabbitmqctl` 管运行时对象、`rabbitmq-plugins` 管插件；日常运维主要用后两个。
+
 备份时最关键的是 `/var/lib/rabbitmq`（含元数据与持久化消息）以及 `/etc/rabbitmq`（配置）。
 
 ## 六、启动后必做的安全与运维设置
+
+装完不做这几件事，等于把一个默认口令的服务直接暴露出去：
+
+```mermaid
+flowchart LR
+    A["节点已启动"] --> B["新建业务用户<br/>add_user + set_permissions"]
+    B --> C["删除或禁用 guest<br/>delete_user guest"]
+    C --> D["启用管理插件<br/>rabbitmq-plugins enable"]
+    D --> E["确认端口监听<br/>ss -lntp | grep 5672"]
+    E --> F["检查资源水位<br/>ulimit -n / 磁盘 / 内存告警"]
+    F --> G["按需开 TLS<br/>listeners.ssl.default"]
+    G --> H["节点可交付"]
+    C -.->|"不做这一步"| C1["guest 仅本机可登录<br/>但仍是默认口令高危项"]
+    F -.->|"不做这一步"| F1["连接数上不去<br/>或磁盘/内存告警阻塞生产者"]
+```
+
+图解说明：
+
+- 顺序上「先建用户再删 guest」是有意为之：避免删掉唯一可用账号后自己进不去。
+- `set_permissions` 的三个正则依次对应 configure/write/read，生产应按业务实际需要的资源给最小权限，而不是全给 `".*"`.
+- 资源检查最容易被跳过：`ulimit -n` 过低表现为「连接数莫名上不去」，磁盘/内存告警则会让 RabbitMQ **主动阻塞生产者**，看起来像服务挂了。
+- 对外暴露前务必开 TLS，并保证 5672/25672/4369 不直接暴露到公网。
 
 ### 6.1 用户与权限
 
@@ -292,6 +396,27 @@ rabbitmqctl status
 ```
 
 ## 七、典型示例：验证安装是否可用
+
+```mermaid
+flowchart TD
+    A["安装完成"] --> B["rabbitmq-diagnostics ping<br/>返回 pid 说明节点活着"]
+    B --> C["rabbitmqctl status"]
+    C --> D{"有 Erlang 与节点信息吗?"}
+    D -->|否| D1["看 /var/log/rabbitmq 日志<br/>重点查 Erlang 版本与节点名冲突"]
+    D -->|是| E["rabbitmqctl list_vhosts / list_queues / list_exchanges"]
+    E --> F["用 pika 发一条消息（send.py）"]
+    F --> G["用 pika 收一条消息（recv.py）"]
+    G --> H{"收到消息了吗?"}
+    H -->|否| H1["检查 5672 端口、账号权限、vhost 权限"]
+    H -->|是| I["打开 http://localhost:15672<br/>看 hello 队列与消息数"]
+```
+
+图解说明：
+
+- 验证同样是由内向外：**进程存活 → 运行时状态 → 元数据可见 → 实际收发 → 界面可观测**，任何一环断了都能立刻缩小范围。
+- `rabbitmq-diagnostics ping` 是最轻量的探活手段，返回 pid 即说明 Erlang 节点与 RabbitMQ 应用都在跑。
+- 「能 `list_queues` 但客户端连不上」通常不是服务问题，而是**账号/权限/端口**问题：新建用户是否授权了对应 vhost、5672 是否被拦截。
+- 最后一步在管理台看队列与消息数，是把「命令行的结论」和「界面的结论」互相印证，顺便确认监控链路可用。
 
 ### 7.1 命令行验证
 

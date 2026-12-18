@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Maven<聚合>
 
+> **一句话**：聚合解决「一次命令构建多个模块」——把根 POM 声明为 `packaging=pom`，用 `<modules>` 把模块目录列出来，Maven 会按依赖关系做拓扑排序（reactor）后依次构建。
+
 > 说明：本篇由 OneNote 骨架笔记整理扩写，保留原有全部要点（聚合的作用、父 POM 的 packaging=pom、`<modules>` 列表）。
 
 ## 一、背景：为什么需要聚合
@@ -43,6 +45,27 @@ Maven 的**聚合**（aggregation，也称 multi-module）就是为解决这个�
 - 模块列表中的路径指向的是**目录**，目录里必须有 `pom.xml`；不能直接写 `user-core/pom.xml`。
 - 聚合模块通常同时也是各子模块的 `<parent>`（见「Maven<继承>」一篇），但二者并非强制绑定：纯聚合模块完全可以不被任何子模块继承。
 
+```mermaid
+flowchart TD
+    ROOT["webapp-demo（聚合 POM）<br/>packaging=pom<br/>&lt;modules&gt; 列出各模块目录"] --> C["user-core<br/>jar"]
+    ROOT --> L["user-log<br/>jar"]
+    ROOT --> S["user-service<br/>jar"]
+    S -->|依赖 user-core| C
+    S -->|依赖 user-log| L
+    ROOT -.->|"可同时作为 parent<br/>提供统一配置"| C
+    ROOT -.->|"parent"| L
+    ROOT -.->|"parent"| S
+    C --> R["Reactor 构建顺序<br/>webapp-demo → user-core → user-log → user-service"]
+    L --> R
+    S --> R
+```
+
+图解说明：
+
+- 聚合模块只负责「组织」，`packaging=pom` 的它不产出 jar/war；子模块的 `packaging` 由自己声明。
+- 实线是**构建范围**（`<modules>`），虚线是**配置来源**（`<parent>`），两条线可以完全重合也可以分离。
+- 模块之间是否互相依赖由 `<dependencies>` 决定，**列入 `<modules>` 不会自动产生依赖**——这是最常见的误解。
+
 ### 2.2 构建顺序是怎么决定的：反应堆（Reactor）
 
 Maven 在执行一次聚合构建时，会把所有参与构建的模块放进一个称为**反应堆**（reactor）的集合中，并按依赖关系做**拓扑排序**：
@@ -58,6 +81,26 @@ Maven 在执行一次聚合构建时，会把所有参与构建的模块放进�
 - 若模块间存在**循环依赖**，Maven 无法排序，会直接报错（`The projects in the reactor contain a cyclic reference`）。这通常说明模块职责划分有问题，应当通过拆分公共部分来打破环。
 - 构建顺序由**已声明的依赖关系**决定，而不是由目录层级决定；层级关系不参与排序。
 
+```mermaid
+flowchart TD
+    A["执行 mvn clean install"] --> B["收集 <modules> 声明的全部模块"]
+    B --> C["读取每个模块 POM，解析依赖 / 插件依赖 / 继承关系"]
+    C --> D{"能拓扑排序吗?"}
+    D -->|"存在循环依赖"| E["报错：The projects in the reactor<br/>contain a cyclic reference"]
+    D -->|能| F["生成 Reactor Build Order<br/>被依赖者在前"]
+    F --> G["依次对每个模块执行生命周期阶段"]
+    G --> H["输出 Reactor Summary<br/>SUCCESS / FAILURE / SKIPPED"]
+    H --> I{"有模块失败?"}
+    I -->|是| J["BUILD FAILURE<br/>后续模块 SKIPPED<br/>可用 -rf 从失败点恢复"]
+    I -->|否| K["BUILD SUCCESS"]
+```
+
+图解说明：
+
+- 排序依据是**声明的依赖关系**，与 `<module>` 的书写顺序、目录层级都无关。
+- 循环依赖无法拓扑排序，Maven 直接报错——这通常说明模块职责划分有问题，应提取公共部分打破环。
+- 失败模块之后的模块会被标记 `SKIPPED`，所以看到一大片失败时要先找**第一个** FAILURE。
+
 ### 2.3 聚合与继承的区别
 
 两者都常出现在同一个 POM 中，但解决的问题不同：
@@ -71,6 +114,36 @@ Maven 在执行一次聚合构建时，会把所有参与构建的模块放进�
 | 可否单独存在 | 可以（纯聚合模块不被继承） | 可以（父 POM 来自仓库，不做聚合） |
 
 常见组合是「根 POM 既是聚合模块又是 parent」，这样既统一构建入口，又统一版本与依赖管理。
+
+```text
+聚合与继承：一个管「构建范围」，一个管「配置来源」
+
+  聚合（aggregation）：父列子 —— 「我一次构建谁？」
+      webapp-demo (packaging=pom)
+        |- <module> user-core
+        |- <module> user-log
+        `- <module> user-service
+      构建范围：父 -> 子
+
+  继承（inheritance）：子找父 —— 「我从哪拿配置？」
+      user-core    --<parent>--> webapp-demo
+      user-log     --<parent>--> webapp-demo
+      user-service --<parent>--> webapp-demo
+      配置来源：子 -> 父（properties / dependencyManagement / pluginManagement）
+
+  三种常见组合：
+    (1) 根 POM 既是 parent 又是 aggregator（最常见）
+    (2) 纯聚合 POM + 外部 company-parent（模块各自继承公司 parent）
+    (3) 纯 parent 只发布到仓库、不含 modules（供其他项目继承）
+
+  关键区别：聚合写父 POM 里，继承写子 POM 里；方向相反、可以分离
+```
+
+图解说明：
+
+- 两条线方向相反：聚合从父指向子（决定构建范围），继承从子指向父（决定配置来源）。
+- 聚合模块必须是 `packaging=pom`；父 POM 也必须是 `packaging=pom`——两个要求常常落在同一个文件上，容易误以为它们是同一件事。
+- 纯聚合模块（不作为 parent）完全合法，例如只负责把几个已有模块编进一次构建。
 
 ## 三、详细用法
 
@@ -203,6 +276,34 @@ mvn -o clean install
 ```
 
 > 说明：`--resume-from`（`-rf`）、`--projects`（`-pl`）、`--also-make`（`-am`）、`--also-make-dependents`（`-amd`）、`-T` 等选项在不同 Maven 版本上的行为细节（尤其是并行构建与 `-am` 的交互）可能存在差异，**以具体版本为准**，升级后建议重新验证。
+
+```text
+构建范围裁剪（假设 user-service 依赖 user-core）
+
+  全量：mvn clean install
+      [webapp-demo] → [user-core] → [user-log] → [user-service]
+
+  -pl user-service            只构建它自己
+      [user-service]                     ⚠ 依赖不在 reactor，会去仓库找
+
+  -pl user-service -am        同时构建上游依赖
+      [webapp-demo] → [user-core] → [user-service]      ✔ 常用
+
+  -pl user-core -amd          同时构建下游依赖者
+      [webapp-demo] → [user-core] → [user-service]
+
+  -rf user-service            从失败模块继续
+      （跳过前面的模块，适合失败后恢复）
+
+  -T 1C / -T 4                并行构建
+      ⚠ 模块间无依赖时收益大；写同一位置文件的插件会出问题
+```
+
+图解说明：
+
+- `-pl` 只裁剪**构建范围**，不改变依赖解析：裁掉的模块会从仓库取，仓库里没有就会失败。
+- `-am`（also make）是增量构建的默认搭档：改了 `user-service` 就把它依赖的上游一起重建，避免用到旧产物。
+- `-rf` 适合「某模块失败后不想全量重跑」；`-T` 提速但要先验证插件是否线程安全。
 
 ### 3.5 与 CI/CD 的配合
 
@@ -350,6 +451,28 @@ mvn clean install
 配合 `-pl/-am` 做增量构建时，要注意 CI 缓存与本地仓库状态的一致性，否则可能出现「缓存里是旧版本产物」的误判。构建参数的可用性与行为以具体 Maven 版本为准。
 
 ## 七、补充：聚合构建的排查清单
+
+```mermaid
+flowchart TD
+    A["聚合构建失败"] --> B["看 Reactor Summary"]
+    B --> C{"哪个模块 FAILURE?"}
+    C --> D{"报错类型?"}
+    D -->|"无法解析依赖 xxx"| E["上游模块没进 <modules><br/>或坐标 / 顺序写错"]
+    D -->|"找不到父 POM"| F["parent 没被构建<br/>或 relativePath 写错"]
+    D -->|"cyclic reference"| G["模块间循环依赖<br/>提取公共部分打破环"]
+    D -->|"编译 / 测试失败"| H["正常代码问题<br/>用 -pl 失败模块 -am 单独复现"]
+    E --> I["mvn help:effective-pom 核对合并结果"]
+    F --> I
+    G --> I
+    H --> I
+    I --> J["区分缓存与代码：<br/>mvn -o 判断是否依赖网络，-U 强制更新，必要时清本地仓库"]
+```
+
+图解说明：
+
+- 排查顺序固定：先定位**第一个** FAILURE 模块，再按报错类型分类，最后才动手改配置。
+- 「无法解析依赖」在聚合项目里绝大多数是**模块没登记进 `<modules>`**，而不是网络或仓库问题。
+- `help:effective-pom` 能一次性把继承、profile、属性覆盖的结果摊开，是判断「配置到底生效成什么样」的最快手段。
 
 遇到聚合构建失败时，按下面顺序排查通常最快：
 

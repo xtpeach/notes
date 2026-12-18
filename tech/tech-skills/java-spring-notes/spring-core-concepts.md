@@ -18,6 +18,53 @@ Spring Framework 是 Java 生态最主流的应用框架，它的两大基石是
 
 理解 Spring 的关键不在注解语法，而在容器内部的几个核心构件：**BeanDefinition（Bean 的定义/图纸）、BeanDefinitionReader（图纸的读取者）、BeanFactory（Bean 的工厂/容器）**。本笔记以原文要点为纲，把这三者及 Bean 生命周期、容器启动主线一次讲透——这是读懂 Spring 与 Spring Boot 源码的地基。
 
+### 核心概念关系图（先建立地图）
+
+```mermaid
+flowchart TD
+    CFG[配置源<br/>XML / 注解 / JavaConfig / Boot 自动配置] -->|Reader 解析| BD[BeanDefinition<br/>图纸]
+    BD -->|registerBeanDefinition| REG[BeanDefinitionRegistry<br/>图纸仓库]
+    REG --> BF[BeanFactory<br/>按图纸生产]
+    BF --> BEAN[就绪的 Bean]
+    BFPP[BeanFactoryPostProcessor<br/>改图纸] -.在实例化前介入.-> BD
+    BPP[BeanPostProcessor<br/>改产品] -.在初始化前后介入.-> BEAN
+    BEAN -->|初始化后| AOP[AOP 代理<br/>AbstractAutoProxyCreator]
+    AOP --> TX[@Transactional<br/>日志 / 权限 织入]
+    BF --> APP[ApplicationContext<br/>功能增强外壳]
+    APP --> EV[事件发布 / 国际化 / 资源加载 / Environment]
+```
+
+图解说明：
+
+- 主干是一条直线：**配置 → BeanDefinition → Registry → BeanFactory → Bean**，所有 Spring 启动方式都是这条骨架。
+- 两个扩展点分居两侧：BFPP 作用在「图纸」上（实例化之前），BPP 作用在「产品」上（初始化前后）。
+- AOP 不是独立机制，它就是**一个 BeanPostProcessor 在初始化后把 Bean 换成代理**——这是理解事务失效、@Async 失效的钥匙。
+
+### IoC 与 AOP 的分工
+
+```text
+IoC / DI —— 管「对象怎么来」
+  ┌──────────────┐   注入    ┌──────────────┐
+  │ OrderService │◄─────────│  OrderDao    │
+  └──────────────┘           └──────────────┘
+        ▲                          ▲
+        └──────── 容器统一创建/组装 ─┘
+
+AOP —— 管「方法执行时顺带做什么」
+  调用方 ──► [代理对象] ──► 目标对象方法
+                │
+                ├─ @Before      开启事务 / 记录开始时间
+                ├─ 目标方法执行
+                ├─ @AfterReturning  提交事务
+                └─ @AfterThrowing   回滚事务
+```
+
+图解说明：
+
+- IoC 解决的是**对象之间谁持有谁**（结构问题）；AOP 解决的是**方法执行前后插入什么**（行为问题）。
+- 二者都靠容器实现：IoC 靠 BeanFactory 注入，AOP 靠 BeanPostProcessor 生成代理。
+- 典型组合是「IoC 装配出 Service → AOP 给 Service 套上事务」——没有 IoC 就没有可被代理的 Bean，没有 AOP 就没有声明式事务。
+
 ## 二、BeanDefinition：Bean 的「图纸」
 
 ### 2.1 是什么
@@ -54,6 +101,65 @@ Spring 容器并不直接 `new` 对象，而是先为每个待管理的类生成
 ### 2.4 BeanDefinitionRegistry：登记图纸
 
 `BeanDefinitionRegistry` 接口定义 `registerBeanDefinition(String beanName, BeanDefinition bd)`、`removeBeanDefinition`、`getBeanDefinition` 等方法。核心实现 `DefaultListableBeanFactory` 内部用 `ConcurrentHashMap<String, BeanDefinition>`（beanDefinitionMap）存放所有图纸。**注册发生在容器刷新早期，全部图纸就绪后才开始实例化**——这正是 Spring 能做依赖分析、条件装配（`@Conditional`）、`@DependsOn` 排序的原因：先看全图纸，再造 Bean。
+
+### BeanDefinition 的家族
+
+```mermaid
+classDiagram
+    class BeanDefinition {
+        <<interface>>
+        +getBeanClassName() String
+        +getScope() String
+        +isLazyInit() boolean
+        +getPropertyValues() MutablePropertyValues
+        +getConstructorArgumentValues() ConstructorArgumentValues
+        +getInitMethodName() String
+        +getDestroyMethodName() String
+        +getDependsOn() String[]
+    }
+    class AbstractBeanDefinition {
+        <<abstract>>
+    }
+    class RootBeanDefinition
+    class GenericBeanDefinition
+    class ScannedGenericBeanDefinition
+    class AnnotatedGenericBeanDefinition
+    class ChildBeanDefinition
+    BeanDefinition <|.. AbstractBeanDefinition
+    AbstractBeanDefinition <|-- RootBeanDefinition
+    AbstractBeanDefinition <|-- GenericBeanDefinition
+    AbstractBeanDefinition <|-- ChildBeanDefinition
+    GenericBeanDefinition <|-- ScannedGenericBeanDefinition
+    GenericBeanDefinition <|-- AnnotatedGenericBeanDefinition
+```
+
+图解说明：
+
+- `RootBeanDefinition` 是运行期「合并后」的最终形态（父子定义合并、占位符替换都体现在它身上），`getBean` 时用的就是它。
+- `ScannedGenericBeanDefinition` 由 `@Component` 扫描产出，`AnnotatedGenericBeanDefinition` 由 `@Configuration` 类注册产出——注解世界里最常见的两种。
+- `ChildBeanDefinition` 对应 XML 的 `parent` 属性，用于继承父定义的装配信息，属于 XML 时代的历史遗产。
+
+### 注册与实例化是两件事
+
+```text
+阶段一：只登记图纸（对象数量 = 0）
+  beanDefinitionMap: { "userService" -> bd, "userDao" -> bd, ... }
+  → 此时可以安全地做：@Conditional 过滤、占位符替换、@DependsOn 排序
+
+阶段二：按图纸生产（对象数量 = N）
+  singletonObjects:  { "userService" -> 实例, ... }
+  → 此时才可以 getBean 拿到对象
+
+为什么必须分开？
+  如果边注册边实例化，先造出来的 Bean 就看不到后面才注册的 Bean，
+  依赖分析、循环依赖检测、条件装配全都无从谈起。
+```
+
+图解说明：
+
+- 「先收集全部图纸、再统一生产」是 Spring 容器最重要的设计取舍之一。
+- 它带来的代价是**启动期集中创建所有单例**，好处是**配置错误在启动期就暴露**，而不是等到线上某次调用才炸。
+- 这也解释了 `NoSuchBeanDefinitionException` 为什么是「运行时才报」：只有真正 `getBean` 的那一刻才会去查图仓库。
 
 ## 三、BeanDefinitionReader：图纸的读取者
 
@@ -149,6 +255,64 @@ getBean(name)
 
 （方法名与顺序为主流程描述，细节随 Spring 4/5/6 版本有差异，读源码以实际依赖版本为准。）
 
+### Bean 创建与销毁的完整时序
+
+```mermaid
+sequenceDiagram
+    participant C as 调用方 getBean
+    participant F as BeanFactory
+    participant R as 三级缓存
+    participant P as BeanPostProcessor 链
+    participant B as Bean 实例
+    C->>F: getBean("userService")
+    F->>R: 查单例缓存
+    alt 命中
+        R-->>C: 直接返回成品
+    else 未命中
+        F->>B: createBeanInstance（反射实例化）
+        F->>R: 提前暴露 ObjectFactory（解决循环依赖）
+        F->>B: populateBean（@Autowired / @Value 注入）
+        F->>B: Aware 回调（BeanName / BeanFactory / ApplicationContext）
+        F->>P: postProcessBeforeInitialization
+        P-->>B: @PostConstruct → afterPropertiesSet → init-method
+        F->>P: postProcessAfterInitialization
+        P-->>B: AOP 代理在此生成，替换原对象
+        F->>R: 成品放入一级缓存，清理二三级
+        R-->>C: 返回（可能是代理）
+    end
+    Note over F,B: 容器 close() 时
+    F->>B: @PreDestroy → destroy() → destroy-method
+```
+
+图解说明：
+
+- 「查缓存 → 实例化 → 注入 → Aware → 前置处理 → 初始化 → 后置处理 → 入缓存」是所有单例 Bean 的必经之路。
+- **循环依赖之所以能解**，是因为「提前暴露」发生在**实例化之后、注入之前**——注入时才能从缓存里拿到对方的半成品。
+- AOP 代理在**最后一步**生成，所以注入到其他 Bean 里的引用也是代理；销毁则走相反方向，只对单例执行。
+
+### Bean 的状态机视角
+
+```mermaid
+stateDiagram-v2
+    [*] --> 已登记图纸: registerBeanDefinition
+    已登记图纸 --> 正在创建: getBean 触发
+    正在创建 --> 半成品: 实例化完成<br/>（提前暴露到缓存）
+    半成品 --> 已注入: populateBean 完成
+    已注入 --> 初始化中: Aware + 前置处理 + init 回调
+    初始化中 --> 就绪: 后置处理（AOP 代理）
+    就绪 --> 使用中: 被其他 Bean 持有
+    使用中 --> 销毁中: 容器 close()
+    销毁中 --> [*]: destroy 回调执行完
+    正在创建 --> 创建失败: 抛 BeanCreationException
+    创建失败 --> [*]
+```
+
+图解说明：
+
+- 「半成品」这个状态是 Spring 独有的：对象已经 `new` 出来但属性还没注入，此时它**不能对外提供完整服务**。
+- 只有走完「已注入 → 初始化中 → 就绪」的 Bean 才进入一级缓存，才算真正可用。
+- 「正在创建」标记（`singletonsCurrentlyInCreation`）是循环依赖检测的依据：再次遇到正在创建的名字，就知道发生了循环。
+
 ## 五、三者的协作主线（总结图）
 
 ```text
@@ -169,6 +333,27 @@ BeanFactory 刷新（refresh()）
 ```
 
 一句话：**Reader 把各种配置翻译成 BeanDefinition，Registry 收集全部图纸，BeanFactory 按图纸生产 Bean 并管理其从 init 到 destroy 的完整生命周期。**
+
+### 三者协作的 Mermaid 版（与上面的 ASCII 图等价，便于按需引用）
+
+```mermaid
+flowchart TD
+    A[配置源<br/>XML / 注解 / JavaConfig / 自动配置] --> B[BeanDefinitionReader<br/>XmlBeanDefinitionReader<br/>AnnotatedBeanDefinitionReader]
+    B --> C[BeanDefinition<br/>class / scope / lazyInit<br/>init / destroy / dependsOn]
+    C --> D[BeanDefinitionRegistry<br/>DefaultListableBeanFactory<br/>beanDefinitionMap]
+    D --> E[refresh 刷新容器]
+    E --> F[BeanFactoryPostProcessor<br/>加工图纸]
+    F --> G[实例化非懒加载单例]
+    G --> H[注入 → Aware → init 回调<br/>BeanPostProcessor 参与]
+    H --> I[就绪的 Bean<br/>单例缓存随取随用]
+    I --> J[容器关闭<br/>@PreDestroy → destroy → destroy-method]
+```
+
+图解说明：
+
+- 从上到下正好是「配置 → 图纸 → 仓库 → 工厂 → 产品 → 销毁」六段，每一段都有对应的扩展点可插。
+- 中间那层 BFPP 是**唯一能修改图纸**的机会，过了这一步图纸就冻结了。
+- 最后一步销毁常被忽略：不注册 `registerShutdownHook()` 或不调 `close()`，销毁回调根本不会执行。
 
 ## 六、常见问题与注意事项
 
@@ -209,6 +394,63 @@ MyBatis-Spring 的 `SqlSessionFactoryBean`、Spring 的 `ProxyFactoryBean` 都�
 - **BeanPostProcessor（BPP，改产品）**：在每个 Bean 实例化与初始化前后介入。典型：`AutowiredAnnotationBeanPostProcessor` 处理 `@Autowired` 注入；`AbstractAutoProxyCreator` 在初始化后生成 AOP 代理。
 
 记忆口诀：**BFPP 加工 BeanDefinition，BPP 加工 Bean 本身**。事务失效排查（`@Transactional` 不生效）的第一步就是确认类是否被 AOP 的 BPP 代理、方法是否为非 public 或内部调用（自调用绕过代理）。
+
+### 扩展点在启动时间线上的位置
+
+```text
+容器刷新 refresh() 时间线（简版）
+
+  ① 加载 BeanDefinition（Reader）
+        │
+  ② ★ BeanFactoryPostProcessor  ← 改图纸的唯一窗口
+        │   PropertySourcesPlaceholderConfigurer：${jdbc.url} → 真实值
+        │   ConfigurationClassPostProcessor：解析 @Configuration / @Bean / @Import
+        │
+  ③ 注册 BeanPostProcessor（注意：BPP 本身也是 Bean，会被提前实例化）
+        │
+  ④ 实例化非懒加载单例
+        │
+        ├─ 实例化（new）
+        ├─ 注入（@Autowired / @Value）
+        ├─ Aware 回调
+        ├─ ★ BPP.postProcessBeforeInitialization   ← 改产品
+        ├─ @PostConstruct → afterPropertiesSet → init-method
+        └─ ★ BPP.postProcessAfterInitialization    ← AOP 代理在这里生成
+        │
+  ⑤ 容器就绪
+        │
+  ⑥ close() → @PreDestroy → destroy() → destroy-method
+```
+
+图解说明：
+
+- 两个「★」是开发者能插手的全部位置：②改图纸（BFPP），④改产品（BPP）。
+- ③这一步很容易踩坑：自定义 BPP 里如果 `@Autowired` 了一个普通业务 Bean，会导致该 Bean **被提前实例化**，从而跳过部分后置处理。
+- 常见 BPP 分工：`AutowiredAnnotationBeanPostProcessor` 管注入，`CommonAnnotationBeanPostProcessor` 管 `@PostConstruct`，`AbstractAutoProxyCreator` 管 AOP 代理。
+
+### 事务失效的排查路径
+
+```mermaid
+flowchart TD
+    A[@Transactional 没生效] --> B{类被 Spring 管理了吗?}
+    B -->|没有 @Service/@Component| B1[加注解或检查扫描范围]
+    B -->|是| C{方法被代理拦截到了吗?}
+    C -->|同类内部自调用| C1[拆到另一个 Bean<br/>或注入自身代理]
+    C -->|方法非 public| C2[改成 public<br/>或确认版本行为]
+    C -->|是| D{异常类型对吗?}
+    D -->|受检异常未配置 rollbackFor| D1[加 rollbackFor]
+    D -->|异常被 try-catch 吞掉| D2[重抛或手动 setRollbackOnly]
+    D -->|是| E{环境支持事务吗?}
+    E -->|引擎不支持/多数据源用错管理器| E1[换 InnoDB / 指定 transactionManager]
+    E -->|跨线程 @Async 调用| E2[ThreadLocal 事务上下文丢失]
+    E -->|是| F[事务生效]
+```
+
+图解说明：
+
+- 排查顺序是「从外到内」：先确认 Bean 在不在容器里，再确认代理有没有拦到，最后才看异常与数据库。
+- **同类自调用**是最常见的原因：切面逻辑长在代理壳上，`this.method()` 走的是原始对象，壳被绕过了。
+- 跨线程调用会让事务失效，因为事务上下文存在 `ThreadLocal` 里，新线程拿不到。
 
 ### 7.3 BeanPostProcessor 与 AOP 的衔接
 
@@ -307,6 +549,56 @@ SpringApplication.run(App.class, args)
 | `@ConditionalOnXxx` | 注册前按条件过滤 BeanDefinition（改的是「图纸要不要登记」） |
 
 这张表的价值在于排障时的翻译能力：注解没生效，就沿「注解 → 它修改的 BeanDefinition 属性 → 处理它的 PostProcessor 是否介入」的链条查。
+
+### 注解分类脑图（按「它到底改了图纸的哪个字段」分）
+
+```mermaid
+mindmap
+  root((Spring 常用注解))
+    定义 Bean
+      @Component
+      @Service
+      @Repository
+      @Controller
+      @Bean
+      @Import
+      → 产出一张 BeanDefinition
+    修改图纸属性
+      @Scope 改 scope
+      @Lazy 改 lazyInit
+      @DependsOn 改 dependsOn
+      @Primary 改 primary
+      @Profile / @Conditional 决定要不要登记
+    注入依赖
+      @Autowired
+      @Qualifier
+      @Resource
+      @Inject
+      @Value
+      → populateBean 阶段由 BPP 处理
+    生命周期回调
+      @PostConstruct
+      @PreDestroy
+      → CommonAnnotationBeanPostProcessor
+    装配开关
+      @Configuration
+      @EnableAspectJAutoProxy
+      @EnableTransactionManagement
+      @SpringBootApplication
+      → 触发 BFPP 解析与更多图纸注册
+    行为增强
+      @Transactional
+      @Async
+      @Cacheable
+      @Retryable
+      → 靠 AOP 代理，跨 Bean 调用才生效
+```
+
+图解说明：
+
+- 六大类里，只有第一类「定义 Bean」会**新增**图纸；其余都是在已有图纸上改字段，或者在运行期加工 Bean。
+- 「行为增强」那一类（`@Transactional` / `@Async` / `@Cacheable` / `@Retryable`）全部依赖 AOP 代理，因此共享同一条失效规律：**同类内部自调用不生效**。
+- 排障时按这张脑图自问三句：它属于哪一类？它改的是图纸还是产品？处理它的那个 PostProcessor 真的介入了吗？
 
 ### 10.3 学习路径建议
 

@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # redis<安装>
 
+> **一句话**：安装本身不难，难的是「确认你启动的到底是哪个二进制、哪个配置文件」——`INFO server` 的 `config_file` 字段能救命。
+
 ## 一、背景与安装方式概览
 
 Redis 是用 C 语言编写的内存数据结构服务器，官方主要面向 Linux / Unix 环境发布，源码编译是最通用、最可控的安装方式；在 Windows 上则通常使用第三方或官方提供的预编译包。常见安装路径有四种：
@@ -17,6 +19,54 @@ Redis 是用 C 语言编写的内存数据结构服务器，官方主要面向 L
 4. **容器镜像**（如 Docker，便于环境隔离与快速拉起）。
 
 本篇笔记以 Windows 与 Linux（源码编译）两种方式为主线，记录完整步骤、关键配置项与常见坑点。**涉及版本差异的命令与配置项请以具体版本为准。**
+
+### 1.0 四种安装方式怎么选
+
+```mermaid
+flowchart TD
+    A[要装 Redis] --> B{用在哪里?}
+    B -->|本机学习/开发测试| C{操作系统?}
+    C -->|Windows| D[预编译包解压即用]
+    C -->|Linux/Mac| E[包管理器 或 源码编译]
+    B -->|生产环境| F{需要环境隔离吗?}
+    F -->|是 且 有容器平台| G[Docker 镜像 + 挂载数据卷]
+    F -->|否| H[源码编译 + systemd 托管]
+    E --> I{需要指定版本吗?}
+    I -->|不需要 包管理器最省事| J[apt / yum]
+    I -->|需要 生产推荐| H
+    D --> K[注意: MSOpenTech 版本老<br/>仅用于开发]
+    G --> L[必须挂载 /data 数据卷<br/>否则删容器即丢数据]
+```
+
+图解说明：
+
+- 选择的第一依据不是「哪个方便」，而是**用途**：开发测试可以随便装，生产必须考虑版本可控、进程托管与数据持久化。
+- 源码编译是唯一能完全控制版本与编译选项（如内存分配器）的方式，代价是要自己维护工具链与升级流程。
+- 包管理器装起来一行命令搞定，但版本往往滞后，且可能与源码安装的二进制同时存在，导致「编译了一个、跑的是另一个」。
+- Docker 方式务必挂载数据卷，否则容器重建后 RDB/AOF 全丢，这是最常见的一类事故。
+
+### 1.0.1 安装完成的标准验收
+
+```text
+安装验收清单（逐项打勾）
+
+  [1] 版本对不对      redis-server --version / redis-cli --version
+  [2] 进程在不在      ps -ef | grep redis-server
+  [3] 端口通不通      ss -lntp | grep 6379
+  [4] 加载了哪个配置  redis-cli INFO server | grep config_file
+  [5] 能不能连        redis-cli PING   → PONG
+  [6] 能不能读写      SET/GET/DEL 一轮
+  [7] 密码生没生效    未 AUTH 时写操作应返回 NOAUTH
+  [8] 落盘目录可写    触发一次 BGSAVE，dir 下应出现 dump.rdb
+```
+
+图解说明：
+
+- 这 8 项覆盖了「版本、进程、端口、配置、连通、功能、安全、持久化」，任何一项不通过都不算装好。
+- 第 4 项 `config_file` 是排查「配置改了不生效」的第一现场，比翻启动命令更快。
+- 第 8 项最好实际触发一次 `BGSAVE`，权限问题（`Failed opening the temp RDB file`）在真正需要恢复数据时才会暴露。
+
+
 
 ### 1.1 版本怎么选
 
@@ -40,6 +90,33 @@ Redis 支持 32 位和 64 位。这个需要根据你系统平台的实际情况
 - `redis-check-aof.exe` / `redis-check-rdb.exe`：AOF 与 RDB 文件检查修复工具。
 
 ### 2.1 运行服务端
+
+```mermaid
+sequenceDiagram
+    participant W1 as cmd 窗口 1（服务端）
+    participant S as redis-server.exe
+    participant W2 as cmd 窗口 2（客户端）
+    Note over W1: cd C:\redis
+    W1->>S: redis-server.exe redis.windows.conf
+    S-->>W1: 打印启动日志
+    S-->>W1: Ready to accept connections
+    Note over W1: 前台运行，不能关窗口
+    Note over W2: 另开一个 cmd
+    W2->>S: redis-cli.exe（默认连 127.0.0.1:6379）
+    S-->>W2: 交互提示符 127.0.0.1:6379>
+    W2->>S: ping
+    S-->>W2: PONG
+    Note over W1,S: 关掉窗口 1 = 服务停止，窗口 2 立刻连接失败
+```
+
+图解说明：
+
+- Windows 预编译包是**前台运行**的，服务端窗口必须一直开着；这和 Linux 上 `daemonize yes` 的后台模式不同。
+- 客户端和服务端是两个独立进程，客户端只是通过 TCP 端口连过去，所以可以开任意多个客户端窗口。
+- `PING → PONG` 是最便宜的健康检查；它失败说明服务端没起来、端口不对或被防火墙拦了。
+- 想让窗口 1 消失又能保持服务，需要额外做成 Windows 服务，笔记里不展开，生产建议直接用 Linux。
+
+
 
 在命令行中切换到 `C:\redis` 目录，启动服务端：
 
@@ -76,6 +153,38 @@ PONG
 - Windows 上更推荐把 Redis 作为开发/测试依赖使用，正式部署放到 Linux 服务器或容器中。
 
 ## 三、Linux 源码编译安装
+
+### 3.0 源码编译全流程
+
+```mermaid
+flowchart TD
+    A[下载源码包] --> B[tar -zxvf 解压]
+    B --> C{编译工具链齐吗?}
+    C -->|缺| C1[apt install build-essential tcl<br/>或 yum install gcc make]
+    C1 --> D
+    C -->|齐| D[make]
+    D --> E{jemalloc 报错?}
+    E -->|是| E1[make MALLOC=libc]
+    E1 --> F
+    E -->|否| F[可选 make test 跑测试套件]
+    F --> G[可选 make install<br/>安装到 /usr/local/bin]
+    G --> H[修改 redis.conf<br/>daemonize/bind/protected-mode/requirepass/dir/logfile]
+    H --> I[redis-server 配置文件路径<br/>必须显式传]
+    I --> J{能连上吗?}
+    J -->|NOAUTH| J1[redis-cli -a 密码 或 AUTH]
+    J -->|protected mode| J2[设 requirepass 或调 bind]
+    J -->|connection refused| J3[查 ps/ss 与配置文件路径]
+    J -->|正常| K[redis-cli shutdown 优雅关闭]
+```
+
+图解说明：
+
+- 整条链路上最容易跳过的一步是 `make test`——它能提前暴露编译选项或环境问题，避免带着隐患上线。
+- `make install` 是可选的：不装就只能在源码目录的 `src` 下运行；装了之后直接 `redis-server` 即可，但要注意 PATH 里可能已有包管理器装的旧版本。
+- 启动命令**必须显式带配置文件路径**，否则会按默认配置前台运行、不带密码、只听回环，与预期严重不符。
+- 关闭优先用 `redis-cli shutdown`（会先落盘再退出），不要用 `kill -9`，否则可能损坏 AOF/RDB。
+
+
 
 ### 3.1 上传并解压
 
@@ -329,6 +438,32 @@ dir /var/lib/redis/6380
 关键点：`port`、`pidfile`、`logfile`、`dir`（数据目录）以及开启 AOF 时的文件名都必须区分开。多实例常用于在单台开发机上模拟主从或哨兵环境；生产环境则更推荐"一机一实例"，以便资源隔离与故障定位。
 
 ## 五、常见问题与注意事项
+
+### 5.0 报错速查决策树
+
+```mermaid
+flowchart TD
+    A[启动/连接报错] --> B{进程活着吗?<br/>ps -ef grep redis}
+    B -->|没进程| C{启动时报什么?}
+    B -->|有进程| D{端口在听吗?<br/>ss -lntp grep 6379}
+    C -->|Address already in use| C1[端口被占 改 port 或杀旧进程]
+    C -->|启动后立刻退出| C2[配置文件路径写错<br/>dir/logfile 目录不存在或无权限<br/>bind 地址本机不存在]
+    C -->|Failed opening the temp RDB file| C3[数据目录无写权限]
+    D -->|没监听| D1[bind 写错 或 端口配错]
+    D -->|在监听| E{redis-cli 连得上吗?}
+    E -->|Connection refused| E1[防火墙/安全组拦截<br/>或连错 IP/端口]
+    E -->|DENIED protected mode| E2[设 requirepass（推荐）<br/>或调 bind + protected-mode 并确保隔离]
+    E -->|NOAUTH| E3[先 AUTH 密码<br/>或用 REDISCLI_AUTH 环境变量]
+    E -->|连上了但配置不生效| E4[INFO server 看 config_file<br/>确认加载的是哪个文件]
+```
+
+图解说明：
+
+- 排查顺序固定为「进程 → 端口 → 连接 → 认证 → 配置」，不要跳步，跳步最容易把「配置问题」误判成「网络问题」。
+- `Address already in use` 十有八九是本机已有一个 Redis 实例；多实例部署时端口、pidfile、logfile、dir 必须全部错开。
+- 「配置改了不生效」几乎总是加载了另一个配置文件，`INFO server` 的 `config_file` 是唯一权威答案。
+- 涉及 `protected-mode` 时，优先加密码而不是直接关掉它——关掉保护模式而不做网络隔离是历史事故的主要来源。
+
 
 1. **端口被占用**：启动时报 `Address already in use`，说明 6379 端口已被其他进程占用（可能是另一个 Redis 实例）。用 `ss -lntp | grep 6379` 找到占用者，或在配置中改 `port`。
 2. **连接被拒绝 `Could not connect to Redis at 127.0.0.1:6379: Connection refused`**：服务端未启动、端口写错、或被防火墙拦截。

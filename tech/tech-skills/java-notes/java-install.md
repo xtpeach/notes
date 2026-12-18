@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Java<安装>
 
+> **一句话**：装 JDK 只有三件事要做对——版本与架构选对、`JAVA_HOME` 指向 JDK 根目录、`%JAVA_HOME%\bin` 排在 `Path` 最前面。
+
 ## 一、背景与基本概念
 
 搭建 Java 开发环境是学习 Java 的第一步。完整的环境由三部分组成：
@@ -16,6 +18,35 @@ source: OneNote 本地全文索引导出
 - **JVM（Java Virtual Machine，Java 虚拟机）**：真正执行字节码（`.class`）的程序，是「一次编写，到处运行」的关键。
 
 三者的包含关系是 `JDK ⊃ JRE ⊃ JVM`。JDK 8 之后官方安装包默认不再单独提供 JRE 目录（改为在 JDK 内通过 `jlink` 按需裁剪运行时），所以配置路径时要以实际下载的包结构为准，**以具体版本为准**。
+
+三者从外到内的嵌套关系，以及各自负责什么，可以用一张图表示：
+
+```mermaid
+flowchart TB
+    subgraph JDK["JDK（开发工具包）—— 开发者用"]
+        direction TB
+        T["bin: javac / jar / javadoc / jdb / jps / jstack"]
+        subgraph JRE["JRE（运行时环境）—— 运行用"]
+            direction TB
+            L["核心类库 lib: java.* / javax.*"]
+            subgraph JVM["JVM（虚拟机）—— 执行字节码"]
+                direction TB
+                C["类加载器"]
+                E["执行引擎: 解释器 + JIT"]
+                M["运行时数据区: 堆 / 栈 / 方法区"]
+            end
+        end
+    end
+    SRC[".java 源码"] -->|javac 编译| CLS[".class 字节码"]
+    CLS -->|java 命令加载| JVM
+```
+
+图解说明：
+
+- 三层是**包含**关系：JDK ⊃ JRE ⊃ JVM。装了 JDK 就等于同时拥有 JRE 与 JVM，不需要另外下载。
+- 分界线在「要不要写代码」：只要跑别人的 jar，JRE 就够；要自己编译，就必须有 JDK（`javac` 只存在于 JDK 的 `bin`）。
+- `javac` 负责把 `.java` 编译成与平台无关的 `.class`，`java` 负责启动 JVM 加载并执行它——所以 `java -version` 与 `javac -version` 是两套独立命令，版本不一致就说明环境配错了。
+- JDK 9 之后官方安装包通常不再单独提供 `jre/` 目录，运行时由 `jlink` 按需裁剪，**以实际下载的包结构为准**。
 
 在动手安装前，建议先明确两件事：
 
@@ -41,6 +72,18 @@ http://www.oracle.com/technetwork/java/javase/downloads/index.html
 
 ### 2. 版本与安装包形态怎么选
 
+常见的 OpenJDK 发行版（安装流程一致，差别主要在许可与支持周期，**具体支持策略以各发行版官网为准**）：
+
+| 发行版 | 特点 | 适用场景 |
+| --- | --- | --- |
+| Eclipse Temurin（Adoptium） | 社区广泛使用，提供多种平台安装包 | 通用首选 |
+| Amazon Corretto | 亚马逊维护，长期支持 | AWS 环境、容器基础镜像 |
+| Azul Zulu | 平台覆盖广，含 ARM 版本 | 需要冷门平台时 |
+| Oracle JDK | 商业许可较严格 | 有明确 Oracle 支持合同时 |
+| 系统自带 OpenJDK | 版本落后、补丁节奏随发行版 | 仅临时验证，不建议生产使用 |
+
+### 3. 安装包形态怎么选
+
 | 场景 | 建议 |
 | --- | --- |
 | 学习 / 本地开发 | 免安装 `.zip` / `.tar.gz`，解压即用，不污染系统 |
@@ -49,6 +92,38 @@ http://www.oracle.com/technetwork/java/javase/downloads/index.html
 | 企业生产 | 与团队规定的发行版和版本号保持一致，最好统一基础镜像 |
 
 ## 三、Windows 环境变量配置
+
+先看整条安装链路，后面每一步都是其中一环：
+
+```mermaid
+flowchart TD
+    A[确定版本与发行版<br/>LTS: 8 / 11 / 17 / 21] --> B{操作系统与架构?}
+    B -->|Windows| C1[.exe 安装版 / .zip 免安装版]
+    B -->|Linux| C2[.tar.gz 解压到 /opt 或 /usr/local]
+    B -->|macOS| C3[.dmg / .tar.gz]
+    C1 --> D[装到无空格无中文的目录<br/>如 D:\Java\jdk1.8.0_31]
+    C2 --> D2[先 rpm -qa 清理系统自带 JDK<br/>再 tar 解压 + ln 软链接]
+    C3 --> D
+    D --> E[配置 JAVA_HOME<br/>指向 JDK 根目录]
+    D2 --> E2[写 /etc/profile<br/>export JAVA_HOME + PATH]
+    E --> F[Path 追加 %JAVA_HOME%\bin<br/>放在其它 Java 之前]
+    E2 --> F2["export PATH=${JAVA_HOME}/bin:$PATH<br/>（切勿整体覆盖 PATH）"]
+    F --> G[重开终端 / 重启 IDE]
+    F2 --> G
+    G --> H{验证}
+    H -->|java -version 与 javac -version 一致| I[环境可用]
+    H -->|版本不一致 / 命令找不到| J[查 where java / which -a java<br/>调 Path 顺序]
+    J --> F
+```
+
+图解说明：
+
+- 整条链路上真正容易出错只有三处：**装错架构**、**路径带空格或中文**、**`Path` 顺序把别的 Java 排在前面**。
+- Windows 与 Linux 的差别只在「配置写在哪里」：Windows 写系统环境变量，Linux 写 `/etc/profile`（全局）或 `~/.bashrc`（当前用户）。
+- 验证这一步不能省。`java -version` 与 `javac -version` 必须**同时**看，只看一个会漏掉「JRE 排在 JDK 前面」的错配。
+- 「重开终端」是硬性要求：环境变量在进程启动时快照，已开着的 cmd／IDE 不会自动刷新。
+
+
 
 Windows 上建议使用**系统变量**（对所有用户生效）而不是用户变量。
 
@@ -98,6 +173,35 @@ CLASSPATH
 - `%JAVA_HOME%\jre\bin` 是 JDK 8 及更早版本的 JRE 目录，主要用于老版本中 `appletviewer`、部分桌面程序或 Tomcat 找 JVM。JDK 9 以后通常没有独立的 `jre` 目录，这一项可以省略，**以具体版本为准**；
 - 在 Windows 的图形界面里编辑 Path，Win10 以后是一行一行添加的，尽量**不要把多个路径挤在一行用分号分隔**，否则改动时容易误删；
 - **不要把 JDK 的 `bin` 和 JRE 的 `bin` 顺序搞反**。如果系统里另有 JRE，`java` 可能被解析到别的版本上，出现「`java -version` 显示 1.8，`javac -version` 显示 17」这种典型错配。
+
+三个变量之间的关系，以及命令是怎么被找到的：
+
+```text
+JAVA_HOME = D:\Java\jdk1.8.0_31            ← 纯路径，无空格、无中文、末尾无分隔符
+      │
+      ├── %JAVA_HOME%\bin        → java / javac / jar / jps / jstack ...
+      ├── %JAVA_HOME%\jre\bin    → JDK 8 及更早才有；JDK 9+ 通常无此目录
+      └── %JAVA_HOME%\lib        → 核心类库（老版本手工配 CLASSPATH 才需要）
+
+在 cmd 里敲 java 时，Windows 的查找顺序：
+   ① 当前目录
+   ② Path 变量里从上到下逐条匹配 java.exe
+   ③ 第一个命中的胜出，后面的永远不会被执行
+
+   Path 示例（顺序很重要）：
+     D:\Java\jdk1.8.0_31\bin        ← 期望的 JDK 排最前
+     C:\Program Files\...\jre\bin    ← 若它排在前面，java 就会被解析成 JRE
+     C:\Windows\system32
+     ...
+   错配症状：java -version 显示 1.8，javac -version 显示 17
+```
+
+图解说明：
+
+- `JAVA_HOME` 只是**一个字符串变量**，它自己不会让 `java` 命令可用；真正起作用的是 `Path` 里那行 `%JAVA_HOME%\bin`。
+- `Path` 是「从上到下、第一个命中即停」的，所以多版本共存时**顺序决定一切**，`where java` 列出的第一个路径就是实际生效的那个。
+- 把 JDK 的 `bin` 与 JRE 的 `bin` 顺序弄反，就会出现「`java` 是旧版、`javac` 是新版」的经典错配。
+- `CLASSPATH` 与 `Path` 无关：前者告诉 JVM 去哪找 `.class`，后者告诉操作系统去哪找 `.exe`。JDK 9 以后前者一般不用配。
 
 ### 4. Windows 配置步骤（图形界面）
 
@@ -258,6 +362,30 @@ JAVA_HOME = /opt/java/jdk-17.0.9
 8. **生产环境别用系统自带 OpenJDK**：发行版仓库里的版本往往落后且打补丁节奏不同，升级 JDK 需要走运维流程，升级成本高。建议统一用基础镜像内置的固定版本。
 9. **版本敏感内容**：JDK 9+ 无独立 `jre` 目录；`CLASSPATH` 默认不必配置；`java -version` 的输出格式在 JDK 9 以后从 `1.8.0_171` 变成 `17.0.9`；模块化、废弃 API 等差异都**以具体版本为准**，升级前务必查看对应发行说明。
 
+把上面 9 条压缩成一棵决策树，敲命令前先照着走一遍：
+
+```mermaid
+flowchart TD
+    A[敲 java 或 javac 报错] --> B{命令完全找不到?<br/>not recognized / command not found}
+    B -->|是| C{where java / which -a java<br/>有输出吗?}
+    C -->|没有| D[Path 里没有 %JAVA_HOME%\bin<br/>→ 补上并重开终端]
+    C -->|有| E[装的是 JRE 或目录写错<br/>→ 核对 JAVA_HOME 指向]
+    B -->|否| F{java 与 javac 版本一致?}
+    F -->|不一致| G[多版本共存，Path 顺序问题<br/>→ 把期望版本 bin 提到最前]
+    F -->|一致| H{命令能跑但脚本报错?}
+    H -->|找不到文件/路径被截断| I[JAVA_HOME 含空格或中文<br/>或末尾多了分号斜杠]
+    H -->|找不到类| J[CLASSPATH 漏了 .<br/>或不在 class 所在目录执行]
+    H -->|sudo 找不到 java| K[/etc/profile 对非登录 shell 不生效<br/>→ 写 /etc/environment 或 secure_path]
+    H -->|改了不生效| L[终端/IDE 进程未刷新<br/>→ 重开窗口或重启 IDE]
+```
+
+图解说明：
+
+- 第一刀切在「命令到底存不存在」，它决定了是 `Path` 问题还是别的问题，能一次排除一半情况。
+- 「版本不一致」几乎总是多版本共存导致，用 `where java`／`which -a java` 列出**全部**候选路径，比反复改 `JAVA_HOME` 更快定位。
+- 「改了不生效」是最高频的假故障：环境变量是进程启动时快照的，必须重开终端或重启 IDE。
+- 路径里出现空格、中文、末尾多余分隔符，是老构建脚本（批处理、Tomcat `catalina.bat`）里最难查的一类错，因为报错信息完全不指向真正原因。
+
 ## 六、IDE 中的 JDK 配置
 
 命令行装好 JDK 只是第一步，IDE 也需要正确关联：
@@ -281,6 +409,35 @@ JAVA_HOME = /opt/java/jdk-17.0.9
 ## 七、多版本共存与切换
 
 一台机器上同时维护多个 JDK 版本是常态，常见做法：
+
+多版本共存的本质是「**同一个 `java` 命令名，指向不同的物理目录**」，切换方式只是改了哪一层指向：
+
+```mermaid
+flowchart LR
+    subgraph WIN["Windows"]
+        W1["改系统变量 JAVA_HOME<br/>D:\Java\jdk-17.0.9"] --> W2["Path 里写 %JAVA_HOME%\bin<br/>一处改动全局生效"]
+        W3["或直接改 Path<br/>把需要的 bin 提到最前"] --> W4["不推荐：多行 Path 易误删"]
+    end
+    subgraph LNX["Linux / macOS"]
+        L1["软链接 /opt/jdk → /opt/jdk-17.0.9"] --> L2["换版本 = 重做链接"]
+        L3["update-alternatives --config java"] --> L4["注册多版本，交互选择"]
+        L5["SDKMAN: sdk use java 17.0.9-tem"] --> L6["可按目录自动切换"]
+    end
+    W2 --> M[实际生效的 java.exe / java]
+    W4 --> M
+    L2 --> M
+    L4 --> M
+    L6 --> M
+    M --> N["注意：IDE 与 Maven/Gradle<br/>各自独立读 JAVA_HOME<br/>切换后要分别确认"]
+```
+
+图解说明：
+
+- 推荐用 `JAVA_HOME` + `%JAVA_HOME%\bin` 的组合，因为 `Path` 里只出现**一处** Java 路径，切换版本时不会漏改。
+- Linux 下的软链接方案等价于「可变的 `JAVA_HOME`」，升级 JDK 时只需把链接指到新目录，脚本里写的 `/opt/jdk` 完全不用改。
+- SDKMAN 的优势是「按目录自动切换」：进入某个项目目录就自动用项目要求的版本，适合同时维护多个老项目。
+- 无论哪种切换方式，都只影响**新启动的进程**；已经跑着的终端、IDE、Maven 守护进程仍用旧值，这是「切了没反应」的原因。
+
 
 **Windows**
 
@@ -329,6 +486,39 @@ set PATH=%JAVA_HOME%\bin;%PATH%
 | `include/` | JNI 所需的 C/C++ 头文件 |
 | `conf/` | JDK 9+ 的配置文件目录（如 `logging.properties`） |
 | `release` | 纯文本，记录当前 JDK 的版本、构建号与模块信息 |
+
+把它画成目录树，再加上「哪一层对应哪个变量」就一目了然：
+
+```text
+D:\Java\jdk1.8.0_31\            ← JAVA_HOME 指向这里（JDK 根目录，不是 jre）
+├── bin\                        ← Path 里要加 %JAVA_HOME%\bin
+│   ├── java.exe                  启动 JVM，运行 .class
+│   ├── javac.exe                 编译器：.java → .class
+│   ├── jar.exe                   打包 / 解包
+│   ├── javadoc.exe               生成 API 文档
+│   └── jps / jstack / jmap / jstat / jcmd   线上排障工具集
+├── lib\                        ← 核心类库与工具模块（JDK 8 有 tools.jar、rt.jar）
+├── jre\                        ← 仅 JDK 8 及更早版本存在；JDK 9+ 通常没有
+│   └── bin\                      老版本的 %JAVA_HOME%\jre\bin
+├── include\                    ← JNI 所需的 C/C++ 头文件
+├── conf\                       ← JDK 9+ 的配置（如 logging.properties）
+├── db\                         ← JDK 9+ 自带 Derby（部分发行版有）
+└── release                     ← 纯文本：版本号、构建号、模块信息
+
+命令行工具的分工（排障时最常用）：
+   jps        ── 有哪些 Java 进程、主类是什么
+   jstack     ── 线程堆栈：死锁、CPU 飙高
+   jmap       ── 堆配置与使用情况、堆转储
+   jstat      ── GC 统计采样
+   jcmd       ── 万能入口，如 VM.flags 看启动参数
+```
+
+图解说明：
+
+- `JAVA_HOME` 必须指向**根目录**而不是 `jre`；指向 `jre` 时 `javac` 不存在，编译会直接失败。
+- JDK 8 的 `jre\bin` 里没有 `javac`，只有运行时命令——这是「`java` 能用但 `javac` 找不到」的根因。
+- JDK 9 以后 `jre\` 目录消失、`lib\` 变成模块化结构，所以**配置路径前先看一眼实际目录**，不要照抄旧教程。
+- `bin` 下的诊断命令（`jps`/`jstack`/`jstat`/`jcmd`）是「环境装好后立刻会用到的」，其余命令日常基本用不到。
 
 环境装好后，排查线上问题最常用的几条命令：
 

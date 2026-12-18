@@ -9,6 +9,8 @@ source: OneNote 本地全文索引导出
 
 GC 参数设置
 
+> **一句话**：GC 参数不是「把某个值调大」，而是按「定资源边界 → 划分堆结构 → 选收集器 → 开日志 → 依数据迭代」的顺序做决策，顺序不能颠倒。
+
 ## 一、背景：为什么 GC 参数值得单独调
 
 Java 把内存管理交给了垃圾收集器（Garbage Collector，GC），开发者不用手动 `free`。代价是：GC 的行为完全由 JVM 参数决定，而默认值是**通用折中**的产物——它要在「启动快、内存省、吞吐高、停顿短」之间找一个平衡点，不为任何一种具体业务优化。
@@ -24,6 +26,64 @@ Java 把内存管理交给了垃圾收集器（Garbage Collector，GC），开�
 所以 GC 参数设置的目标不是「把某个参数调大」，而是：**先让 JVM 感知正确的资源边界 → 划分堆结构 → 选合适的收集器 → 打开足够的日志 → 依据数据迭代**。顺序不能颠倒。
 
 下面按原笔记的四组分类，把每个参数的含义、作用机理、取值建议和风险点展开。
+
+```mermaid
+mindmap
+  root((GC 参数))
+    划内存
+      InitialHeapSize / MaxHeapSize
+      NewSize / MaxNewSize / -Xmn
+      SurvivorRatio / NewRatio
+      MetaspaceSize / MaxMetaspaceSize
+      ReservedCodeCacheSize
+    选收集器
+      新生代 ParNew / Parallel Scavenge
+      老年代 CMS / Serial Old
+      G1 / ZGC / Shenandoah
+      ParallelGCThreads / ConcGCThreads
+    控行为
+      CMSInitiatingOccupancyFraction
+      UseCMSCompactAtFullCollection
+      CMSFullGCsBeforeCompaction
+      CMSClassUnloadingEnabled
+      ExplicitGCInvokesConcurrent
+      MaxTenuringThreshold
+    开日志
+      PrintGCDetails / 时间戳
+      PrintHeapAtGC
+      PrintTenuringDistribution
+      PrintGCApplicationStoppedTime
+      -Xlog:gc* 统一日志
+    省内存
+      UseCompressedOops
+      UseCompressedClassPointers
+```
+
+图解说明：
+
+- 五个分支对应调优的五个阶段：**划内存 → 选收集器 → 控行为 → 开日志 → 省内存**，前两步是地基，后三步是微调。
+- 「开日志」虽然排在第四，但**实际动手顺序必须提前**——没有日志就不知道该动哪个参数。
+- 「省内存」这一支最容易被忽略：堆一旦 ≥ 32 GB，压缩指针自动关闭，同样的业务内存占用会明显上涨。
+
+```mermaid
+flowchart LR
+    A[拿到一台机器 / 一个容器] --> B{"JVM 版本是否<br/>支持容器感知?"}
+    B -->|"JDK 8u191 之前"| C["手动设 -Xmx<br/>或 UnlockExperimentalVMOptions<br/>+ UseCGroupMemoryLimitForHeap"]
+    B -->|"JDK 8u191+ / 11+"| D["UseContainerSupport + MaxRAMPercentage"]
+    C --> E["定堆上限：<br/>容器内存 × 70%~75%"]
+    D --> E
+    E --> F["-Xms = -Xmx 固定堆"]
+    F --> G["NewSize = MaxNewSize 定新生代"]
+    G --> H["SurvivorRatio 定 Eden/Survivor"]
+    H --> I["必设 MaxMetaspaceSize"]
+    I --> J[选收集器并开日志]
+```
+
+图解说明：
+
+- 第一步永远是**让 JVM 感知到正确的内存边界**，否则后面所有比例都是按错误的分母算的。
+- 容器里最危险的默认值不是堆太小，而是堆**按宿主机内存推导**——容器被 OOM Killer 杀掉时 Java 层看不到任何异常。
+- `-Xms` = `-Xmx`、`NewSize` = `MaxNewSize` 这两条「固定大小」原则，目的是让分代边界和 GC 策略在运行期不漂移。
 
 ## 二、内存大小分配
 
@@ -99,6 +159,59 @@ HotSpot 默认值是 8，即 `Eden : Survivor = 8 : 1`。默认 8 的依据是�
 
 **重要细节：`-XX:SurvivorRatio` 对应的 Survivor 大小有下限。** 如果算出的 Survivor 太小（不足某个阈值），HotSpot 会自动调整 Eden/Survivor 比例，此时日志里的实际比例可能与设置的 `SurvivorRatio` 不一致。这是「我明明设了 SurvivorRatio=8，为什么日志里 Eden 不是 8/10」这类困惑的常见来源。观测方式是打开 `-XX:+PrintHeapAtGC` 看实际数值。
 
+```text
+新生代（SurvivorRatio=8，默认）
+
+  ┌──────────────────────────┬─────────┬─────────┐
+  │        Eden  (8/10)      │ From 1/10│ To 1/10 │
+  │   新对象都在这里分配      │ 有存活对象│  始终空 │
+  └──────────────────────────┴─────────┴─────────┘
+                 │ Eden 写满
+                 ▼  触发 Minor GC（复制算法，STW）
+  ┌──────────────────────────┬─────────┬─────────┐
+  │        Eden  清空         │  清空    │ 存活对象│
+  │                          │         │ 复制过来 │
+  └──────────────────────────┴─────────┴─────────┘
+                 │ 交换角色（From ⇄ To）
+                 ▼
+  ┌──────────────────────────┬─────────┬─────────┐
+  │        Eden  清空         │ 存活对象│  始终空 │
+  │      继续接收新对象       │ 年龄 +1 │         │
+  └──────────────────────────┴─────────┴─────────┘
+
+  两条「逃逸」路径：
+    ① 年龄 >= 晋升阈值（MaxTenuringThreshold，动态下调）
+    ② To 区装不下 / 同年龄对象总大小超过 Survivor 一半（动态年龄判定）
+        └─► 直接晋升老年代（分配担保）
+```
+
+图解说明：
+
+- 每一轮 Minor GC 后，**总有一个 Survivor 是空的**，这是复制算法的硬性要求，也是「只浪费 10% 空间」的代价。
+- 对象每熬过一轮 GC 年龄 +1，晋升有两条路：**年龄到阈值**，或**To 区装不下**（提前晋升）。
+- 「To 区装不下」是线上最常见的晋升元凶——它意味着 Survivor 太小（调大 `SurvivorRatio` 的分母）或存活对象太多（调大新生代）。
+
+```mermaid
+flowchart TD
+    A["Eden 写满 → Minor GC 开始"] --> B["从 GC Roots 出发标记存活对象"]
+    B --> C["Eden 存活对象 → 复制到 To"]
+    C --> D{"From 中对象年龄<br/>是否达到晋升阈值?"}
+    D -->|是| E["晋升到老年代"]
+    D -->|否| F["复制到 To，年龄 +1"]
+    F --> G{"To 区装得下?"}
+    G -->|装不下| E
+    G -->|装得下| H["Eden / From 整体清空"]
+    E --> H
+    H --> I["From ⇄ To 交换角色"]
+    I --> J["To 保持为空，Eden 继续分配"]
+```
+
+图解说明：
+
+- 复制算法只搬运**存活对象**，所以新生代 GC 的成本与「存活量」成正比，与「垃圾量」无关。
+- 晋升（箭头指向老年代的那条线）是年轻代垃圾进入老年代的唯一通道，也是 Full GC 的主要推手。
+- 整个过程是 STW 的，停顿时间 ≈ 存活对象复制时间，所以「存活少 → 停顿短」是新生代调优的核心直觉。
+
 ### 2.4 方法区大小（元空间）
 
 ```bash
@@ -147,6 +260,38 @@ java.lang.OutOfMemoryError: Metaspace
 
 ## 三、垃圾回收器
 
+```mermaid
+flowchart TD
+    A[选收集器] --> B{"JDK 版本?"}
+    B -->|"JDK 8 及更早"| C{"首要目标?"}
+    C -->|吞吐优先| D["Parallel Scavenge + Parallel Old<br/>-XX:+UseParallelGC"]
+    C -->|停顿优先| E["ParNew + CMS<br/>-XX:+UseParNewGC<br/>-XX:+UseConcMarkSweepGC"]
+    C -->|内存很小 / 单核| F["Serial + Serial Old<br/>-XX:+UseSerialGC"]
+    B -->|"JDK 9 ~ 13"| G["G1（JDK 9+ 默认）<br/>-XX:+UseG1GC<br/>CMS 已废弃"]
+    B -->|"JDK 14+"| H{"堆大小与停顿要求?"}
+    H -->|"堆 < 数十 GB，停顿可接受"| G
+    H -->|"大堆 + 停顿极低"| I["ZGC / Shenandoah<br/>-XX:+UseZGC"]
+    E -.->|"CMS 在 JDK 14 已移除<br/>必须迁移"| G
+```
+
+图解说明：
+
+- 收集器选择的第一约束是 **JDK 版本**：CMS 在 JDK 9 废弃、JDK 14 移除，指定会直接启动失败。
+- 「吞吐优先」和「停顿优先」是两条互斥路线：Parallel 系用停顿换吞吐，CMS/G1/ZGC 用 CPU 与内存换停顿。
+- 选错收集器时，后面的细粒度参数调优基本是白费力气——所以**收集器要先于参数确定**。
+
+### 3.0 常见组合对比
+
+| 组合 | 适用 JDK | 目标 | 主要代价 |
+| --- | --- | --- | --- |
+| Serial + Serial Old | 全版本 | 内存最小、实现最简单 | 单线程，停顿长 |
+| Parallel Scavenge + Parallel Old | JDK 8 默认 | 吞吐量最高 | 停顿不可控 |
+| ParNew + CMS | JDK 8 及更早（CMS 于 JDK 14 移除） | 停顿短 | CPU 敏感、内存碎片、Concurrent Mode Failure |
+| G1 | JDK 9+ 默认 | 可预测停顿 + 大堆友好 | 额外内存（Remembered Set），小堆下未必优于 Parallel |
+| ZGC / Shenandoah | JDK 15+（ZGC 转正） | 极低停顿 | CPU 与内存开销更高，生态成熟度随版本演进 |
+
+> 表中「适用 JDK」为业界普遍情况，具体可用性以目标 JDK 版本文档为准。
+
 ### 3.1 新生代：ParNew
 
 ```bash
@@ -176,6 +321,29 @@ CMS（Concurrent Mark Sweep，并发标记清除）是 JDK 5 引入、以**缩�
 [3] 重新标记 (Remark)            STW，修正并发标记期间因用户线程运行导致标记变动
 [4] 并发清除 (Concurrent Sweep)  并发，清除死亡对象（不整理，留下内存碎片）
 ```
+
+```mermaid
+sequenceDiagram
+    participant U as 用户线程
+    participant G as GC 线程（CMS）
+    Note over U,G: 老年代占用达到 CMSInitiatingOccupancyFraction
+    G->>U: [1] 初始标记 Initial Mark（STW，很短）
+    Note over U,G: 应用暂停，仅标记 GC Roots 直接关联对象
+    U-->>G: 恢复运行
+    G->>G: [2] 并发标记 Concurrent Mark（最耗时，与应用并发）
+    U-->>G: 并发期间修改引用 → 记入脏卡 Dirty Card Queue
+    G->>U: [3] 重新标记 Remark（STW，修正标记）
+    Note over U,G: 可配合 CMSScavengeBeforeRemark 先清年轻代
+    U-->>G: 恢复运行
+    G->>G: [4] 并发清除 Concurrent Sweep（不整理，留下碎片）
+    Note over U,G: 若期间老年代被填满 → Concurrent Mode Failure → 退化为 Serial Old 全堆 STW
+```
+
+图解说明：
+
+- 四个阶段里只有 **①初始标记** 和 **③重新标记** 需要暂停用户线程，②④ 都与业务并发执行，这是 CMS 停顿短的全部秘密。
+- ③重新标记的耗时取决于「并发期间应用改了多少引用」——脏卡越多越慢，所以常配 `-XX:+CMSScavengeBeforeRemark` 先清空年轻代。
+- ④并发清除**不移动对象**，因此留下内存碎片；碎片导致大对象分配失败（promotion failed），只能靠 Full GC 时的压缩来治。
 
 CMS 的核心优势：把最耗时的「标记」和「清除」都做成并发的，只有初始标记和重新标记需要暂停用户线程，因此停顿时间远低于 Serial Old / Parallel Old。
 

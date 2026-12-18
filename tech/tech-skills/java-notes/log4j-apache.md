@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Log4j<apache>
 
+> **一句话**：Log4j 把「记不记（Logger）」「记到哪（Appender）」「记成什么样（Layout）」三件事拆成正交的三个部件，用一份配置文件把日志从 `println` 变成可运维的基础设施。
+
 log4j = log for java，是 Apache 基金会下的 Java 日志框架，也是 Java 生态里历史最悠久、使用最广泛的日志组件之一。早期 Java 项目几乎清一色用 Log4j 1.x；如今新项目更多使用 Log4j 2.x 或 SLF4J + Logback 组合。本文以 **Log4j 1.x（`org.apache.log4j.*`）** 为主线，因为它正是原始笔记中配置示例所用的版本，并在最后补充 Log4j 2 与安全相关的重要说明。
 
 使用 Log4j 的基本两步：
@@ -36,6 +38,27 @@ Log4j 的核心设计就是把日志这件事拆成三个正交的关注点：
 
 三者的关系是：**Logger 收到日志请求 → 级别够格 → 交给所有绑定的 Appender → 每个 Appender 用自己的 Layout 格式化后输出**。
 
+```mermaid
+flowchart LR
+    APP["业务代码<br/>log.info(...)"] --> L["Logger<br/>按 level 与包名决定记不记"]
+    L -->|级别不够| DROP["直接丢弃<br/>不产生格式化开销"]
+    L -->|级别够格| A1["Appender A<br/>ConsoleAppender"]
+    L --> A2["Appender B<br/>DailyRollingFileAppender"]
+    L --> A3["Appender C<br/>Socket / JDBC / SMTP"]
+    A1 --> LA["Layout A<br/>PatternLayout"]
+    A2 --> LB["Layout B<br/>HTMLLayout"]
+    A3 --> LC["Layout C<br/>SimpleLayout"]
+    LA --> OUT1["System.out"]
+    LB --> OUT2["logs/info.log"]
+    LC --> OUT3["远端 / 数据库 / 邮件"]
+```
+
+图解说明：
+
+- 三个部件是**正交**的：同一个 Logger 可以同时挂多个 Appender，每个 Appender 又可以用不同 Layout，所以「一条日志同时出现在控制台和文件、格式还不一样」是正常现象。
+- 「记不记」只由 Logger 的级别决定，「记成什么样」由 Appender 绑定的 Layout 决定，两者互不影响。
+- 级别不够时 Logger 在第一关就返回，Appender 与 Layout 完全不参与——这是日志框架「便宜」的前提，但调用处不能提前做字符串拼接。
+
 ### 1.2 日志级别（Level）
 
 Log4j 的级别按优先级**从高到低**排列：
@@ -56,6 +79,31 @@ OFF > FATAL > ERROR > WARN > INFO > DEBUG > ALL
 
 级别的判定是"**高于或等于配置的级别才输出**"。例如配置为 `INFO`，那么 `DEBUG` 及其以下不打印，`INFO`、`WARN`、`ERROR`、`FATAL` 都会打印。
 
+```text
+                    ┌───────────┐
+                    │    OFF    │  关闭一切
+                    ├───────────┤
+                    │   FATAL   │  程序无法继续
+                    ├───────────┤
+                    │   ERROR   │  出错但能继续   ← 常用
+                    ├───────────┤
+                    │   WARN    │  潜在问题       ← 常用
+                    ├───────────┤
+                    │   INFO    │  里程碑事件     ← 常用
+                    ├───────────┤
+                    │   DEBUG   │  调试细节       ← 常用
+                    ├───────────┤
+                    │    ALL    │  开启一切
+                    └───────────┘
+      越往上越严重、越应该少打；配某个级别 = 「该级别及以上」全部输出
+```
+
+图解说明：
+
+- 判定规则是「高于或等于配置级别才输出」，所以配 `INFO` 时 `DEBUG` 被丢弃，而 `INFO`/`WARN`/`ERROR`/`FATAL` 都会输出。
+- 金字塔越往上越严重、越应该少打：生产环境通常停在 INFO 或 WARN，排查问题时才临时下探 DEBUG。
+- FATAL 与 ERROR 语义高度重叠、ALL/OFF 只在极端场景使用，所以工程上只推荐中间四级。
+
 ## 二、配置文件与基本语法
 
 Log4j 1.x 常用的配置方式有三种：
@@ -65,6 +113,27 @@ Log4j 1.x 常用的配置方式有三种：
 3. 代码中调用 `PropertyConfigurator` / `DOMConfigurator` 手动加载
 
 默认情况下，Log4j 会在 classpath 根目录下找 `log4j.properties`；找不到就输出 `log4j:WARN No appenders could be found for logger`。
+
+```mermaid
+flowchart TD
+    S["JVM 启动 / 首次取 Logger"] --> Q{"代码里调用了<br/>PropertyConfigurator / DOMConfigurator ?"}
+    Q -->|是| C1["按指定路径加载配置文件"]
+    Q -->|否| P{"有 -Dlog4j.configuration<br/>系统属性?"}
+    P -->|有| C2["按属性指定的 URL 加载"]
+    P -->|没有| D{"classpath 根目录有<br/>log4j.properties / log4j.xml ?"}
+    D -->|有| C3["自动加载"]
+    D -->|没有| W["输出 log4j:WARN<br/>No appenders could be found"]
+    C1 --> R["解析成 Logger / Appender / Layout 对象树"]
+    C2 --> R
+    C3 --> R
+    R --> OK["此后所有 log.xxx 调用按配置生效"]
+```
+
+图解说明：
+
+- 三条加载路径的优先级：代码显式加载 > `-Dlog4j.configuration` > classpath 自动发现；显式加载之后再次调用即可热更新配置。
+- 「找不到配置文件」**不会抛异常中断应用**，只是打印一条 `log4j:WARN` 然后所有日志静默丢弃——「日志突然全没了」要先查这条警告。
+- 配置解析发生在启动期，是应用里较重的一次 IO；单元测试里频繁重建配置会明显拖慢用例。
 
 ### 2.1 rootLogger
 
@@ -227,6 +296,30 @@ log4j.appender.CONSOLE.layout.ConversionPattern=%d{yyyy-MM-dd HH\:mm\:ss,SSS} [%
 - `ConversionPattern` 中的 `\:`、`\n` 是 **properties 文件的转义**：`:` 和 `=` 在 properties 里是键值分隔符，所以出现在值里要转义。写成 `\\:` 也可（properties 解析时 `\:` 等价于 `:`）。
 - 该 pattern 用了 `%l`（含行号），每条日志都要抓栈，**吞吐高的服务要注意性能**。
 
+```text
+一条 ERROR 日志经过的关卡（对应上面的示例配置）
+
+  log.error(...)
+        │
+        ▼
+  rootLogger 级别 = DEBUG  ──► 通过（DEBUG 已是最低的常用级别）
+        │
+        ├──► CONSOLE appender（无 Threshold）──► 控制台      ✔
+        ├──► DEBUG   appender  Threshold=DEBUG ──► debug.log  ✔
+        ├──► INFO    appender  Threshold=INFO  ──► info.log   ✔
+        ├──► WARN    appender  Threshold=WARN  ──► warn.log   ✔
+        └──► ERROR   appender  Threshold=ERROR ──► error.log  ✔
+
+  结论：一条 ERROR 会写进 4 个文件 + 控制台 = 日志重复落盘
+  要严格隔离必须加 Filter（LevelMatchFilter / LevelRangeFilter），以具体版本为准
+```
+
+图解说明：
+
+- rootLogger 是「总闸」，Appender 的 Threshold 是「分闸」，两级都通过才真正写出。
+- Threshold 用的是「高于等于」语义而不是「等于」，所以按级别分文件一定会重复，这是磁盘被日志撑爆最常见的原因。
+- 真要「只收某一个级别」，得靠 Filter 而不是 Threshold。
+
 ### 3.2 按包名细粒度控制
 
 ```properties
@@ -279,6 +372,32 @@ public class Demo {
 }
 ```
 
+```mermaid
+sequenceDiagram
+    participant B as 业务代码
+    participant L as Logger
+    participant A as Appender
+    participant Y as Layout
+    participant O as 输出目标
+    B->>L: log.info("应用启动完成")
+    L->>L: 级别判定（配置级别不高于 INFO ?）
+    alt 级别不够
+        L-->>B: 直接返回，不产生格式化开销
+    else 级别够格
+        L->>A: 生成 LoggingEvent 并分发给所有绑定的 Appender
+        A->>A: Threshold 二次过滤
+        A->>Y: 交给绑定的 Layout
+        Y->>Y: 按 ConversionPattern 拼串<br/>(%l / %C / %L / %F 需抓调用栈)
+        Y->>O: 写出（控制台 / 文件 / 网络）
+    end
+```
+
+图解说明：
+
+- 级别不够时 Logger 在第一关就返回，Appender 与 Layout 完全不参与——前提是调用处没有先做字符串拼接。
+- 一旦级别通过，成本主要落在 Layout 的 pattern 拼串上，其中 `%l`/`%C`/`%L`/`%F` 需要遍历调用栈，是最贵的一项。
+- Appender 的 Threshold 是第二道闸，「Logger 开得低 + Appender Threshold 高」是最省 IO 的组合。
+
 ### 4.2 加载外部配置文件
 
 ```java
@@ -321,6 +440,38 @@ Log4j 1.x 已经**停止维护（EOL）**，官方明确不建议新项目使用
 | SLF4J + Log4j 2 | 门面 + 高性能实现，常见于大吞吐服务 |
 
 用 SLF4J 门面最大的好处是**实现可替换**：业务代码只依赖 `org.slf4j.Logger`，底层换成 Logback 还是 Log4j 2 都不用改代码。
+
+```mermaid
+mindmap
+  root((Java 日志选型))
+    日志门面
+      SLF4J
+        业务代码只依赖 API
+        实现可替换
+      commons-logging
+        历史遗留
+    实现
+      Logback
+        Spring Boot 默认
+        logback.xml
+      Log4j 2
+        异步日志
+        Lambda 延迟求值
+        注意 Log4Shell
+      Log4j 1.x
+        已 EOL
+        存在未修复漏洞
+    桥接与绑定
+      logback-classic
+      log4j-slf4j-impl
+      jul-to-slf4j
+```
+
+图解说明：
+
+- 门面（SLF4J）与实现（Logback / Log4j 2）是两层：业务代码只 import `org.slf4j.Logger`，换实现不改代码。
+- 同一个项目里混进多个绑定实现时，会出现「日志打两遍」或「绑定到错误的实现」，用 `mvn dependency:tree` 查绑定。
+- Log4j 1.x 已 EOL 且有未修复的安全问题，只应在维护老项目时保留；新项目直接选 SLF4J + Logback / Log4j 2。
 
 ```java
 import org.slf4j.Logger;
@@ -471,6 +622,24 @@ log.debug("detail: {}", expensive());
 // 最好：Lambda 延迟求值（Log4j 2 / SLF4J 2 部分支持）
 log.debug("detail: {}", () -> expensive());
 ```
+
+```mermaid
+flowchart TD
+    S["要打一条日志"] --> Q1{"这条级别会被输出吗?<br/>isDebugEnabled()"}
+    Q1 -->|不会| E1["什么都不做<br/>前提：参数没有提前拼接"]
+    Q1 -->|会| Q2{"要不要动态字符串 / 抓栈?"}
+    Q2 -->|要| E2["用 {} 占位符或 Lambda 延迟求值<br/>避免无条件调用 expensive()"]
+    Q2 -->|不要| Q3{"吞吐高不高?"}
+    Q3 -->|一般| E3["同步 Appender 即可"]
+    Q3 -->|高| E4["异步 Appender / AsyncLogger<br/>业务线程只入队"]
+    E4 --> E5["注意队列满的丢弃策略<br/>与进程退出前的 flush"]
+```
+
+图解说明：
+
+- 优化第一原则不是「少打日志」，而是**让不该打的那条日志尽早失败**（`isXxxEnabled` 或延迟求值）。
+- 异步日志把写盘从业务线程挪到后台线程，代价是进程被 kill 时队列里的日志会丢，需要正确的 shutdown hook。
+- pattern 里每多一个抓栈转换符（`%l`/`%C`/`%L`/`%F`），成本按条计，高频路径应全部去掉。
 
 ### 8.2 动态调整日志级别
 

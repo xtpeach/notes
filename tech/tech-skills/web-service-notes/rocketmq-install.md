@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # RocketMq<安装>
 
+> **一句话**：RocketMQ 装起来就三件事——**JDK 要对、路径别带空格、NameServer 先于 Broker 启动**，剩下的报错基本都能归到这三类。
+
 > 原文记录的部署环境为 **Windows + RocketMQ 4.2.0 + JDK 1.8**。本篇在完整保留原文步骤与命令的基础上，补充原理说明、Linux 部署、验证方法与常见问题。**涉及参数、脚本名、默认值的部分，请以实际下载的版本与官方文档为准。**
 
 ## 一、预备环境
@@ -29,6 +31,32 @@ source: OneNote 本地全文索引导出
 | **JDK 1.8** | 必需 | 运行 NameServer、Broker、Console 都是 Java 进程。4.x 以 JDK 8 为主；5.x 也有对应 JDK 要求，**以具体版本为准** |
 | **Maven** | 编译控制台时必需 | 只有从源码编译 rocketmq-console / rocketmq-dashboard 才需要 |
 | **Git** | 拉源码时必需 | `git clone` 控制台源码仓库 |
+
+三个组件的依赖关系与用途：
+
+```mermaid
+flowchart TD
+    A["准备部署 RocketMQ"] --> B["JDK 1.8（必需）"]
+    A --> C["Maven（可选）"]
+    A --> D["Git（可选）"]
+    B --> B1["NameServer 进程"]
+    B --> B2["Broker 进程"]
+    B --> B3["Console 控制台进程"]
+    C --> C1["编译 rocketmq-console / dashboard"]
+    D --> D1["git clone 控制台源码"]
+    C1 --> B3
+    D1 --> C1
+    B1 --> E["必须先启动<br/>监听 9876"]
+    E --> B2
+    B2 --> F["客户端收发消息<br/>10911 / 10909 / 10912"]
+```
+
+图解说明：
+
+- **JDK 是唯一的硬依赖**：NameServer、Broker、控制台都是 Java 进程，版本不对会在类加载阶段就报错。
+- Maven 与 Git 只在「从源码编译控制台」时才需要；直接用官方 Binary 包部署 RocketMQ 本体不需要它们。
+- 图中下方的箭头是**启动顺序约束**：Broker 启动时要向 NameServer 注册，所以必须 NameServer 先起，否则 Broker 注册失败、客户端拿不到路由。
+- 这条链路也解释了后面「控制台能开但看不到数据」的原因——控制台连的是 NameServer，NameServer 或 Broker 没起来它就是空的。
 
 安装后自检：
 
@@ -70,6 +98,13 @@ rocketmq-all-4.2.0-bin-release/
 ├── lib/          依赖 jar
 └── benchmark/    压测脚本
 ```
+
+图解说明：
+
+- `bin/` 是**操作入口**：`mqnamesrv`/`mqbroker` 负责启动，`mqadmin` 负责运维查询，真正的 JVM 参数在 `runserver`/`runbroker` 里——所以报「找不到主类」要改的是 `runserver.cmd`/`runbroker.cmd`，不是 `mqnamesrv.cmd`。
+- `conf/` 放配置模板，生产部署用 `-c ..\conf\broker.conf` 显式指定，避免依赖脚本里的默认值。
+- `lib/` 是全部依赖 jar，也是 `CLASSPATH` 拼接的来源——路径带空格时这里最先出问题。
+- `benchmark/` 是压测脚本，日常部署用不到，可以忽略。
 
 ### 2.2 配置
 
@@ -118,6 +153,31 @@ echo $ROCKETMQ_HOME      # Linux bash
 >
 > 假如弹出提示框提示'错误: 找不到或无法加载主类 xxxxxx'。打开 runbroker.cmd，然后将'%CLASSPATH%'加上英文双引号。保存并重新执行 start 语句。
 
+整个启动过程是一条**有先后顺序**的链路，顺序错了就会「启动了但用不了」：
+
+```mermaid
+flowchart TD
+    A["解压到无空格路径<br/>D:\rocketmq"] --> B["配置 ROCKETMQ_HOME<br/>指向解压根目录"]
+    B --> C["重开 cmd 窗口<br/>（或重启机器）让变量生效"]
+    C --> D["cd %ROCKETMQ_HOME%\bin"]
+    D --> E["start mqnamesrv.cmd"]
+    E --> F{"日志出现<br/>Name Server boot success ?"}
+    F -->|否| F1["检查 JAVA_HOME / 端口 9876 占用"]
+    F -->|是| G["start mqbroker.cmd -n 127.0.0.1:9876"]
+    G --> H{"日志出现<br/>broker boot success ?"}
+    H -->|否| H1["找不到主类 → 给 %CLASSPATH% 加双引号<br/>内存不足 → 调小 runbroker 的 -Xmx"]
+    H -->|是| I["可选：启动控制台<br/>java -jar rocketmq-console-ng-1.0.0.jar"]
+    I --> J["浏览器访问 http://127.0.0.1:8080"]
+    J --> K["mqadmin clusterList 验证注册成功"]
+```
+
+图解说明：
+
+- 顺序是**环境变量 → NameServer → Broker → 控制台 → 验证**，每一步都依赖上一步的产物，跳步就会出现「进程在但没数据」。
+- 图中两个判断框对应两类最高频报错：NameServer 起不来多半是 JDK 或端口问题；Broker 起不来多半是 `CLASSPATH` 空格或堆内存不足。
+- Windows 下 `start` 会开新窗口，**关窗口等于杀进程**，这是「昨天好好的今天连不上」的常见原因。
+- 最后一步用 `mqadmin clusterList` 确认 Broker 已注册到 NameServer，比只看「窗口没报错」可靠得多。
+
 #### 2.3.1 NameServer
 
 ```bash
@@ -161,6 +221,30 @@ start mqbroker.cmd -n 127.0.0.1:9876 autoCreateTopicEnable=true
 
 > 打开 runbroker.cmd，然后将'%CLASSPATH%'加上英文双引号。保存并重新执行 start 语句。
 
+这个报错的机理用图看最直观——问题不在 jar，而在**命令行被空格拆成了几段**：
+
+```text
+ROCKETMQ_HOME = C:\Program Files\rocketmq      ← 路径里有空格
+
+修改前：java -cp %CLASSPATH% Main
+  实际展开：java -cp C:\Program Files\rocketmq\lib\a.jar;C:\Program Files\... Main
+  JVM 看到：-cp C:\Program        ← 被空格截断
+            Files\rocketmq\lib\a.jar;C:\Program   ← 被当成主类名
+            Files\...                              ← 又一个主类名
+  结果：    错误: 找不到或无法加载主类
+
+修改后：java -cp "%CLASSPATH%" Main
+  JVM 看到：-cp "C:\Program Files\rocketmq\lib\a.jar;C:\Program Files\..."
+  结果：    整段被当作一个 classpath 字符串，正常启动
+```
+
+图解说明：
+
+- `cmd` 用**空格**切分命令行参数，它不理解「路径里也可以有空格」这件事，于是 `C:\Program Files\...` 被拆成 `C:\Program` 和 `Files\...` 两段。
+- 加上英文双引号后，shell 会把引号内的内容整体当作一个参数传给 JVM，classpath 就不再被截断。
+- 更彻底的解法是**换掉带空格的路径**（如 `D:\rocketmq`），这样连 `runserver.cmd`、`mqadmin.cmd` 里的同类问题一并消失。
+- 注意必须是**英文双引号**，中文引号在 cmd 里不生效；另外 `runserver.cmd`（NameServer 用）有完全相同的问题，要一起改。
+
 原因分析：
 
 - `runbroker.cmd`（以及 `runserver.cmd`）在拼接 `CLASSPATH` 时，如果 `ROCKETMQ_HOME` 路径中**含有空格**（例如 `C:\Program Files\...`），`java -cp %CLASSPATH%` 会把路径拆成多段，导致 JVM 找不到主类；
@@ -185,6 +269,26 @@ java -server -Xms8g -Xmx8g ... -cp "%CLASSPATH%" org.apache.rocketmq.broker.Brok
 RocketMQ 本身没有自带 Web 控制台，需要额外部署一个可视化工具。原文使用的是 `rocketmq-externals` 里的 `rocketmq-console`。
 
 > **版本提示**：`rocketmq-externals` 仓库中的 `rocketmq-console` 已不再活跃维护，社区目前推荐使用 **`rocketmq-dashboard`**（独立仓库）。原文步骤保留用于复现旧环境；新项目建议改用 rocketmq-dashboard，配置项与启动方式**以该仓库 README 为准**。
+
+控制台不是 RocketMQ 自带的，需要「拉源码 → 改配置 → 编译 → 运行」四步：
+
+```mermaid
+flowchart LR
+    A["git clone<br/>rocketmq-externals"] --> B["进入 rocketmq-console<br/>src/main/resources"]
+    B --> C["改 application.properties<br/>server.port=8080<br/>rocketmq.config.namesrvAddr=127.0.0.1:9876"]
+    C --> D["mvn clean package<br/>-Dmaven.test.skip=true"]
+    D --> E["target/rocketmq-console-ng-1.0.0.jar"]
+    E --> F["java -jar ...jar"]
+    F --> G["浏览器 http://127.0.0.1:8080"]
+    C -.->|"配置被打进 jar<br/>改完必须重新编译"| D
+```
+
+图解说明：
+
+- 这是一条**编译链**而不是安装链：`application.properties` 在 `src/main/resources` 下，会被打进最终的 jar，所以**改完配置必须重新 `mvn package`**，直接改 target 里的文件不生效。
+- 首次构建要联网下载大量依赖，内网环境需先配好 Maven 镜像，否则会卡在依赖解析上。
+- `-Dmaven.test.skip=true` 同时跳过测试的编译与执行，比 `-DskipTests`（只跳过执行）更快。
+- 控制台本质是一个连 NameServer 的 Spring Boot 应用，所以它能否看到数据，取决于 NameServer/Broker 是否存活、`namesrvAddr` 是否配对。
 
 ### 3.1 下载
 
@@ -356,6 +460,34 @@ sh bin/mqshutdown broker
 sh bin/mqshutdown namesrv
 ```
 
+```text
+RocketMQ 启动后的进程与端口视图（单节点本地部署）
+
+  客户端 / 控制台
+        │
+        ├──> 9876   NameServer   NamesrvStartup   ← 注册中心，Broker 与客户端都连它
+        │              │
+        │              │ Broker 启动时注册路由 + 定时心跳
+        │              ▼
+        └──> 10911  Broker        BrokerStartup    ← 客户端收发消息主端口
+               10909  Broker                        ← VIP / fastremoting 通道
+               10912  Broker                        ← HA 主从同步端口
+
+  数据落盘位置
+        $ROCKETMQ_HOME/store/
+          ├── commitlog/     所有消息顺序追加
+          ├── consumequeue/  各 Topic 队列的逻辑索引
+          ├── index/         按 key / 时间戳的哈希索引
+          └── config/        Topic、订阅关系等元数据
+```
+
+图解说明：
+
+- **9876 只管「找路」，10911 才是「走数据」**：客户端先从 NameServer 拿到 Broker 地址，再直连 10911 收发消息，所以防火墙要放行的是这四个端口而不是只有 9876。
+- 10912 是主从同步专用端口，单机部署用不到；集群里 Slave 靠它从 Master 拉数据。
+- `store/` 是唯一需要备份与监控容量的目录，磁盘写满会导致 Broker 无法写入；`fileReservedTime` 决定消息保留多久。
+- 容器/NAT 环境最容易踩的坑是：Broker 向 NameServer 上报的地址是 `127.0.0.1`，客户端拿到后连不上——这要靠 `brokerIP1` 显式指定。
+
 `jps` 预期输出：
 
 ```text
@@ -392,6 +524,28 @@ autoCreateTopicEnable=false     # 生产务必关闭
 - **5.x**：需要额外部署 **Proxy** 组件，部署形态与 4.x 不同，**以对应版本文档为准**。
 
 ## 五、验证部署是否成功
+
+```mermaid
+flowchart TD
+    A["部署完成"] --> B["jps 看进程<br/>NamesrvStartup + BrokerStartup"]
+    B --> C{"两个进程都在吗?"}
+    C -->|否| C1["看 logs/namesrv.log 与 broker.log<br/>排查 JDK / 端口 / 内存"]
+    C -->|是| D["mqadmin clusterList -n 127.0.0.1:9876"]
+    D --> E{"能列出 Broker<br/>地址与 TPS 吗?"}
+    E -->|否| E1["Broker 未注册成功<br/>检查 -n 参数与网络"]
+    E -->|是| F["mqadmin topicList / topicRoute"]
+    F --> G["跑 quickstart 示例<br/>Producer + Consumer"]
+    G --> H{"消息能发出并被消费吗?"}
+    H -->|否| H1["检查 autoCreateTopicEnable<br/>或先 updateTopic 建 Topic"]
+    H -->|是| I["打开控制台看 Topic 与消费进度<br/>部署验证通过"]
+```
+
+图解说明：
+
+- 验证是**由内向外**逐层确认的：进程 → 注册 → 路由 → 实际收发 → 可视化，每一层失败都有明确的排查方向。
+- 只看「窗口没报错」是不够的：Broker 进程活着但没注册到 NameServer 时，客户端同样拿不到路由。
+- 示例 Producer 默认发到 `TopicTest` 并依赖 `autoCreateTopicEnable=true`；生产关闭自动创建后，必须先用 `mqadmin updateTopic` 建好 Topic。
+- 最后一步用控制台看消费进度（Diff 列即堆积量），既能确认功能可用，也顺便验证了监控链路。
 
 ### 5.1 命令行验证
 

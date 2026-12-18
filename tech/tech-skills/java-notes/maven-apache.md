@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Maven<Apache>
 
+> **一句话**：Maven 用 `pom.xml`（POM）+ 坐标 + 仓库 + 生命周期四件套，把「找 jar、编代码、跑测试、打包」标准化成一条命令；出问题第一反应永远是 `mvn dependency:tree`。
+
 Maven 是 Apache 基金会下的 Java 项目管理与构建工具，几乎是现代 Java 工程的事实标准。本文从"是什么、为什么、怎么装、目录长什么样、常用命令、约定优于配置"六个方面系统梳理 Maven。
 
 ## 1. Maven 相关网址
@@ -38,6 +40,42 @@ Maven 是 Apache 基金会下的 Java 项目管理与构建工具，几乎是现
 Maven 是一个项目管理和整合的工具。Maven 为开发者提供了一套完整的构建生命周框架。开发团队基本上不用花多少时间就能自动完成工程构建配置，因为 Maven 使用了一个标准的目录结构和一个默认的构建生命周期。在创建报告、检查、构建和测试自动配置时，Maven 可以让开发者的工作变得更简单。
 
 ### 2.1 三个核心概念
+
+四个核心概念的关系可以先建立一张总览图，后面的细节都是它的展开：
+
+```mermaid
+mindmap
+  root((Maven 核心))
+    POM
+      pom.xml 唯一事实来源
+      坐标 / 依赖 / 插件 / 构建
+      父 POM 继承 + modules 聚合
+    坐标
+      groupId 组织
+      artifactId 模块
+      version 版本
+      packaging + classifier
+    仓库
+      本地 ~/.m2/repository
+      远程 中央仓库 / 私服 / 镜像
+      先本地 再远程 下载后回写本地
+    生命周期
+      clean
+      default 编译测试打包安装部署
+      site
+      阶段有序 执行后者必先跑前者
+    插件
+      阶段上绑定 goal
+      maven-compiler-plugin
+      maven-jar-plugin
+      maven-surefire-plugin
+```
+
+图解说明：
+
+- POM 是「配置」，坐标是「身份」，仓库是「物流」，生命周期是「流水线」，插件是「流水线上的工位」——五者缺一不可。
+- 插件不直接被调用，而是**绑定在生命周期的阶段上**；`mvn package` 能打出 jar，是因为 `package` 阶段默认绑定了 `maven-jar-plugin:jar`。
+- 命令行里写 `mvn jar:jar` 是**绕过生命周期直接调 goal**，这是它与 `mvn package` 的本质区别。
 
 **（1）项目对象模型（POM，Project Object Model）**
 
@@ -71,6 +109,33 @@ version    : 版本，如 5.3.30
 
 依赖解析顺序：**先查本地仓库 → 没有则查远程仓库 → 下载后写入本地仓库**。
 
+一次依赖解析的完整查找路径（含 `settings.xml` 镜像与私服的介入点）：
+
+```mermaid
+flowchart TD
+    A["pom.xml 声明依赖<br/>groupId:artifactId:version"] --> B{"本地仓库<br/>~/.m2/repository<br/>有对应 jar + pom 吗?"}
+    B -->|有| C[直接使用<br/>不联网]
+    B -->|没有| D{"settings.xml<br/>配了 mirror 吗?"}
+    D -->|mirrorOf 命中| E[请求改写到镜像地址]
+    D -->|未命中| F[按 pom 声明的仓库顺序<br/>profile / repositories]
+    E --> G[访问远程仓库<br/>中央仓库 / 私服 Nexus]
+    F --> G
+    G --> H{找到吗?}
+    H -->|找到| I["下载 jar + pom<br/>写入本地仓库"]
+    H -->|找不到| J["报错<br/>Could not resolve dependencies"]
+    I --> C
+    J --> K{"若是 SNAPSHOT<br/>或上次失败留了 .lastUpdated?"}
+    K -->|是| L["加 -U 强制更新<br/>或删掉该目录"]
+    C --> M["解析传递依赖<br/>递归回到第一步"]
+```
+
+图解说明：
+
+- 本地仓库命中就**完全不联网**，这是「第二次构建特别快」的原因；`mvn -o` 就是强制只走这一步。
+- 镜像（mirror）是在「本地仓库没命中之后」才介入的，它只改变**去哪个地址找**，不改变本地缓存的内容。
+- 解析是**递归**的：拿到一个 jar 的 pom 后还要解析它的依赖，所以依赖树可能比声明的依赖深好几层——这正是版本冲突的来源。
+- 找不到时如果目录里残留 `*.lastUpdated`，Maven 会认为「上次问过了，没有」，此时必须 `-U` 或手工删除该目录。
+
 **（4）构建生命周期（Build Lifecycle）**
 
 Maven 把构建抽象成"阶段（phase）"的有序序列，最常用的 **default 生命周期**主要阶段：
@@ -89,6 +154,41 @@ validate → initialize → generate-sources → process-sources
 ```
 
 关键规则：**执行某个阶段时，它之前的所有阶段都会按顺序先执行**。所以 `mvn package` 实际会先跑 compile、test 等。
+
+生命周期是一条单向流水线，执行任意阶段都要先把它前面的全部跑完：
+
+```mermaid
+flowchart LR
+    subgraph CL["clean 生命周期"]
+        direction TB
+        CL1[pre-clean] --> CL2[clean] --> CL3[post-clean]
+    end
+    subgraph DF["default 生命周期（主线）"]
+        direction TB
+        D1[validate] --> D2[initialize]
+        D2 --> D3["process-resources<br/>复制资源到 target/classes"]
+        D3 --> D4["compile<br/>编译主代码"]
+        D4 --> D5["process-test-resources"]
+        D5 --> D6["test-compile<br/>编译测试代码"]
+        D6 --> D7["test<br/>跑单元测试"]
+        D7 --> D8["package<br/>打 jar / war"]
+        D8 --> D9["verify<br/>集成测试与检查"]
+        D9 --> D10["install<br/>装进本地仓库"]
+        D10 --> D11["deploy<br/>推到远程仓库"]
+    end
+    subgraph ST["site 生命周期"]
+        direction TB
+        S1[pre-site] --> S2[site] --> S3[post-site] --> S4[site-deploy]
+    end
+    CL2 -.mvn clean package<br/>两个生命周期串行.-> D1
+    D7 -.跳过执行<br/>-DskipTests.-> D8
+```
+
+图解说明：
+
+- 三个生命周期**互相独立**，命令行写 `mvn clean package` 时是「先跑完 clean 生命周期，再从 default 的头跑到 package」，不是把两条线合并。
+- 日常最常用的三个入口：`mvn compile`（到 D4）、`mvn test`（到 D7）、`mvn package`（到 D8）；`install`/`deploy` 会产生**副作用**（污染本地仓库 / 发布到远程），不要随手执行。
+- 阶段本身不含逻辑，真正的动作来自**绑定在该阶段上的插件 goal**；同一个阶段在不同 `packaging` 下绑定的 goal 不同（jar 与 war 的 `package` 绑的不是同一个插件）。
 
 另外两个常用生命周期：
 
@@ -115,6 +215,38 @@ validate → initialize → generate-sources → process-sources
 ---
 
 下载解压后的 Maven 发行包（`apache-maven-x.x.x/`）目录结构：
+
+```text
+apache-maven-3.9.x/
+├── bin/                          运行入口（你在 CMD 里敲的 mvn 就是它）
+│   ├── mvn                       Unix / Linux / macOS 脚本
+│   ├── mvn.cmd                   Windows 脚本（新版主推）
+│   ├── mvnDebug                  带调试参数的启动脚本
+│   └── m2.conf                    启动配置
+├── boot/
+│   └── plexus-classworlds-x.x.x.jar   类加载框架，隔离 Maven 自身依赖
+├── conf/                         全局配置（影响本机所有项目）
+│   ├── settings.xml              localRepository / mirrors / servers / profiles / proxy
+│   ├── toolchains.xml            多 JDK 工具链（需自行启用）
+│   └── logging/                  Maven 自身日志配置
+├── lib/                          Maven 运行时依赖的全部 jar
+├── LICENSE
+├── NOTICE.txt
+└── README.txt
+
+外部（不在安装包里，但同样重要）
+~/.m2/                            用户级目录
+├── settings.xml                  用户级配置，优先级高于 conf/settings.xml
+└── repository/                   本地仓库（下载过的构件都在这）
+```
+
+图解说明：
+
+- 安装包是「程序」，`~/.m2` 是「数据」：**升级 Maven 只需换安装包，本地仓库不用动**；反过来清缓存只删 `~/.m2/repository`。
+- `conf/settings.xml` 是全局默认，`~/.m2/settings.xml` 是个人覆盖；**个人配置应写用户级**，否则每次升级 Maven 都会被覆盖掉。
+- `boot/plexus-classworlds` 的作用是让 Maven 用自己的一套类加载器加载 `lib/` 下的 jar，避免和项目 classpath 互相污染。
+
+
 
 ### bin
 
@@ -631,6 +763,57 @@ demo-web ──> demo-service ──> spring-core:5.2.0     (2 跳)
 demo-web ──> spring-core:5.3.30                       (1 跳)  ← 胜出
 ```
 
+依赖树展开与仲裁过程：
+
+```mermaid
+flowchart TD
+    W["demo-web<br/>当前项目"] --> S["demo-service"]
+    W --> C1["spring-core:5.3.30<br/>直接依赖 · 深度 1"]
+    S --> C2["spring-core:5.2.0<br/>传递依赖 · 深度 2"]
+    C1 --> J{"同一 groupId:artifactId<br/>出现多个版本"}
+    C2 --> J
+    J -->|规则一| K1["最短路径优先 Nearest Wins<br/>深度 1 胜出 → 5.3.30"]
+    J -->|规则二| K2["路径相同 → 先声明优先<br/>同 pom 内先写的胜出"]
+    K1 --> R["最终 classpath 只保留一个版本<br/>另一个被 omitted for conflict"]
+    K2 --> R
+    R --> X{版本符合预期吗?}
+    X -->|否| Y1["exclusions 排除传递依赖"]
+    X -->|否| Y2["dependencyManagement 强制锁定"]
+    X -->|否| Y3["import BOM 统一版本"]
+    X -->|是| Z["OK"]
+```
+
+图解说明：
+
+- Maven 不会让同一个构件的两个版本同时进 classpath，冲突时**只留一个**，被淘汰的版本在 `dependency:tree -Dverbose` 里显示为 `omitted for conflict with X`。
+- 「最短路径优先」很容易被误解成「最新版优先」——它只看**跳数**，不看版本号大小，所以直接依赖的旧版本会盖掉传递依赖的新版本。
+- 三种解法的定位不同：`exclusions` 断掉某条边，`dependencyManagement` 强行指定版本，BOM 则是把一整套版本声明导入进来。
+
+依赖树里 `scope` 的传递规则（最容易被忽略的一半）：
+
+```text
+第一列 = 直接依赖声明的 scope，第二列 = 传递后实际生效的 scope
+
+  compile    → compile     （全部传递）
+  provided   → 不传递       （编译测试期由容器/JDK 提供，如 servlet-api）
+  runtime    → runtime     （传递，但编译期不可见，如 JDBC 驱动）
+  test       → 不传递       （只在本项目测试期用，如 junit）
+  system     → 不传递       （配合 systemPath 用本地路径，已不推荐）
+
+  表格形式（行 = 直接依赖 scope，列 = 传递依赖 scope）：
+                compile   provided   runtime   test
+    compile      compile     -        runtime    -
+    provided     provided    -        provided   -
+    runtime      runtime     -        runtime    -
+    test         test        -        test       -
+```
+
+图解说明：
+
+- 左下角的 `provided` / `test` / `system` 属于「不往下传」的一类，这是它们名字的由来——它们只对**当前项目**有意义。
+- 最常见的坑是把 `servlet-api` 写成 `compile` 打包进 war，运行期与容器里的同名 jar 冲突；正确写法是 `provided`。
+- `runtime` 的典型代表是 JDBC 驱动：代码里只出现 `java.sql.*` 接口，编译不需要它，但运行必须有它。
+
 解决办法：
 
 ```xml
@@ -699,6 +882,54 @@ mvn clean install --fail-never
 ```
 
 Maven 会在构建前按模块间依赖关系做**拓扑排序**（reactor 排序），所以不必担心"先编了依赖它的模块"。**具体选项名称与行为以具体版本为准。**
+
+聚合（modules）与继承（parent）是两件不同的事：
+
+```mermaid
+flowchart TD
+    P["demo-parent<br/>packaging=pom"] -->|"modules 聚合<br/>决定一起构建哪些模块"| A[demo-api]
+    P -->|"modules 聚合"| S[demo-service]
+    P -->|"modules 聚合"| W[demo-web]
+    P -.->|"parent 继承<br/>传递 dependencyManagement / pluginManagement / properties"| A
+    P -.-> S
+    P -.-> W
+    A -->|"依赖"| S
+    S -->|"依赖"| W
+    A -.reactor 排序.-> O["构建顺序<br/>parent → api → service → web"]
+    S -.-> O
+    W -.-> O
+```
+
+图解说明：
+
+- 实线是**聚合**：父 POM 的 `<modules>` 只决定「这次构建包含哪些模块」，与代码继承无关，理论上可以由一个纯 `pom` 工程聚合一堆互不相关的模块。
+- 虚线是**继承**：子模块通过 `<parent>` 拿到父 POM 的版本、属性、`dependencyManagement`、`pluginManagement`，从而只写 `groupId:artifactId` 不写版本。
+- 实际顺序由**模块之间的依赖**决定（api → service → web），不是书写顺序；`-am`（also make）就是把「被依赖的上游模块」也拉进本次构建。
+- `-pl demo-web` 只构建 web，若 api/service 尚未 install 到本地仓库就会失败，所以配 `-am` 才是安全用法。
+
+`-T 4` 并行构建时的依赖约束：
+
+```text
+串行（默认）                      并行（-T 4）
+  parent                            parent
+    ↓                                 ↓
+   api        ← 必须先完成           api  ┐
+    ↓                                 ↓  │ 同一线程链
+  service                           service ┘
+    ↓                                 ↓
+   web                             web
+
+并行只发生在「互相没有依赖关系的模块之间」。
+本例中 api/service/web 是一条链，并行度收益有限；
+如果工程里有多个互不依赖的业务模块（常见于大型单体），-T 才真正见效。
+```
+
+图解说明：
+
+- 并行的前提是模块间无依赖；`-T 4` 不会破坏顺序，它只是在依赖图上找可并行的分支。
+- 因此「模块拆得越扁平、依赖越少」的项目，并行加速越明显——这是模块划分时值得考虑的一个隐性收益。
+- `mvn -T 4 clean package` 建议先不加并行跑通再开，因为并行时日志会交错，排查第一个失败任务更困难。
+
 
 ## 9. Maven 与 IDE、CI 的协作
 

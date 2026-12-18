@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Netty<介绍>
 
+> **一句话**：Netty 把 JDK NIO 的复杂性包装成 `Channel` / `EventLoop` / `ChannelPipeline` / `ChannelHandler` / `ByteBuf` 五个抽象，让你在享受非阻塞高并发的同时，还能用「搭积木」的方式实现任意协议。
+
 ## 什么是 Netty？
 
 Netty 是一个利用 Java 的高级网络的能力，隐藏其背后的复杂性而提供一个易于使用的 API 的客户端/服务器框架。
@@ -20,6 +22,50 @@ Netty 是一个广泛使用的 Java 网络编程框架（Netty 在 2011 年获�
 1. **连接与 I/O 管理**：屏蔽阻塞/非阻塞、Selector、epoll 等操作系统与 JDK 层面的差异，统一成 `Channel`、`EventLoop` 这套抽象。
 2. **协议编解码**：提供 `ByteBuf` + `ChannelHandler` 的流水线（pipeline），把字节流切成帧、解析成 Java 对象。
 3. **线程模型与资源管理**：通过 EventLoop 单线程绑定 Channel 的模型，避免业务代码里到处加锁；通过池化缓冲区降低 GC 压力。
+
+Netty 的整体分层架构：
+
+```mermaid
+flowchart TD
+    subgraph APP["应用层（你的代码）"]
+        A1["Bootstrap / ServerBootstrap"]
+        A2["自定义 ChannelHandler"]
+        A3["业务线程池（可选）"]
+    end
+    subgraph CORE["Netty 核心抽象层"]
+        B1["Channel<br/>连接的抽象"]
+        B2["ChannelPipeline<br/>Handler 编排"]
+        B3["EventLoop / EventLoopGroup<br/>线程模型"]
+        B4["ChannelFuture / ChannelPromise<br/>异步通知"]
+        B5["ByteBuf / ByteBufAllocator<br/>数据容器与池化"]
+    end
+    subgraph CODEC["协议与编解码层"]
+        C1["FrameDecoder 系列<br/>粘包拆包"]
+        C2["HttpServerCodec / WebSocket"]
+        C3["SslHandler / TLS"]
+        C4["Protobuf / 自定义编解码"]
+    end
+    subgraph TRANS["传输层"]
+        D1["NIO（Selector）"]
+        D2["Epoll（Linux 原生）"]
+        D3["OIO（阻塞）"]
+        D4["Local / Embedded"]
+    end
+    subgraph OS["操作系统"]
+        E1["Socket / epoll / sendfile"]
+    end
+    APP --> CORE
+    CORE --> CODEC
+    CODEC --> TRANS
+    TRANS --> OS
+```
+
+图解说明：
+
+- 自上而下，越往下越接近操作系统；**你写的代码只碰最上面两层**，下面三层由 Netty 负责。
+- 「核心抽象层」是 Netty 的骨架，也是所有传输、协议实现共享的同一套 API。
+- 「协议与编解码层」全部是可插拔的 `ChannelHandler`，按需 `addLast` 到 pipeline 里；不用的协议就不装。
+- 「传输层」的切换只影响最下面两行，上面的 Handler 与业务逻辑完全不用改——这是「统一 API」的直接收益。
 
 ### Netty 的典型应用场景
 

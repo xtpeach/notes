@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Maven<安装>
 
+> **一句话**：Maven 是「解压 + 配环境变量」就能用的构建工具，装它只需五步，真正容易出错的是 `JAVA_HOME`／`PATH` 的指向与版本匹配。
+
 > 说明：本篇由 OneNote 骨架笔记整理扩写，保留原有全部步骤、路径、命令与输出样例。
 
 ## 一、背景：Maven 是什么，为什么要先安装
@@ -20,6 +22,24 @@ Maven 的三个核心价值：
 3. **约定优于配置（convention over configuration）**：标准目录结构（`src/main/java`、`src/main/resources`、`src/test/java`、`target`）让项目和 IDE 都能零配置识别。
 
 Maven 本身是一个**命令行程序**，没有图形界面，安装过程就是「解压 + 配置环境变量」。它不是 JDK 的一部分，需要单独下载，并且必须依赖已安装的 JDK。
+
+```mermaid
+flowchart LR
+    P[pom.xml<br/>GAV 坐标 + 依赖 + 插件] --> M[mvn 命令行]
+    M --> L[生命周期<br/>clean / compile / test / package / install / deploy]
+    L --> PL[插件执行实际工作<br/>compiler / surefire / jar]
+    PL --> R{构件在哪里?}
+    R -->|本机已有| LR[本地仓库<br/>~/.m2/repository]
+    R -->|本地没有| RR[远程仓库<br/>镜像 / Maven Central]
+    RR --> LR
+    LR --> T[target/ 产物]
+```
+
+图解说明：
+
+- `pom.xml` 是唯一的输入：Maven 的一切行为都由它声明，命令只是触发某个生命周期阶段。
+- 生命周期阶段本身不干活，真正编译、测试、打包的是**插件**，Maven 只是按阶段编排插件。
+- 依赖永远「先查本地仓库，miss 才去远程拉」，所以第一次构建慢、之后快。
 
 ## 二、前置条件：JDK 与 JAVA_HOME
 
@@ -47,7 +67,53 @@ echo %JAVA_HOME%
 
 预期能看到 JDK 版本号，且 `javac` 存在（只有 `java` 没有 `javac` 通常意味着装的是 JRE 或环境变量指向了错误目录）。
 
+```text
+三个变量是怎么串起来的
+
+  JAVA_HOME ──► D:\Program Files\Java\jdk1.8.0_40   （JDK 根目录，不含 bin）
+                     │
+                     └──► %JAVA_HOME%\bin  ─┐
+                                              ├─► PATH ──► 命令行直接敲 java / javac
+  M2_HOME   ──► D:\software\...\apache-maven   │
+                     │                        │
+                     └──► %M2_HOME%\bin    ───┘
+                                              └─► 命令行直接敲 mvn
+
+  常见错法：
+    ✗ JAVA_HOME = ...\jdk1.8.0_40\bin   （多写了一层 bin → 找不到 javac）
+    ✗ M2_HOME   = ...\apache-maven\bin  （同上 → PATH 变成 %M2_HOME%\bin\bin）
+    ✓ 变量指向根目录，bin 只出现在 PATH 里
+```
+
+图解说明：
+
+- 三个变量是「根目录变量 + PATH 拼接」的关系：`JAVA_HOME` 让 Maven 找到 `javac`，`M2_HOME`/`MAVEN_HOME` 让你能拼出 `bin` 路径。
+- 变量里**绝不能带 `bin`**，`bin` 只在 `PATH` 那一行出现；带错了就会拼出 `...\bin\bin` 这种不存在的路径。
+- 排查口诀：`echo %JAVA_HOME%` 看变量、`where java` / `where mvn` 看实际生效的是哪个可执行文件。
+
 ## 三、Windows 安装步骤（原文 1～5 步）
+
+```mermaid
+flowchart TD
+    A[1. 装 JDK] --> B[配置 JAVA_HOME<br/>指向 JDK 根目录]
+    B --> C{java -version<br/>javac -version 通过?}
+    C -->|否| B
+    C -->|是| D[2. 下载 apache-maven-x.y.z-bin.zip]
+    D --> E[解压到无空格无中文的目录<br/>不需要安装程序]
+    E --> F[3. 新建 M2_HOME 与 MAVEN_HOME<br/>都指向 Maven 根目录]
+    F --> G[4. PATH 追加 %M2_HOME%bin]
+    G --> H[5. 重新打开命令行窗口]
+    H --> I{mvn -version 正常?}
+    I -->|否| J[where mvn 查实际路径<br/>核对 Maven home / Java home]
+    J --> G
+    I -->|是| K[安装完成]
+```
+
+图解说明：
+
+- 顺序不能颠倒：第 3、4 步依赖第 2 步的解压路径，第 5 步依赖第 1 步的 JDK。
+- 第 4 步做完**必须重开命令行窗口**，已开的窗口拿不到新环境变量，这是「配了却没生效」的头号原因。
+- 验证不通过时看 `mvn -version` 输出的 `Maven home` 与 `Java home` 两行，它们直接告诉你到底用了哪个目录。
 
 ### 1. JDK 和 JAVA_HOME
 
@@ -148,6 +214,31 @@ mvn -version
 - 容器环境中通常不用手动配，而是在镜像构建时把 Maven 装进基础镜像，或直接使用官方 `maven:<版本>-<jdk>` 镜像。
 - 也可用发行版包管理器安装（`apt install maven`、`yum install maven`），但版本往往偏旧，需要新版本时仍建议手动解压。
 
+```mermaid
+sequenceDiagram
+    participant B as mvn 构建
+    participant L as 本地仓库<br/>~/.m2/repository
+    participant S as settings.xml 镜像
+    participant C as Maven Central
+    B->>L: 查找 GAV 构件
+    alt 本地命中
+        L-->>B: 直接使用（不走网络）
+    else 本地 miss
+        B->>S: 按 mirror 配置解析远端地址
+        S->>C: 代理转发请求（配了镜像时）
+        C-->>S: 返回 jar / pom
+        S-->>B: 下载并校验
+        B->>L: 写入本地仓库
+    end
+    Note over L,C: 之后同一构件全部命中本地，不再联网
+```
+
+图解说明：
+
+- 本地仓库是**缓存也是离线包**：`~/.m2/repository` 里已有的构件永远优先，所以清空它等于强制全量重下。
+- `settings.xml` 的镜像配置决定「miss 之后去哪儿拿」；配置位置在全局 `conf/settings.xml` 或用户 `~/.m2/settings.xml`，后者优先级更高。
+- 下载慢或卡住时，先看是本地 miss 太多（首次构建）还是镜像不可达，用 `mvn -X` 能看到实际请求的仓库地址。
+
 ## 五、装完之后：本地仓库与 settings.xml
 
 安装完成只是第一步，还有两处配置几乎每个国内开发者都会动：
@@ -243,6 +334,30 @@ export PATH=$MAVEN_HOME/bin:$PATH
 
 Windows 上可以用「环境变量指向不同目录」或写一个切换脚本；切换后务必用 `mvn -version` 确认实际生效的是哪个版本（注意 IDE 可能仍在使用它自己绑定的 Maven 安装目录，需要在 IDE 设置里单独调整）。
 
+```mermaid
+flowchart TB
+    subgraph CLI["命令行环境"]
+        C1[系统 PATH 里的 mvn]
+        C2[conf/settings.xml 或 ~/.m2/settings.xml]
+        C3[JAVA_HOME 指向的 JDK]
+    end
+    subgraph IDE["IDE 环境（可能完全不同）"]
+        I1[bundled Maven 或手动指定的安装目录]
+        I2[IDE 设置里选的 settings 文件]
+        I3[项目 SDK / 模块编译级别]
+    end
+    CLI -.->|必须逐项对齐| IDE
+    C1 --- I1
+    C2 --- I2
+    C3 --- I3
+```
+
+图解说明：
+
+- 「命令行能编译、IDE 报错」的根因几乎都在这张图里：同一台机器上存在**两套 Maven + 两份 settings + 两个 JDK**。
+- 三个变量只要有一个不同，构建结果就可能不同；排查时先在 IDE 设置页确认它实际用的 Maven 目录与 settings 路径。
+- 最省事的收口方式是项目里带 **Maven Wrapper（`mvnw`）**，让本地与 CI 都用同一版本，绕开全局安装的差异。
+
 ## 八、补充：IDE 与命令行环境的一致性
 
 很多「命令行能构建、IDE 里报错」或反之的问题，根源都是**两套 Maven 环境不一致**。需要重点核对的项：
@@ -282,6 +397,41 @@ Windows 上可以用「环境变量指向不同目录」或写一个切换脚本
 5. **执行 `mvn -version` 验证**，逐行核对 Maven 版本、Maven home、Java version/Java home、平台编码。
 
 Linux 下对应 `export MAVEN_HOME=...` 与 `export PATH=$MAVEN_HOME/bin:$PATH`，再用 `source` 生效。装好后通常还要配置本地仓库位置与镜像仓库，并确认 Maven 与 JDK 的版本搭配符合要求——一切版本敏感行为以具体版本为准。
+
+```mermaid
+mindmap
+  root((Maven 安装))
+    前置
+      装 JDK
+      配 JAVA_HOME
+      版本匹配以官方说明为准
+    Windows
+      解压 bin 包
+      M2_HOME + MAVEN_HOME
+      PATH 追加 bin
+      重开命令行
+      mvn -version 验证
+    Linux
+      tar 解压
+      export MAVEN_HOME
+      PATH 前置
+      source 生效
+    装完之后
+      本地仓库位置
+      镜像仓库
+      help:system 核对
+    排错
+      不是内部或外部命令
+      指向错误的 JDK
+      路径含空格中文
+      IDE 与命令行不一致
+```
+
+图解说明：
+
+- 整篇笔记可以压缩成这张图：前置 → Windows/Linux 两条安装路径 → 装完后的仓库配置 → 排错清单。
+- 左右两条安装路径的差别只有一处值得记：Windows 把 `bin` **追加**到 `PATH` 末尾，Linux **前置**到开头以覆盖系统老版本。
+- 排错分支里的四条几乎覆盖了 90% 的安装失败场景，遇到问题按顺序对一遍即可。
 
 ## 相关笔记
 

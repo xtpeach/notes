@@ -42,6 +42,52 @@ Spring 的重要版本节点（大致时间线，以官方发布说明为准）�
 
 原文写到"到了现在，企业级开发的标配基本就是 Spring 5 + Spring Boot 2 + JDK 8"。这一组合在 2018–2021 年间确实是最常见的企业级组合；需要注意的是 Spring 6 / Spring Boot 3 已把基线提高到 JDK 17，并且把 `javax.*` 换成了 `jakarta.*`，老项目升级时改动面较大。**版本差异请以具体版本为准。**
 
+### 版本演进时间线（配置方式的三次变迁）
+
+```mermaid
+flowchart LR
+    A[Spring 1.0<br/>2004] -->|XML Schema| B[Spring 2.0<br/>2006]
+    B -->|注解驱动| C[Spring 2.5<br/>2007<br/>@Component / @Autowired]
+    C -->|JavaConfig| D[Spring 3.0<br/>2009<br/>@Configuration / @Bean / SpEL]
+    D -->|Java 8| E[Spring 4.0<br/>2013<br/>spring-messaging]
+    E -->|响应式| F[Spring 5.0<br/>2017<br/>WebFlux / Kotlin]
+    F -->|基线 Java 17| G[Spring 6.0<br/>2022<br/>jakarta.* 命名空间]
+```
+
+图解说明：
+
+- 这条时间线的主线不是「功能变多」，而是**配置方式从 XML → 注解 → JavaConfig → 自动配置**的持续简化。
+- 两个断代最值得记：2.5 引入注解驱动，3.0 把 JavaConfig 并入核心——今天写的 `@Service`/`@Bean` 就是这两次变革的产物。
+- 5.x → 6.x 是生态级断层：JDK 基线提到 17、包名从 `javax.*` 换到 `jakarta.*`，升级需要批量改 import。
+
+### 为什么说 Spring「轻量级 + 非侵入式」
+
+```text
+轻量级 —— 核心容器几乎不拖第三方依赖
+  spring-core / spring-beans / spring-context
+  + 唯一的强制外部依赖：日志（JCL）
+
+非侵入式 —— 业务代码不认识 Spring
+  ┌──────────────────────────────────────┐
+  │ class OrderService {                 │  ← 不 extends 任何 Spring 类
+  │     private final OrderDao dao;      │  ← 不 implements 任何 Spring 接口
+  │     // 普通构造器 / setter              │
+  │ }                                    │
+  └──────────────────────────────────────┘
+  脱离 Spring 也能 new 出来跑单元测试
+
+侵入式（EJB 时代）—— 业务代码被框架绑架
+  class OrderServiceEJB implements SessionBean {
+      ejbCreate() / ejbActivate() / ejbPassivate() ...   ← 必须实现一堆回调
+  }
+```
+
+图解说明：
+
+- 「轻量级」指依赖少、体积小、可只用其中几个模块；「非侵入式」指业务代码不依赖框架类型。
+- 非侵入式带来的直接好处是**可测试性**：不启动容器就能 `new OrderService(mockDao)` 跑单测。
+- 依赖只出现在集成层（数据访问、远程调用），而且容易隔离——这是 Spring 架构上的核心主张。
+
 ### 1.3 Spring 的特性（优点）
 
 1. **IoC 和 DI 的支持**
@@ -131,6 +177,65 @@ Spring 有很多模块，甚至广义的 Spring Boot、Spring Cloud 也算是 Sp
 
 - `@Transactional`：在要开启事务的方法上使用 `@Transactional` 注解，即可声明式开启事务。
 
+### 注解全景脑图（按「它在哪一层生效」分）
+
+```mermaid
+mindmap
+  root((Spring 常用注解))
+    Web 层
+      @Controller
+      @RestController
+      @RequestMapping
+      @GetMapping / @PostMapping / @PutMapping / @DeleteMapping
+      @RequestBody / @ResponseBody
+      @PathVariable
+    容器层
+      @Component
+      @Service
+      @Repository
+      @Configuration
+      @Bean
+      @Scope
+      @Value
+      @Autowired / @Qualifier / @Primary / @Lazy
+    AOP 层
+      @Aspect
+      @Pointcut
+      @Before / @After / @Around
+      @AfterReturning / @AfterThrowing
+      @Order
+      @EnableAspectJAutoProxy
+    事务层
+      @Transactional
+      @EnableTransactionManagement
+```
+
+图解说明：
+
+- Web 层注解由 `DispatcherServlet` 体系（`HandlerMapping` / `HandlerAdapter`）解析；容器层注解由 `BeanDefinitionReader` + `BeanPostProcessor` 解析。
+- `@Service` / `@Repository` / `@Controller` 本质都是 `@Component` 的组合注解，语义上只是「标记这层」，真正生效的是 `@Component` 的扫描。
+- AOP 与事务注解**必须跨 Bean 调用才生效**（它们靠代理），这是面试最爱问的坑。
+
+### 一张图看懂「注解 → 谁处理它」
+
+```text
+  注解                        处理者（扩展点）                        生效阶段
+───────────────────────────────────────────────────────────────────────────
+  @Component/@Service      ClassPathBeanDefinitionScanner          扫描期（产图纸）
+  @Bean / @Import          ConfigurationClassPostProcessor (BFPP)  解析期（产图纸）
+  @Autowired / @Value      AutowiredAnnotationBeanPostProcessor    populateBean（注入）
+  @PostConstruct           CommonAnnotationBeanPostProcessor       初始化前
+  @Aspect / @Before        AbstractAutoProxyCreator (BPP)          初始化后（生成代理）
+  @Transactional           TransactionInterceptor（经由 AOP 代理）  方法调用时
+  @RequestMapping          RequestMappingHandlerMapping            请求分发时
+```
+
+图解说明：
+
+- 注解本身没有任何魔力，**真正干活的是对应的后置处理器**；处理器没注册，注解就是一堆注释。
+- 前两行改的是「图纸」，中间两行改的是「Bean」，后两行发生在「方法调用时」。
+- 排障口诀：注解不生效 → 先确认处理它的那个 PostProcessor 在不在、有没有被条件过滤掉。
+
 ---
 
 ## 三、Spring 中应用了哪些设计模式？
@@ -146,6 +251,51 @@ Spring 框架中广泛使用了不同类型的设计模式：
 | **观察者模式** | Spring 事件驱动模型就是观察者模式很经典的一个应用（`ApplicationEvent` / `ApplicationListener` / `ApplicationEventPublisher`）。 |
 | **适配器模式** | Spring AOP 的增强或通知（Advice）使用到了适配器模式；Spring MVC 中也是用到了适配器模式适配 Controller（`HandlerAdapter`）。 |
 | **策略模式** | Spring 中有一个 `Resource` 接口，它的不同实现类会根据不同的策略去访问资源（`ClassPathResource`、`FileSystemResource`、`UrlResource` 等）。 |
+
+### 设计模式在 Spring 里的落点
+
+```mermaid
+flowchart TD
+    A[Spring 容器] --> B[工厂模式<br/>BeanFactory / ApplicationContext]
+    A --> C[单例模式<br/>默认 singleton + 单例缓存]
+    A --> D[代理模式<br/>AOP：JDK 动态代理 / CGLIB]
+    A --> E[模板模式<br/>JdbcTemplate / RestTemplate]
+    A --> F[观察者模式<br/>ApplicationEvent / ApplicationListener]
+    A --> G[适配器模式<br/>HandlerAdapter / Advice 适配]
+    A --> H[策略模式<br/>Resource 实现族 / BeanDefinitionReader]
+    A --> I[装饰器模式<br/>BeanPostProcessor 链式包装]
+```
+
+图解说明：
+
+- 工厂 + 单例是容器本身的骨架：工厂负责「怎么造」，单例缓存负责「造一次就够」。
+- 代理模式是 AOP 的实现基础，也是 `@Transactional` / `@Async` / `@Cacheable` 全部依赖的机制。
+- 策略模式在 Spring 里出现频率极高：换一种资源加载方式、换一种 Bean 定义读取方式，本质都是换策略实现。
+
+### 这些模式分别解决什么问题
+
+```text
+工厂模式   —— 把「new 什么实现」的决定权从业务代码挪到容器
+  业务代码只认接口，容器按配置返回具体实现 → 换实现不改代码
+
+单例模式   —— 全局只留一份，省内存、省创建开销
+  代价：单例 Bean 持有可变状态时不线程安全
+
+代理模式   —— 不改原类的前提下，在方法前后插入逻辑
+  代价：自调用绕过代理 → 事务/异步/缓存注解失效
+
+模板模式   —— 把重复的「开连接/关连接/异常处理」固化，只留变化点
+  JdbcTemplate 只让你写 SQL 与结果映射
+
+适配器模式 —— 用统一接口调用形态各异的 Handler
+  HandlerAdapter 让 DispatcherServlet 不必知道 Controller 长什么样
+```
+
+图解说明：
+
+- 每个模式都对应一个「不这么做会怎样」的痛点：工厂解决耦合，单例解决开销，代理解决横切，模板解决重复。
+- Spring 的高明之处在于把这些模式**做成了开箱即用的基础设施**，开发者不用自己实现。
+- 记住模式的代价同样重要：单例 → 线程安全；代理 → 自调用失效；这些正是常见线上问题的根源。
 
 ---
 
@@ -179,6 +329,29 @@ public class OrderService {
     }
 }
 ```
+
+### 4.1 图解：控制权到底交给了谁
+
+```mermaid
+flowchart LR
+    subgraph 引入 IoC 之前
+        A1[OrderService] -->|自己 new| A2[JdbcOrderDao]
+        A2 -->|自己 new| A3[DataSource / Connection]
+    end
+    subgraph 引入 IoC 之后
+        B0[IoC 容器] -->|创建 + 注入| B1[OrderService]
+        B0 -->|创建 + 注入| B2[JdbcOrderDao]
+        B0 -->|创建 + 注入| B3[DataSource]
+        B1 -.只声明依赖.-> B2
+    end
+    A1 -.控制权反转.-> B0
+```
+
+图解说明：
+
+- 之前：**业务类自己掌控依赖的创建**，换个 DAO 实现必须改源码重新编译。
+- 之后：**容器掌控所有对象的创建与装配**，业务类只留一个「我需要 OrderDao」的声明。
+- 反转的正是「谁来决定用哪个实现」——这才是 IoC 的本质，而不是「少写几个 new」。
 
 ### 4.2 Spring IoC 的实现机制（手写 mini 版）
 
@@ -370,6 +543,29 @@ A good man.
 
 > 原文提醒：因为时间 + 篇幅的限制，这个 demo 比较简陋，没有面向接口、没有解耦、边界检查、异常处理……健壮性、扩展性都有很大的不足。可以把它当作理解 IoC 容器骨架的入口：真实的 Spring 在这个骨架上加了 Bean 定义的丰富元数据、Bean 后置处理器链、循环依赖三级缓存、作用域、延迟初始化、事件机制等。
 
+### mini 版与真实 Spring 的对照
+
+```mermaid
+flowchart TD
+    A[配置文件<br/>beans.properties] --> B[BeanDefinitionReader<br/>读 key=beanName, value=class]
+    B --> C[BeanDefinition<br/>class 等元数据]
+    C --> D[BeanRegister<br/>registerBeanDefinition]
+    D --> E[BeanFactory<br/>getBean 触发]
+    E --> F[反射 newInstance 创建]
+    F --> G[存入单例 Map]
+    G --> H[业务代码拿到对象]
+    H -.真实 Spring 多出来的.-> I[属性注入 / @Autowired]
+    H -.真实 Spring 多出来的.-> J[BeanPostProcessor 链]
+    H -.真实 Spring 多出来的.-> K[三级缓存解决循环依赖]
+    H -.真实 Spring 多出来的.-> L[作用域 / 懒加载 / 事件机制]
+```
+
+图解说明：
+
+- mini 版只实现了**「配置 → 图纸 → 注册 → 反射创建 → 缓存」**这条主干，已经具备容器的最小骨架。
+- 虚线部分才是 Spring 真正复杂的地方：注入、后置处理器链、三级缓存、作用域、事件。
+- 记住这张对照图，就能理解「Spring 无非是把工厂模式 + 反射 + 单例缓存做扎实，再叠一层扩展点」。
+
 ### 4.3 BeanFactory 和 ApplicationContext
 
 可以这么形容：**BeanFactory 是 Spring 的"心脏"，ApplicationContext 是完整的"身躯"。**
@@ -445,6 +641,27 @@ Spring 的 IoC 容器工作的过程，其实可以划分为两个阶段：**容
 3. 最后把这些保存了 Bean 定义必要信息的 BeanDefinition，注册到相应的 **BeanDefinitionRegistry**，这样容器启动就完成了。
 
 理解这个阶段很关键：Spring 的 IoC 容器本身与配置元数据的**格式**是完全解耦的——元数据可以是 XML、Java 注解或 Java 代码（JavaConfig），容器只认 BeanDefinition。
+
+### 容器启动 vs Bean 实例化：两个阶段
+
+```mermaid
+flowchart TD
+    A[容器启动阶段] --> A1[加载 Configuration MetaData<br/>XML / 注解 / JavaConfig]
+    A1 --> A2[BeanDefinitionReader 解析]
+    A2 --> A3[组装成 BeanDefinition]
+    A3 --> A4[注册到 BeanDefinitionRegistry]
+    A4 --> B[Bean 实例化阶段]
+    B --> B1[BeanFactoryPostProcessor<br/>加工图纸]
+    B1 --> B2[getBean 触发<br/>预加载容器会主动批量创建]
+    B2 --> B3[实例化 → 属性赋值 → 初始化]
+    B3 --> B4[就绪，进入单例缓存]
+```
+
+图解说明：
+
+- 启动阶段只产生**图纸**，对象数量为 0；实例化阶段才真正 `new` 对象。
+- 「先收齐全部图纸再生产」是 Spring 能做条件装配、依赖排序、循环依赖检测的前提。
+- `BeanFactory` 默认**懒加载**（第一次 `getBean` 才造），`ApplicationContext` 默认**预加载**（启动就造完），所以后者能在启动期暴露配置错误。
 
 ### 4.5 Spring Bean 生命周期
 
@@ -616,6 +833,61 @@ Bean使用中：工作，只有对社会没有用的人才放假。。
 ```
 
 关于源码：Bean 创建过程可以查看 `AbstractBeanFactory#doGetBean` 方法，在这个方法里可以看到 Bean 的实例化、赋值、初始化的过程；至于最终的销毁，可以看看 `ConfigurableApplicationContext#close()`。
+
+### Bean 生命周期时序图（对应上面 10 行输出）
+
+```mermaid
+sequenceDiagram
+    participant F as BeanFactory
+    participant B as PersonBean
+    participant P as MyBeanPostProcessor
+    Note over F,B: ① 实例化
+    F->>B: 调用构造方法「我出生了」
+    Note over F,B: ② 属性赋值
+    F->>B: setName / setNo（populateBean）
+    Note over F,B: ③ Aware 回调
+    F->>B: setBeanName → setBeanFactory
+    Note over F,P: ④ 初始化前
+    F->>P: postProcessBeforeInitialization
+    Note over F,B: ⑤ 初始化
+    F->>B: afterPropertiesSet → init-method
+    Note over F,P: ⑥ 初始化后
+    F->>P: postProcessAfterInitialization（AOP 代理在此生成）
+    Note over B: ⑦ Bean 使用中 work()
+    Note over F,B: ⑧ 容器关闭
+    F->>B: destroy() → destroy-method
+```
+
+图解说明：
+
+- 顺序可概括为「**实例化 → 属性赋值 → Aware → 前置处理 → 初始化 → 后置处理 → 使用 → 销毁**」，与上面 `PersonBean` 的 10 行输出逐行对应。
+- 两个 BeanPostProcessor 钩子是最重要的扩展点：AOP 代理、@Autowired 注入都是靠它们完成的。
+- 销毁只在容器关闭时触发（`close()` 或 `registerShutdownHook()`），**prototype 作用域的 Bean 不会被容器销毁**。
+
+### 生命周期里最容易踩的坑
+
+```text
+坑 1：XML property name 没有对应 setter
+  <property name="idNo" value="..."/>  ← 类里只有 setNo()
+  → InvalidPropertyException
+
+坑 2：以为 prototype 会被容器销毁
+  prototype Bean 创建完就交给调用方，容器不管 destroy 回调
+  → 资源泄漏（连接、线程池要自己关）
+
+坑 3：自定义 BeanPostProcessor 依赖了普通业务 Bean
+  → 该 Bean 被提前实例化，跳过部分后置处理，
+     「我的 @Autowired 怎么没生效」常源于此
+
+坑 4：只 new 容器不 close
+  → destroy-method / @PreDestroy 永远不执行
+```
+
+图解说明：
+
+- 坑 1 是原文 `PersonBean` 示例自带的 bug，正好说明 **property name 必须对应可写 JavaBean 属性**。
+- 坑 2 提醒：需要销毁回调的 Bean 不要随手设成 `prototype`，否则资源回收要自己兜底。
+- 坑 3、4 都属于「扩展点用得太早」或「容器没正常关闭」——都是排查生命周期问题时的高频现场。
 
 ### 4.6 Bean 定义和依赖定义有哪些方式？
 
@@ -838,6 +1110,58 @@ Spring 的 Bean 主要支持五种作用域：
 
 假设只有二级缓存的情况：往二级缓存中放的是一个普通的 Bean 对象，Bean 初始化过程中通过 `BeanPostProcessor` 去生成代理对象之后，覆盖掉二级缓存中的普通 Bean 对象，那么可能就导致取到的 Bean 对象不一致了。
 
+### 三级缓存运转时序（A ⇄ B 互相 setter 注入）
+
+```mermaid
+sequenceDiagram
+    participant C as getBean(A)
+    participant L1 as 一级 singletonObjects
+    participant L2 as 二级 earlySingletonObjects
+    participant L3 as 三级 singletonFactories
+    C->>L1: 查 A，未命中
+    C->>L3: 放入 A 的 ObjectFactory（标记正在创建）
+    Note over C: A 实例化完成（半成品）
+    C->>C: A 注入属性 → 发现依赖 B
+    C->>L1: 查 B，未命中 → 开始创建 B
+    Note over C: B 实例化完成
+    C->>C: B 注入属性 → 发现依赖 A
+    C->>L1: 查 A，未命中
+    C->>L2: 查 A，未命中
+    C->>L3: 查 A，命中 ObjectFactory
+    L3-->>L2: getObject() → A 提前曝光（此时可生成代理），移出三级
+    L2-->>C: B 拿到 A（半成品引用）
+    Note over C: B 初始化完成 → 放入一级缓存
+    C->>L1: A 拿到完整的 B，完成注入与初始化
+    C->>L2: 移除 A 的早期引用
+    C->>L1: A 放入一级缓存
+```
+
+图解说明：
+
+- 关键在于**「实例化」与「属性赋值」是分开的两步**：实例化完就能把半成品提前曝光，注入时才有东西可拿。
+- 构造器注入为什么解不了？因为构造器参数必须在**实例化之前**就准备好，那时对象还没 `new` 出来，无从曝光。
+- 三级存 `ObjectFactory` 而非对象本身，是为了**在需要代理时保证拿到的始终是同一个（代理）对象**——这正是「二级不够」的原因。
+
+### 三级缓存的存储视角
+
+```text
+时间轴 ─────────────────────────────────────────────────────────►
+
+创建 A 前     三级: { A → ObjectFactory }        （还没有对象，只有工厂）
+A 实例化后    三级: { A → ObjectFactory }  +  A 堆上已存在半成品
+B 来取 A      二级: { A → 半成品(或代理) }   三级: {}   ← 升级到二级
+B 完成        一级: { B → 成品 }              二级: { A }
+A 完成        一级: { A → 成品, B → 成品 }    二级: {}   ← 二级被清空
+
+查找顺序永远是：一级 → 二级 → 三级；命中后向上「升级」并清理下层
+```
+
+图解说明：
+
+- 三级缓存不是三个并列的池子，而是**同一个 Bean 在生命周期不同阶段的三种存放位置**。
+- 一级缓存才是真正的「单例池」，只有完全初始化好的 Bean 才会进来。
+- 循环依赖一旦解开，二级/三级就会被打扫干净——所以平时查缓存问题只看一级即可。
+
 ### 4.14 `@Autowired` 的实现原理
 
 实现 `@Autowired` 的关键是：**`AutowiredAnnotationBeanPostProcessor`**。
@@ -951,6 +1275,55 @@ AOP 一般有 5 种通知方式：
 | 环绕通知 | `@Around` | 目标方法执行之前与之后，可控制是否放行 |
 
 多个切面的情况下，可以通过 `@Order` 指定先后顺序，**数字越小，优先级越高**。
+
+### 五种通知的执行顺序（一条链）
+
+```text
+调用方 ──► 代理对象
+             │
+             ├─ @Before              前置通知
+             ├─ @Around 前半段
+             │      │
+             │      ▼
+             │   目标方法执行 ──┬─ 正常返回 ─► @AfterReturning
+             │      │           └─ 抛异常   ─► @AfterThrowing
+             │      ▼
+             ├─ @Around 后半段
+             └─ @After               后置通知（finally 语义，无论成败都执行）
+
+嵌套关系：
+  @Before → @Around(pro) → 目标方法 → @AfterReturning/@AfterThrowing → @After
+  注意：@After 在 @AfterReturning 之后执行（finally 语义）
+
+@Around 必须调用 proceedingJoinPoint.proceed()，否则目标方法不会执行
+```
+
+图解说明：
+
+- 把五种通知看成一条固定顺序的链：**前置 → 环绕前半 → 目标方法 → 返回/异常 → 环绕后半 → 后置**。
+- `@After` 是 finally 语义，所以它总在 `@AfterReturning` / `@AfterThrowing` 之后。
+- `@Around` 功能最强（可以改参数、改返回值、吞异常），但**忘记 `proceed()` 就是最常见的 bug**。
+
+### 代理方式怎么选
+
+```mermaid
+flowchart TD
+    A[需要为 Bean 生成代理] --> B{proxyTargetClass<br/>是否为 true?}
+    B -->|true| C[CGLIB<br/>子类化字节码]
+    B -->|false| D{目标类实现了接口?}
+    D -->|是| E[JDK 动态代理<br/>基于接口]
+    D -->|否| C
+    C --> F{目标类是 final<br/>或方法是 final/private?}
+    F -->|是| G[无法代理<br/>增强失效]
+    F -->|否| H[生成子类代理对象]
+    E --> I[只能调用接口上的方法]
+```
+
+图解说明：
+
+- JDK 动态代理要求目标**实现接口**，代理对象只能按接口类型使用；CGLIB 通过字节码生成子类，没有接口也能代理。
+- CGLIB 的硬限制：`final` 类无法被继承、`final`/`private` 方法无法被重写，所以增强会静默失效。
+- Spring Boot 2.x 起 `spring.aop.proxy-target-class` 默认为 `true`（即默认 CGLIB），**具体行为以所用版本为准**。
 
 ### 5.4 AOP 实战：打印接口入参、出参与耗时
 
@@ -1315,6 +1688,63 @@ Spring 默认的事务传播行为是 `PROPAGATION_REQUIRED`，它适合绝大�
 
 **在执行目标方法时进行事务增强操作**：当通过代理对象调用 Bean 方法的时候，会触发对应的 AOP 增强拦截器。声明式事务是一种**环绕增强**，对应接口为 `MethodInterceptor`，事务增强对该接口的实现为 `TransactionInterceptor`。事务拦截器 `TransactionInterceptor` 在 `invoke` 方法中，通过调用父类 `TransactionAspectSupport` 的 `invokeWithinTransaction` 方法进行事务处理，包括开启事务、事务提交、异常回滚。
 
+### 声明式事务的两段式实现
+
+```mermaid
+sequenceDiagram
+    participant C as 容器 refresh
+    participant BPP as AbstractAutoProxyCreator
+    participant B as 目标 Bean
+    participant U as 调用方
+    participant TI as TransactionInterceptor
+    participant DB as 数据库
+    Note over C,BPP: 阶段一：Bean 初始化后生成代理
+    C->>B: 实例化 + 注入 + 初始化
+    C->>BPP: postProcessAfterInitialization
+    BPP->>BPP: 遍历切面，匹配 @Transactional 属性
+    BPP-->>C: 返回代理对象（JDK / CGLIB）替换原 Bean
+    Note over U,DB: 阶段二：方法调用时做事务增强
+    U->>TI: 通过代理调用方法
+    TI->>TI: computeTransactionAttribute（只认 public）
+    TI->>DB: 开启事务（获取连接，setAutoCommit(false)）
+    TI->>B: 反射调用目标方法
+    alt 正常返回
+        TI->>DB: commit
+    else 抛出异常
+        TI->>DB: rollback（默认只回滚 RuntimeException / Error）
+    end
+```
+
+图解说明：
+
+- 事务不是「注解自己生效」，而是**初始化后生成代理 + 调用时环绕增强**两段配合的结果。
+- `computeTransactionAttribute` 默认只认 public 方法，这解释了「非 public 方法事务失效」。
+- 默认回滚规则是 `RuntimeException` 与 `Error`；受检异常要回滚必须写 `rollbackFor`。
+
+### 传播行为的本质（同一事务 vs 新事务）
+
+```text
+REQUIRED（默认）          外层有事务 → 加入同一个；没有 → 新建
+  outer() ──► inner()      两个方法共用一个事务，一起提交一起回滚
+
+REQUIRES_NEW              挂起外层事务，新建一个
+  outer() ──► inner()
+    外层事务挂起 ──► inner 独立事务提交/回滚 ──► 外层恢复
+  典型用途：记录操作日志，即使主流程回滚日志也要留下
+
+NESTED                    嵌套事务（依赖数据库 savepoint）
+  outer() ──► inner()      inner 回滚只回到 savepoint，外层可选择继续
+
+SUPPORTS / NOT_SUPPORTED / MANDATORY / NEVER
+  共同点：它们都「不保证新建事务」，所以 @Transactional 看起来像没生效
+```
+
+图解说明：
+
+- 判断一个传播行为，只需问：**它会不会自己开新事务？** 只有 REQUIRED、REQUIRES_NEW、NESTED 会。
+- `REQUIRES_NEW` 会挂起外层事务，所以它需要**两条数据库连接**——连接池太小时容易出现「拿不到连接」的死锁。
+- 事务上下文存在 `ThreadLocal` 里，**跨线程（`@Async`、线程池）调用时传播行为会直接失效**。
+
 ### 6.5 声明式事务在哪些情况下会失效？
 
 **1、`@Transactional` 应用在非 public 修饰的方法上**
@@ -1436,6 +1866,33 @@ org.springframework.transaction.UnexpectedRollbackException: Transaction rolled 
 - 多数据源场景下 `@Transactional` 未指定正确的事务管理器。
 - 在异步线程（`@Async`、线程池）中调用事务方法，`ThreadLocal` 中的事务上下文丢失。
 
+### 事务失效排查决策树
+
+```mermaid
+flowchart TD
+    A["@Transactional 不生效"] --> B{类被容器管理了吗?}
+    B -->|没有 @Service/@Component| B1[加注解 / 检查扫描范围]
+    B -->|是| C{代理拦到这个方法了吗?}
+    C -->|同类内部 this 调用| C1[拆到另一个 Bean<br/>或注入自身代理 / AopContext]
+    C -->|方法非 public| C2[改 public<br/>或确认版本行为]
+    C -->|是| D{传播行为保证事务吗?}
+    D -->|SUPPORTS/NOT_SUPPORTED/NEVER<br/>且外层无事务| D1[改成 REQUIRED / REQUIRES_NEW]
+    D -->|是| E{异常会触发回滚吗?}
+    E -->|受检异常未配 rollbackFor| E1[加 rollbackFor]
+    E -->|异常被 try-catch 吞掉| E2[重抛或手动 setRollbackOnly]
+    E -->|是| F{运行环境支持事务吗?}
+    F -->|MyISAM 等不支持事务的引擎| F1[换 InnoDB]
+    F -->|多数据源用错事务管理器| F2[指定 transactionManager]
+    F -->|跨线程调用| F3[ThreadLocal 上下文丢失]
+    F -->|是| G[事务正常生效]
+```
+
+图解说明：
+
+- 排查顺序固定为「**容器 → 代理 → 传播 → 异常 → 环境**」，从外往里逐层排除，不要跳步。
+- 前三步（容器、代理、传播）占实际故障的绝大多数，其中**同类自调用**排名第一。
+- 最后两步属于「代码看着都对但就是不生效」，需要看数据库引擎、数据源配置和线程模型。
+
 ---
 
 ## 七、Spring MVC
@@ -1464,6 +1921,60 @@ org.springframework.transaction.UnexpectedRollbackException: Transaction rolled 
 7. `DispatcherServlet` 将结果响应给客户端。
 
 Spring MVC 虽然整体流程复杂，但是实际开发中很简单，大部分的组件不需要开发人员创建和管理，只需要通过配置文件的方式完成配置即可，真正需要开发人员进行处理的只有 **Handler（Controller）、View、Model**。
+
+### Spring MVC 请求处理时序图
+
+```mermaid
+sequenceDiagram
+    participant C as 客户端
+    participant D as DispatcherServlet
+    participant HM as HandlerMapping
+    participant HA as HandlerAdapter
+    participant H as Handler(Controller)
+    participant VR as ViewResolver
+    C->>D: HTTP 请求
+    D->>HM: 查找 Handler
+    HM-->>D: 返回 HandlerExecutionChain<br/>（Handler + 拦截器）
+    D->>HA: 按 Handler 类型选适配器
+    HA->>HA: 参数绑定 / 类型转换 / 校验
+    HA->>H: 反射调用 Controller 方法
+    H-->>HA: 返回 ModelAndView（或 @ResponseBody 数据）
+    alt 返回视图
+        HA-->>D: ModelAndView
+        D->>VR: 解析逻辑视图名
+        VR-->>D: 物理视图对象
+        D->>D: 渲染视图，填充模型数据
+        D-->>C: HTML 响应
+    else 返回 JSON（@ResponseBody）
+        HA->>HA: HandlerMethodReturnValueHandler<br/>→ HttpMessageConverter 写流
+        D-->>C: JSON 响应（ModelAndView 为 null）
+    end
+```
+
+图解说明：
+
+- `DispatcherServlet` 是**总指挥**，它自己不干活，只负责按顺序调度 HandlerMapping、HandlerAdapter、ViewResolver。
+- `HandlerAdapter` 是适配器模式的关键：不同写法的 Controller（注解、`HttpRequestHandler`、老式实现）都能被统一调用。
+- 前后端分离后走的是下半分支：`@ResponseBody` 让 `ModelAndView` 为 `null`，数据直接由 `HttpMessageConverter` 写入响应流，视图解析被完全跳过。
+
+### MVC 组件职责速记
+
+```text
+DispatcherServlet   总指挥：接收请求、调度组件、返回响应
+HandlerMapping      「这个 URL 归谁管」—— URL → Handler
+HandlerAdapter      「怎么调用它」—— 屏蔽 Handler 的形态差异
+Handler             真正的业务逻辑（Controller 方法）
+HandlerInterceptor  横切拦截：登录校验、日志、耗时统计
+ModelAndView        结果载体：模型数据 + 逻辑视图名
+ViewResolver        「逻辑视图名 → 物理视图」—— JSP / Thymeleaf / FreeMarker
+HttpMessageConverter  返回值序列化：对象 ⇄ JSON / XML / 字节流
+```
+
+图解说明：
+
+- 面试常问的「Spring MVC 有哪些核心组件」，本质就是这张表里前七行。
+- 需要开发者自己写的只有 **Handler（Controller）**，其余组件由框架提供并自动装配。
+- 拦截器（`HandlerInterceptor`）与 AOP 切面的区别：拦截器拦的是**请求链路**（含 preHandle/postHandle），切面拦的是**方法调用**。
 
 当然现在大部分的开发都是前后端分离、Restful 风格接口，后端只需要返回 JSON 数据就行了。
 
@@ -1565,6 +2076,47 @@ protected AutoConfigurationImportSelector.AutoConfigurationEntry getAutoConfigur
 > 重要版本提示：Spring Boot 2.7 起引入 `META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports` 文件作为自动配置类的推荐注册方式，`spring.factories` 中的 `EnableAutoConfiguration` 键在 **Spring Boot 3.x 中已不再被读取**。升级时需要把自定义 Starter 的注册方式迁移过去，**以具体版本为准**。
 >
 > 此外，自动配置类通常带有一系列 `@Conditional` 条件注解（`@ConditionalOnClass`、`@ConditionalOnMissingBean`、`@ConditionalOnProperty` 等），只有条件满足才会生效——这也是"约定大于配置"能落地的关键。
+
+### 自动配置全链路
+
+```mermaid
+flowchart TD
+    A["@SpringBootApplication"] --> B["@EnableAutoConfiguration"]
+    B --> C["@Import(AutoConfigurationImportSelector)"]
+    C --> D["selectImports → getAutoConfigurationEntry"]
+    D --> E[读取自动配置类清单<br/>META-INF/spring.factories<br/>或 AutoConfiguration.imports]
+    E --> F[removeDuplicates 去重]
+    F --> G[getExclusions 排除<br/>exclude / excludeName / 配置项]
+    G --> H[ConfigurationClassFilter 过滤<br/>OnClass / OnBean / OnProperty]
+    H --> I[条件满足的配置类<br/>注册为 BeanDefinition]
+    I --> J["@Bean 方法产出 Bean"]
+    J --> K[用户自定义 Bean 优先生效<br/>@ConditionalOnMissingBean]
+```
+
+图解说明：
+
+- 整条链的核心是 `AutoConfigurationImportSelector`：它把「清单文件里的候选配置类」过滤成「真正生效的配置类」。
+- 过滤是双向的：先按用户显式排除（`exclude`）去掉，再按 `@ConditionalOnXxx` 判断条件是否满足。
+- `@ConditionalOnMissingBean` 是「约定大于配置」的落地点：**用户自己定义了同类型 Bean，自动配置就退让**。
+
+### 自动配置 vs 手动配置
+
+```text
+手动配置（Spring 传统）              自动配置（Spring Boot）
+─────────────────────────────      ─────────────────────────────
+写 XML 或 @Configuration            清单文件登记候选配置类
+逐个声明 DataSource / MVC 等        条件满足才生效，缺什么配什么
+新环境要改一堆配置                   换个 starter 依赖即可
+容易漏配、容易冲突                   @ConditionalOnMissingBean 退让
+
+一句话：自动配置 = 预置图纸 + 条件判断 + 用户优先
+```
+
+图解说明：
+
+- 自动配置没有魔法，它只是「把别人帮你写好的 `@Configuration` 类按条件装进容器」。
+- 所以排查自动配置不生效时，看启动日志里的条件评估报告（或 `--debug`）最快。
+- 常见原因：类路径上缺依赖（`@ConditionalOnClass` 不满足）、属性没配（`@ConditionalOnProperty`）、或用户已自定义同类型 Bean。
 
 ### 8.3 如何自定义一个 Spring Boot Starter？
 
@@ -1717,6 +2269,48 @@ run()
 | 网关 | Zuul / Spring Cloud Gateway | 统一入口、路由转发、鉴权、限流 |
 | 分布式配置 | Spring Cloud Config | 集中式配置管理（常见替代：Nacos） |
 | 链路追踪 | Spring Cloud Sleuth / Micrometer Tracing | 分布式追踪，生成 TraceId/SpanId |
+
+### 微服务调用链路图（各组件在哪一环）
+
+```mermaid
+flowchart LR
+    C[客户端<br/>App / Web] --> GW[网关<br/>Zuul / Spring Cloud Gateway<br/>路由 / 鉴权 / 限流]
+    GW -->|按服务名路由| LB[客户端负载均衡<br/>Ribbon / LoadBalancer]
+    LB --> S1[服务 A]
+    S1 -->|Feign / OpenFeign<br/>声明式 HTTP 调用| S2[服务 B]
+    S2 --> S3[服务 C]
+    S1 -.注册/发现.-> REG[注册中心<br/>Eureka / Nacos / Consul]
+    S2 -.注册/发现.-> REG
+    S1 -.配置.-> CFG[配置中心<br/>Spring Cloud Config / Nacos]
+    S1 -.熔断降级.-> CB[Hystrix / Resilience4j / Sentinel]
+    S1 -.链路.-> TR[链路追踪<br/>Sleuth / Micrometer Tracing]
+    S2 -.链路.-> TR
+```
+
+图解说明：
+
+- 一次调用要穿过 **网关 → 负载均衡 → 服务间调用** 三道关卡，每一道都对应一类组件。
+- 注册中心是「服务电话簿」：服务启动时注册、调用时按服务名查实例列表，负载均衡在此基础上选一个实例。
+- 熔断降级不是可选装饰——分布式下一旦某个下游卡死，**不熔断会把整个调用链拖垮**（雪崩）。
+
+### 四个核心问题与对应组件
+
+```text
+问题                        解决思路                      常见组件
+──────────────────────────────────────────────────────────────────────
+客户端怎么访问这么多服务？    统一入口 + 路由转发            网关（Zuul / Gateway）
+服务之间怎么通信？            声明式 HTTP / RPC              Feign / OpenFeign / Dubbo
+服务怎么找到彼此？            注册中心 + 心跳                Eureka / Nacos / Consul
+某个服务挂了怎么办？          隔离 + 熔断 + 降级              Hystrix / Resilience4j / Sentinel
+配置散落各处怎么管？          集中式配置 + 动态刷新            Config / Nacos
+出问题怎么定位？              全链路 TraceId 串联             Sleuth / Micrometer Tracing
+```
+
+图解说明：
+
+- 这张表就是原文 9.2 四个问题的展开：**网关、通信、注册发现、熔断**是微服务治理的最小闭环。
+- 组件选型随版本变化很大（Netflix 系多数已进入维护模式），**具体可用组件以所用版本为准**。
+- 面试答题建议「先讲问题，再讲思路，最后给组件」，比直接背组件名更有说服力。
 
 ---
 

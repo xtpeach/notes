@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Niginx 性能调优
 
+> **一句话**：Nginx 调优不是「抄一份万能配置」，而是「压测定基线 → 定位瓶颈层 → 单点改一类参数 → 再压测对比」的闭环。
+
 ## 一、背景与调优思路
 
 Nginx 以事件驱动、非阻塞 I/O 的架构著称，单机轻松支撑数万并发连接。但"天生高性能"不代表"随便配都能跑满"，默认配置是面向通用场景的保守值，真实业务下往往存在明显浪费。
@@ -36,6 +38,79 @@ wrk -t 8 -c 1000 -d 30s http://127.0.0.1/
 2. **一次只改一类参数**，改完压测对比，避免多变量叠加导致无法归因。
 3. **不要照抄"万能配置"**：下列参数值是常见参考值，必须结合机器规格与业务特征调整。
 4. **注意版本差异**：部分指令随版本变化，配置上线前用 `nginx -t` 验证。
+
+### 调优维度全景
+
+```mermaid
+mindmap
+  root((Nginx 性能调优))
+    进程与事件模型
+      worker_processes
+      worker_cpu_affinity
+      use epoll
+      worker_connections
+      multi_accept
+      worker_rlimit_nofile
+    传输效率
+      sendfile
+      tcp_nopush
+      tcp_nodelay
+      gzip
+      open_file_cache
+    连接与资源保护
+      keepalive_timeout
+      client_*_timeout
+      client_max_body_size
+      reset_timedout_connection
+      server_tokens
+    后端对接
+      fastcgi_* 缓冲与超时
+      proxy_* 缓冲与超时
+      fastcgi_cache
+      proxy_cache
+    客户端缓存与安全
+      expires
+      防盗链 valid_referers
+    操作系统层
+      ulimit -n / limits.conf
+      LimitNOFILE
+      sysctl 内核参数
+```
+
+图解说明：
+
+- 六个分支就是本篇的六个层次，**由近及远**：越靠上越贴近 Nginx 自身，越靠下越依赖操作系统与硬件。
+- 调优必须先判断瓶颈落在哪一枝：CPU 打满看「传输效率 / gzip」，连接数上不去看「进程与事件模型 + 操作系统层」，502/504 看「后端对接」。
+- 同一层的参数往往互相牵制（`worker_connections` 受 `worker_rlimit_nofile` 与 `ulimit -n` 制约），改一处要回头看同层其他项。
+
+### 调优闭环
+
+```mermaid
+flowchart LR
+    A[现状] --> B[压测定基线<br/>ab / wrk 记录 QPS 与 RT]
+    B --> C{瓶颈在哪一层?}
+    C -->|CPU 满| D[进程/传输效率]
+    C -->|连接数上不去| E[文件描述符/内核参数]
+    C -->|RT 高 后端慢| F[fastcgi_*/proxy_* 与缓存]
+    C -->|带宽满| G[gzip / expires / sendfile]
+    D --> H[一次只改一类参数]
+    E --> H
+    F --> H
+    G --> H
+    H --> I[nginx -t 校验]
+    I --> J[重新压测对比]
+    J --> K{有提升?}
+    K -->|是| L[保留 记录变更]
+    K -->|否| M[回滚 换方向]
+    L --> C
+    M --> C
+```
+
+图解说明：
+
+- 整个流程的入口是**基线**：没有基线就没有「提升」的定义，改完只能靠感觉。
+- 「一次只改一类参数」是归因的前提；同时改 5 个参数，就算变快也不知道是哪个起的作用。
+- 「回滚」和「记录变更」同样重要——生产环境的每次调参都应该可回退。
 
 ## 二、Nginx 运行工作进程数量
 
@@ -91,6 +166,31 @@ worker_cpu_affinity 00000001 00000010 00000100 00001000 00010000 00100000 010000
 
 > 注意：现代 Nginx（1.9.10 及以后）提供了 `worker_cpu_affinity auto;`，可以自动按核数绑定，优先考虑使用。绑定 CPU 后要留意是否还有网卡多队列（RSS）、中断绑核等其他需要一起规划的环节，绑定不当可能适得其反。
 
+### 绑核与不绑核的差别
+
+```text
+不绑核（默认，OS 自由调度）
+  时间轴 ──▶
+  CPU0: [w1]      [w3]   [w1][w2]
+  CPU1:    [w2] [w1]        [w3]
+  CPU2: [w3]      [w2]
+  CPU3:    [w1][w3]   [w2]
+  → worker 在核之间来回迁移，L1/L2 缓存频繁失效，进程被抢占时还有上下文切换
+
+绑核（worker_cpu_affinity 0001 0010 0100 1000）
+  CPU0: [w1][w1][w1][w1][w1][w1]      ← 掩码 0001 = 只允许跑在 0 号核
+  CPU1: [w2][w2][w2][w2][w2][w2]      ← 掩码 0010 = 只允许跑在 1 号核
+  CPU2: [w3][w3][w3][w3][w3][w3]      ← 掩码 0100 = 只允许跑在 2 号核
+  CPU3: [w4][w4][w4][w4][w4][w4]      ← 掩码 1000 = 只允许跑在 3 号核
+  → 每个 worker 独占一个核，缓存常驻、无迁移、无抢占
+```
+
+图解说明：
+
+- 掩码从右往左数第 N 位为 1，表示「允许跑在第 N-1 号核上」；`0001` 即只允许 0 号核，位数要等于核数。
+- 绑核的收益来自「缓存局部性」与「零抢占」，在 worker 数 = 核数时收益最明显；worker 数超过核数时绑核反而会互相抢核。
+- 绑核后要考虑网卡中断与多队列（RSS）的落点：如果所有软中断都落在 CPU0，它会与 worker1 抢同一个核，此时应把中断也分散到各核。
+
 ## 四、最大打开文件数
 
 ```nginx
@@ -126,6 +226,59 @@ events {
 
 关于 `multi_accept`，原笔记的解释是：告诉 Nginx 收到一个新连接通知后接受尽可能多的连接，默认为 off（以具体版本为准）。开启后，多个 worker 按**串行**方式处理连接，也就是一个连接只有一个 worker 被唤醒，其他的处于休眠状态；关闭后，多个 worker 按**并行**方式处理连接，也就是一个连接会唤醒所有的 worker，直到连接分配完毕，没有取得连接的继续休眠。当服务器连接数不多时，开启这个参数会让负载有一定降低；但当吞吐量很大时，为了效率，可以关闭这个参数。
 
+### 连接数到底能开多大（三个上限取最小）
+
+```mermaid
+flowchart TD
+    A[客户端发起连接] --> B[内核接受 连接进入 accept 队列]
+    B --> C[worker 从队列取走连接<br/>占用 1 个文件描述符]
+    C --> D{worker_connections<br/>单 worker 连接数上限}
+    D -->|已达上限| X1[新连接被丢弃/拒绝]
+    D -->|未达| E{worker_rlimit_nofile<br/>单进程 fd 上限}
+    E -->|已达| X2[报 too many open files]
+    E -->|未达| F{系统 ulimit -n /<br/>fs.file-max / LimitNOFILE}
+    F -->|已达| X2
+    F -->|未达| G{反向代理场景?}
+    G -->|是| H[还要再占 1 个 fd<br/>连接上游后端]
+    G -->|否| I[连接建立 正常处理]
+    H --> J{后端连接池/上游上限}
+    J -->|可达| I
+    J -->|不可达| X3[502/504]
+```
+
+图解说明：
+
+- 真正生效的是**木桶最短的那块板**：`worker_connections`、`worker_rlimit_nofile`、系统 `ulimit -n` / `fs.file-max` / systemd `LimitNOFILE` 取最小值。
+- 理论并发 ≈ `worker_processes × worker_connections`，但这只是「不报错」的上限，实际还受内存、网卡、后端处理能力约束。
+- **反向代理要乘 2**：一个客户端请求同时占用「下游连接 + 上游连接」两个描述符，所以纯代理场景下可用连接数大约打对折。
+- 出现 `too many open files` 时，三处都要查（见第十四节第 2 条），只改 Nginx 配置通常不生效。
+
+```text
+一个 worker 进程持有的文件描述符（示意）
+
+  fd 0   stdin
+  fd 1   stdout
+  fd 2   stderr
+  fd 3   监听 socket（listen 80）
+  fd 4   监听 socket（listen 443）
+  fd 5   客户端 A 的连接 ──┐
+  fd 6   客户端 B 的连接   │ 下游：worker_connections 主要数的是这些
+  fd 7   客户端 C 的连接 ──┘
+  fd 8   到后端 1 的连接   ─┐
+  fd 9   到后端 2 的连接    │ 上游：反向代理时额外消耗
+  fd 10  日志文件 access.log
+  fd 11  日志文件 error.log
+  fd 12  open_file_cache 缓存的静态文件句柄
+  ...
+  → 全部加起来不能超过 worker_rlimit_nofile 与 ulimit -n
+```
+
+图解说明：
+
+- 文件描述符是**进程级**的共享资源池：监听套接字、客户端连接、后端连接、日志、缓存文件句柄全部从同一个池里取。
+- 很多人把 `worker_connections 65535` 理解成「能接 65535 个客户端」，忽略了日志文件和 `open_file_cache` 也占 fd，实际可用值要打折。
+- `open_file_cache max=N` 的 N 也要计入 fd 预算——它缓存的正是已经打开的文件句柄。
+
 ## 六、开启高效传输模式
 
 ```nginx
@@ -145,6 +298,27 @@ http {
 - `tcp_nopush on`：必须在 `sendfile` 开启模式下才有效，用于防止网络阻塞，积极地减少网络报文段的数量（将响应头和正文的开始部分一起发送，而不是一个接一个地发送）。
 
 `sendfile` 的原理是让内核直接把文件内容从页缓存拷贝到网卡缓冲区，省去用户态与内核态之间的数据拷贝和上下文切换，因此对静态文件服务提升非常明显。
+
+```text
+sendfile off（传统路径）—— 4 次上下文切换，2~4 次拷贝
+
+  磁盘 ──read()──▶ [内核页缓存] ──copy_to_user──▶ [用户态缓冲]
+                                                    │ write()
+                                                    ▼
+  网卡 ◀──copy_from_user── [内核 socket 缓冲] ◀──────┘
+
+sendfile on（零拷贝）—— 数据不回用户态
+
+  磁盘 ──▶ [内核页缓存] ══sendfile()══▶ [内核 socket 缓冲] ──▶ 网卡
+                 ↑ 只有一次系统调用，文件内容从未进入用户态
+```
+
+图解说明：
+
+- 传统路径要 `read` 一次、`write` 一次，每次都发生「用户态 ↔ 内核态」切换，数据在用户态缓冲里中转一遍。
+- `sendfile` 把两次系统调用合成一次，数据全程留在内核，CPU 拷贝次数与上下文切换次数都明显下降。
+- 前提是**响应体直接来自磁盘文件**；一旦启用 gzip、SSI 等会修改响应体的过滤器，数据必须回到用户态加工，零拷贝路径被打断。
+- 图片显示异常时把它改成 `off`，正是在排除「零拷贝 + 文件系统/网卡 offload」组合带来的兼容问题。
 
 ## 七、连接超时时间
 
@@ -187,6 +361,39 @@ client_max_body_size 10m;
 ```
 
 超过该值时 Nginx 会直接返回 413 Request Entity Too Large。默认值较小（通常为 1m，以具体版本为准），需要上传大文件的站点必须显式调大。
+
+### 各个 timeout 分别管哪一段
+
+```text
+客户端                                                            Nginx
+  │                                                                │
+  ├── TCP 三次握手 ───────────────────────────────────────────────▶│
+  │        ↑ connect 阶段（内核层面，不是 proxy_connect_timeout）   │
+  │                                                                │
+  ├── 发送请求头 ──────────────── client_header_timeout ──────────▶│  超过没发完 → 408
+  ├── 发送请求体 ──────────────── client_body_timeout ────────────▶│  超过没发完 → 408
+  │                                                                │
+  │                              ┌── 等待/返回数据，间隔不能超过 ────┐
+  │◀─────────────────────────────┤   send_timeout（两次写之间）     │
+  │                              └─────────────────────────────────┘
+  │                                                                │
+  │        ║  keepalive：空闲超过 keepalive_timeout 就关连接 ║
+  │◀───────╨────────────────────────────────────────────────╨──────│
+  │                                                                │
+  └─ 任何阶段超过阈值且 reset_timedout_connection on → 直接 RST 释放内存
+
+  反向代理时，Nginx 侧还有一组对应的超时：
+    proxy_connect_timeout   —— 与后端建连
+    proxy_send_timeout      —— 向后端写，两次写之间
+    proxy_read_timeout      —— 从后端读，两次读之间
+```
+
+图解说明：
+
+- 注意 `client_header_timeout` / `client_body_timeout` 是「**等客户端**把数据发完」的时间，属于防慢速攻击（Slowloris）的前沿。
+- `send_timeout` 与 `proxy_read_timeout` 的语义都不是「总时长上限」，而是「**两次操作之间的最长间隔**」——只要有数据持续流动就不算超时。
+- 这正是把超时设成 1 秒会误杀慢接口的原因：一个需要 3 秒、中间不吐任何数据的报表接口，会被 read_timeout 掐断。
+- `reset_timedout_connection on` 决定超时后是正常四次挥手还是直接 RST，后者能更快释放内核与 Nginx 侧资源。
 
 ## 八、FastCGI 调优
 
@@ -275,6 +482,32 @@ gzip_proxied any;
 
 > 注意事项：gzip 本身可能成为 CPU 热点，高并发场景建议用 `gzip_static` 预生成压缩文件，或把压缩下推到 CDN/网关层。另外，gzip 与 SSL 同时使用时存在 CRIME/BREACH 类风险（压缩内容中混入攻击者可控数据），对含敏感动态内容的页面应谨慎开启。
 
+### 一个响应到底会不会被 gzip
+
+```mermaid
+flowchart TD
+    A[后端/文件产出响应] --> B{gzip on?}
+    B -->|off| Z[原样发送]
+    B -->|on| C{响应类型在 gzip_types 中?<br/>text/html 默认已包含}
+    C -->|否| Z
+    C -->|是| D{Content-Length<br/>大于 gzip_min_length?}
+    D -->|否| Z
+    D -->|是| E{客户端 Accept-Encoding<br/>含 gzip?}
+    E -->|否| Z
+    E -->|是| F{请求是否来自代理?<br/>gzip_proxied}
+    F -->|不允许| Z
+    F -->|允许| G[按 gzip_comp_level 压缩<br/>占用 gzip_buffers]
+    G --> H[gzip_vary on → 加 Vary: Accept-Encoding]
+    H --> I[发送 Content-Encoding: gzip]
+```
+
+图解说明：
+
+- 判断链上有 5 道关卡，任何一道不满足就原样发送；`gzip_min_length` 存在的意义是「太小的响应压完反而更大」。
+- `gzip_vary on` 是给 CDN/代理看的：让它们知道同一 URL 有压缩与未压缩两份副本，避免把 gzip 内容发给不支持的客户端。
+- `gzip_comp_level` 是 CPU 与体积的权衡：1 最快最省 CPU、9 压缩率最高最费 CPU，6 是常见折中。
+- 不要压缩图片/视频等已压缩格式——收益接近零，CPU 白白消耗。
+
 ## 十、expires 缓存调优
 
 缓存主要针对于图片、css、js 等更改机会比较少的元素使用。特别是图片，占用带宽大，完全可以设置图片在浏览器本地缓存 365d，css、js、html 可以缓存 10 来天，这样用户第一次打开加载慢一点，第二次就非常快了。缓存的时候需要把要缓存的扩展名列出来。Expires 缓存配置在 `server` 字段里面：
@@ -346,6 +579,32 @@ location ~* ^.+\.(jpg|gif|png|swf|flv|wma|wmv|asf|mp3|mmf|zip|rar)$ {
 也可以不返回 404，而是重定向到一张提示图（注释掉的那行 `return 302 ...`），但重定向会额外消耗流量，效果不如直接 404。
 
 > 注意：Referer 可以被伪造，`valid_referers` 只能防君子，防不了刻意盗链的爬虫。对高价值资源应结合签名 URL（带时间戳与 token）、IP 限流或 CDN 鉴权。浏览器隐私策略与 HTTPS→HTTP 的跳转也会导致 Referer 丢失，配置 `none` 时要评估是否放行。
+
+### 缓存与防盗链串起来看
+
+```text
+浏览器拿到一个静态资源的完整链路
+
+  浏览器 ──GET /static/app.a1b2c3.js──▶ Nginx
+     │                                    │
+     │  ① 有 expires 缓存且未过期？        │  ② valid_referers 校验 Referer
+     │     → 直接用本地缓存，不发请求       │     不合法 → return 404 / 302
+     │                                    │
+     │  ③ 命中 open_file_cache             ▼
+     │     → 省掉 open()/stat() 系统调用   读取文件
+     │                                    │
+     │  ④ sendfile 零拷贝写出              │
+     │◀── 200 + Cache-Control: max-age=… ──┘
+     │
+     └── ⑤ 浏览器存下副本，直到 max-age 到期才重新请求
+```
+
+图解说明：
+
+- 收益最大的永远是第 ① 步：命中浏览器缓存时**一个字节都不用传**，所以文件名加版本号（`app.a1b2c3.js`）比缩短过期时间更彻底。
+- `expires` 与 `valid_referers` 的位置都在 Nginx「读文件之前」：防盗链拦得越早，被盗链消耗的带宽越少。
+- `open_file_cache` 省的是系统调用而不是网络流量，对小文件多、并发高的场景收益明显。
+- 这条链路上任何一环配错，表现都是「打开慢」或「图片显示不正常」，排查时按 ①→④ 的顺序逐个排除。
 
 ## 十二、内核参数优化
 
@@ -470,6 +729,36 @@ cat /proc/$(cat /var/run/nginx.pid)/limits | grep "Max open files"
 7. **FastCGI 报 502**：重点检查 `fastcgi_buffers` / `fastcgi_busy_buffers_size` / `fastcgi_temp_file_write_size` 的配比，以及后端进程是否存活、是否被 `pm.max_children` 限制。
 8. **内核参数直接上生产**：如前所述，`tcp_tw_recycle` 等参数在新内核上已废弃或存在兼容问题，务必核对内核版本并灰度验证。
 9. **版本敏感指令**：`worker_cpu_affinity auto`、`multi_accept` 默认值、`gzip` 相关行为等都可能随版本变化，遇到与文档不符时以 `nginx -V` 与对应版本官方文档为准。
+
+### 调优后出问题的排查路径
+
+```mermaid
+flowchart TD
+    A[调优后出现异常] --> B{现象是什么?}
+    B -->|QPS 反而下降| C[回滚到基线配置<br/>确认是哪一类参数引起]
+    B -->|too many open files| D[查三处<br/>worker_rlimit_nofile / ulimit -n / LimitNOFILE]
+    B -->|worker_connections 不生效| E[取最小值<br/>受 fd 上限与内存约束]
+    B -->|图片异常 / 下载损坏| F[先试 sendfile off<br/>排除零拷贝与网卡 offload]
+    B -->|CPU 飙升| G{gzip 是否开启?}
+    B -->|502 Bad Gateway| H[查 fastcgi_buffers 配比<br/>与后端进程是否存活]
+    B -->|用户看到旧内容| I[缩短 expires / 文件名加版本号<br/>检查缓存 key 设计]
+    G -->|是| J[降低 gzip_comp_level<br/>缩小 gzip_types 或改 gzip_static]
+    G -->|否| K[看 top 定位热点进程<br/>检查是否绑核不当]
+    C --> L[一次只改一类参数 重压测]
+    D --> L
+    E --> L
+    F --> L
+    J --> L
+    K --> L
+    H --> L
+    I --> L
+```
+
+图解说明：
+
+- 第一原则仍是**回滚**：先确认问题确实由本次调参引起，再谈修复。
+- 右侧每条分支都对应第十四节的一条注意事项，本质都是「参数互相牵制」或「抄了不适配本机的值」。
+- 排查完再进入「一次只改一类参数 + 重压测」的闭环，避免在已经出问题的配置上继续叠加修改。
 
 ## 十五、小结
 

@@ -36,6 +36,47 @@ source: OneNote 本地全文索引导出
 
 一个更完整的骨架（多模块 + 构建 + 依赖 + profile）见文末第 17 节。
 
+### 0.1 POM 整体结构树（先有全局观）
+
+```text
+<project>  ← 根元素，所有内容都在它下面
+├── modelVersion                POM 模型版本，固定 4.0.0
+├── parent                      父 POM 坐标（继承的入口）
+├── GAV 坐标
+│   ├── groupId                 仓库目录层级（com.example → com/example）
+│   ├── artifactId              构件名
+│   ├── version                 版本（SNAPSHOT = 开发中）
+│   └── packaging               jar / war / pom / maven-plugin … 决定默认生命周期
+├── 元信息（给人看的，文档用）
+│   ├── name / url / description / inceptionYear
+│   ├── organization / licenses / developers / contributors
+│   └── issueManagement / ciManagement / scm / mailingLists
+├── properties                  自定义属性（${} 引用的来源）
+│── 依赖相关
+│   ├── dependencyManagement    版本模板（只声明，不引入）
+│   ├── dependencies            实际引入的依赖
+│   └── repositories            依赖仓库
+├── build                       构建配置（最复杂的一块）
+│   ├── 目录类                   sourceDirectory / outputDirectory / finalName …
+│   ├── resources               主资源 + filtering
+│   ├── testResources           测试资源
+│   ├── pluginManagement        插件模板（只声明，不执行）
+│   ├── plugins                 实际执行的插件 → executions/execution → goals
+│   └── extensions              构建扩展
+├── pluginRepositories          插件仓库
+├── modules                     聚合的子模块（packaging=pom 时用）
+├── profiles                    环境差异化构建（内含 build / dependencies / properties …）
+├── reporting                   mvn site 报表
+└── distributionManagement      发布位置（release / snapshot / site）
+```
+
+图解说明：
+
+- 这棵树就是全文的目录：**坐标 → 元信息 → 属性 → 依赖 → 构建 → 仓库 → 模块 → profile → 发布**。
+- 三组「模板 vs 生效」最容易混：`dependencyManagement`/`dependencies`、`pluginManagement`/`plugins`、`properties`/实际引用。
+- 画成树是为了强调**层级不可乱**：XSD 规定了兄弟元素的先后顺序，写反了 Maven 会直接拒绝解析。
+- 真正决定构建行为的是 `build` 这一支，其余大多是「声明信息」，不影响编译打包。
+
 ## 1. 坐标与基本信息
 
 ### 1.1 modelVersion
@@ -66,6 +107,33 @@ groupId 决定了构件在仓库中的**目录层级**：把 `.` 换成 `/` 就�
      为项目产生的构件包括：JARs，源码，二进制发布和WARs等。 -->
 <artifactId>demo</artifactId>
 ```
+
+坐标（GAV）如何变成仓库里的一个文件：
+
+```text
+GAV 三段式                              本地/远程仓库中的路径
+groupId    = com.mycompany.app   →   com/mycompany/app
+artifactId = demo                 →   demo
+version    = 1.0-SNAPSHOT         →   1.0-SNAPSHOT
+packaging  = jar                  →   .jar
+
+最终坐标路径：
+  ~/.m2/repository/com/mycompany/app/demo/1.0-SNAPSHOT/demo-1.0-SNAPSHOT.jar
+  └─────── groupId ───────┘└─art─┘└── version ──┘└─── artifactId-version ───┘
+
+同一坐标下可以有多个产物，靠 classifier 区分：
+  demo-1.0-SNAPSHOT.jar
+  demo-1.0-SNAPSHOT-sources.jar     ← classifier=sources
+  demo-1.0-SNAPSHOT-javadoc.jar     ← classifier=javadoc
+  demo-1.0-SNAPSHOT-tests.jar       ← classifier=tests
+```
+
+图解说明：
+
+- 坐标不是「名字」而是「地址」：把 groupId 的 `.` 换成 `/`、拼上 artifactId 和 version，就是仓库里的目录结构。
+- `classifier` 用来放同一坐标的不同产物（源码包、文档包、测试包），它不参与依赖唯一性之外的其他计算。
+- SNAPSHOT 版本在仓库里会带时间戳/构建号后缀，所以「同名文件会被覆盖」的感觉来自 SNAPSHOT，正式 RELEASE 版本不允许覆盖。
+- 找 jar 找不着时，直接按这条路径去本地仓库看目录是否存在，是排查依赖问题的第一步。
 
 ### 1.4 packaging
 
@@ -141,6 +209,31 @@ groupId 决定了构件在仓库中的**目录层级**：把 `.` 换成 `/` 就�
 ```
 
 `<relativePath/>`（空值）表示**不查本地相对路径，直接去仓库找父 POM**。
+
+父 POM 的查找顺序与继承结果：
+
+```mermaid
+flowchart TD
+    A[子模块 pom.xml 声明 parent] --> B{relativePath 指向的文件存在?}
+    B -->|存在| C[直接用本地父 POM]
+    B -->|不存在 或 写了空 relativePath| D{本地仓库有父 POM?}
+    D -->|有| E[用本地仓库的父 POM]
+    D -->|没有| F[去远程仓库下载父 POM]
+    C --> G[合并出 effective-pom]
+    E --> G
+    F --> G
+    G --> H[groupId / version 省略则取父值<br/>properties / dependencies / build 全部继承]
+    G --> I[artifactId 必须自己写<br/>name / url 等文档信息不继承]
+```
+
+图解说明：
+
+- 查找顺序是「本地相对路径 → 本地仓库 → 远程仓库」，`relativePath` 默认 `../pom.xml`，所以多模块工程不用写也能找到。
+- Spring Boot 官方 parent 常用 `<relativePath/>`，意思就是「别去本地目录找，直接从仓库解析」，避免本地残留的同名 pom 干扰。
+- 继承只是**给默认值**：子模块没写就拿父的，写了就覆盖；`artifactId` 例外，它永远必须自己写。
+- 父 POM 不存在或版本写错时，报错通常是 `Non-resolvable parent POM`，本质就是上面三条路径全都没找到。
+
+顺带区分一对最常被搞混的概念：**继承（`<parent>`）是「拿配置」，聚合（`<modules>`）是「一起构建」**。两者没有任何依赖关系，可以只继承不聚合（用远端 BOM 父 POM），也可以只聚合不继承（聚合工程的 pom 里不写 parent）。同一个 `packaging=pom` 的父工程同时写两者，只是最常见的习惯写法。
 
 ## 3. prerequisites
 
@@ -401,6 +494,35 @@ groupId 决定了构件在仓库中的**目录层级**：把 `.` 换成 `/` 就�
 | `directory` | `${project.basedir}/target` |
 | `finalName` | `${artifactId}-${version}` |
 
+「约定优于配置」下的目录全景（不改默认时完全不用写这些元素）：
+
+```text
+my-app/
+├── pom.xml                       ← 唯一配置文件
+├── src/
+│   ├── main/
+│   │   ├── java/                 sourceDirectory      → 编译
+│   │   ├── resources/            resources            → 拷贝（可 filtering）
+│   │   └── scripts/              scriptSourceDirectory→ 拷贝不编译
+│   └── test/
+│       ├── java/                 testSourceDirectory  → 编译
+│       └── resources/            testResources        → 拷贝
+└── target/                       directory（构建输出根）
+    ├── classes/                  outputDirectory      ← main 的 class + 资源
+    ├── test-classes/             testOutputDirectory  ← test 的 class + 资源
+    ├── generated-sources/        注解处理器/代码生成产物
+    ├── maven-archiver/
+    └── my-app-1.0-SNAPSHOT.jar   ← finalName + packaging 决定
+```
+
+图解说明：
+
+- 左边 `src/` 是**输入**（源码 + 资源），右边 `target/` 是**输出**；`<build>` 里的目录元素就是在改这两侧的路径。
+- `resources` 只是「拷贝」，不做编译；`filtering=true` 时拷贝途中还会把 `${}`/`@@` 占位符替换成属性值。
+- `outputDirectory` 里的内容就是最终打进 jar 的内容——**资源没进包，99% 是 resources 配置写错或被 includes/excludes 排除了**。
+- `target/` 可以整个删掉重跑（`mvn clean` 就是干这个），所以它必须在版本控制之外。
+
+
 ### 11.2 extensions（构建扩展）
 
 ```xml
@@ -655,6 +777,42 @@ groupId 决定了构件在仓库中的**目录层级**：把 `.` 换成 `/` 就�
 
 典型用法：父 POM 的 `pluginManagement` 里统一锁定所有插件版本，子模块的 `<plugins>` 里只写 `artifactId` 即可继承版本与配置。
 
+插件到底什么时候跑——生命周期（phase）与插件目标（goal）的绑定关系：
+
+```mermaid
+flowchart LR
+    subgraph C["clean 生命周期"]
+        C1[pre-clean] --> C2[clean] --> C3[post-clean]
+    end
+    subgraph D["default 生命周期（节选）"]
+        D1[validate] --> D2[compile]
+        D2 --> D3[test-compile]
+        D3 --> D4[test]
+        D4 --> D5[package]
+        D5 --> D6[verify]
+        D6 --> D7[install]
+        D7 --> D8[deploy]
+    end
+    subgraph S["site 生命周期"]
+        S1[pre-site] --> S2[site] --> S3[post-site] --> S4[site-deploy]
+    end
+    C2 -.->|maven-clean-plugin:clean| X[删除 target]
+    D2 -.->|maven-compiler-plugin:compile| Y[src/main/java → target/classes]
+    D4 -.->|maven-surefire-plugin:test| Z[跑单元测试]
+    D5 -.->|按 packaging 绑定<br/>jar / war / pom| W[产出构件]
+    D7 -.->|maven-install-plugin:install| V[装进本地仓库]
+    D8 -.->|maven-deploy-plugin:deploy| U[推到 distributionManagement]
+```
+
+图解说明：
+
+- **phase 是「时间点」，goal 是「动作」**；`<execution>` 的作用就是把某个 goal 钉到某个 phase 上。
+- 执行 `mvn package` 会**按顺序跑完它之前的所有 phase**（validate → compile → test → package），这就是「只写一个命令却干了一堆事」的原因。
+- 默认绑定由 `packaging` 决定（jar 绑 jar 插件，war 绑 war 插件），`pluginManagement` 改不了绑定的 phase，只能改版本与配置。
+- 三个生命周期彼此独立：`mvn clean package` 是先跑完 clean 生命周期，再从 default 的 validate 跑到 package。
+
+
+
 ## 12. modules（多模块）
 
 ```xml
@@ -806,6 +964,38 @@ groupId 决定了构件在仓库中的**目录层级**：把 `.` 换成 `/` 就�
 - `classifier` 常见取值：`sources`、`javadoc`、`tests`、`linux-x86_64` 等。
 - `<exclusions>` 里只需写 `groupId` + `artifactId`，**不能写 version**。
 - `<optional>true</optional>` 阻断传递：下游若需要，必须自己显式声明。
+
+依赖解析与版本仲裁的全过程：
+
+```mermaid
+flowchart TD
+    A[读 pom.xml 的 dependencies] --> B[合并 parent 与 dependencyManagement<br/>补全 version / scope / exclusions]
+    B --> C[递归展开传递依赖<br/>BFS 逐层收集]
+    C --> C1{某依赖 optional=true?}
+    C1 -->|是| C2[丢弃，不向下传递]
+    C1 -->|否| C3{在 exclusions 里?}
+    C3 -->|是| C2
+    C3 -->|否| D[加入依赖图]
+    C2 --> E[遍历下一层]
+    D --> E
+    E --> F{同一个 groupId:artifactId 出现多个版本?}
+    F -->|否| G[直接采用]
+    F -->|是| H[仲裁：路径最近者胜]
+    H --> H1{两条路径一样近?}
+    H1 -->|是| H2[声明顺序靠前者胜]
+    H1 -->|否| H3[取最近那一层的版本]
+    H2 --> I[最终 classpath]
+    H3 --> I
+    G --> I
+    I --> J[按 scope 过滤：test 只在测试期可见<br/>provided 不打包]
+```
+
+图解说明：
+
+- 仲裁规则只有两条：**最短路径优先**；路径一样长时**声明顺序优先**（先声明的赢）。它不看版本号大小，所以「高版本一定赢」是错的。
+- `dependencyManagement` 是**强制**生效的：只要在里面声明了版本，它会直接压过传递依赖带进来的版本，这是统一版本最稳的手段。
+- `optional` 和 `exclusions` 是两个方向的「断链」：前者是「我不给你」，后者是「我不要它的」。
+- 排查冲突的标准动作是 `mvn dependency:tree -Dverbose`，它会把被仲裁掉的版本也打印出来（标注为 omitted for conflict）。
 
 排除冲突的实用示例：
 
@@ -1087,6 +1277,37 @@ mvn clean package -Denv=prod
 ```
 
 注意：`<activation>` 里多个条件之间是 **AND** 关系。
+
+```mermaid
+flowchart TD
+    A[开始构建] --> B{命令行有 -P xxx?}
+    B -->|有| C[显式激活这些 profile<br/>覆盖 activeByDefault]
+    B -->|没有| D{settings.xml 的 activeProfiles?}
+    D -->|有| C
+    D -->|没有| E[逐个检查每个 profile 的 activation]
+    E --> F{jdk 条件满足?}
+    F -->|是| G{os 条件满足?}
+    F -->|否| H{property 条件满足?}
+    G -->|是| I{file 条件满足?}
+    G -->|否| H
+    I -->|是| J[激活]
+    I -->|否| H
+    H -->|是| J
+    H -->|否| K{有 activeByDefault 的 profile?}
+    K -->|有| L[激活默认 profile]
+    K -->|没有| M[不激活任何 profile]
+    C --> N[把激活 profile 的配置<br/>合并进 effective-pom]
+    J --> N
+    L --> N
+    M --> N
+```
+
+图解说明：
+
+- **显式激活优先级最高**：只要用了 `-P`，所有 `activeByDefault` 的 profile 立刻失效，这是最经典的「我明明设了默认 dev 怎么变成别的了」。
+- 自动激活的多个条件是 **AND**：写了 `<jdk>` 又写 `<os>`，必须同时满足；条件之间是「或」的话要拆成多个 profile。
+- profile 里能放的东西几乎覆盖整个 POM（`build` / `dependencies` / `properties` / `repositories` / `distributionManagement`），所以它本质是「按环境重写 POM」。
+- 验证到底激活了谁：`mvn help:active-profiles`；验证合并结果：`mvn help:effective-pom`。
 
 ### 16.2 实用示例：多环境打包
 
@@ -1587,6 +1808,66 @@ mvn clean deploy -Pprod   # 配合 profile 指定仓库
 14. **不同 Maven 版本对未知元素的容忍度不同**：不要依赖"写了不报错"，用 `mvn help:effective-pom` 查看最终生效的 POM。
 
 ## 22. POM 元素速查总表
+
+常用标签关系脑图（按「谁管谁」分组）：
+
+```mermaid
+mindmap
+  root((pom.xml 常用标签))
+    坐标与继承
+      modelVersion
+      groupId / artifactId / version
+      packaging / classifier
+      parent
+        relativePath
+      modules
+    版本与属性
+      properties
+      dependencyManagement
+        dependency 版本模板
+      pluginManagement
+        plugin 版本模板
+      BOM 导入 scope=import
+    依赖
+      dependencies
+        dependency
+          scope
+          optional
+          exclusions
+          type / classifier
+      repositories
+      pluginRepositories
+    构建
+      build
+        sourceDirectory / outputDirectory
+        finalName
+        resources / testResources
+          filtering / includes / excludes
+        extensions
+        plugins
+          execution
+            id / phase / goals
+            configuration
+    环境与发布
+      profiles
+        activation
+          activeByDefault / jdk / os / property / file
+      distributionManagement
+        repository / snapshotRepository / site
+      reporting
+    元信息
+      name / url / description
+      developers / contributors
+      licenses / organization
+      scm / issueManagement / ciManagement
+```
+
+图解说明：
+
+- 脑图按**职责**分组而非按 XML 顺序：坐标、版本、依赖、构建、环境、元信息六块。
+- 三条最容易记混的线：`dependencyManagement` → 版本模板；`pluginManagement` → 插件模板；`properties` → 值替换。
+- `execution` 的 `id` 是合并的唯一键，`profile` 的 `id` 同理，写不同 id 等于新增一条而不是覆盖。
+- `distributionManagement` 只是「发布到哪」，真正上传的动作仍由 `deploy` 阶段绑定插件完成，且 `id` 要和 `settings.xml` 的 `<servers>` 对上。
 
 按"从外到内"的层级列出 POM 4.0.0 的主要元素（**完整清单以官方 XSD 为准**）：
 

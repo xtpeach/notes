@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Spring<Ioc>
 
+> **一句话**：IoC 容器就是「对象的总装车间」——业务类只声明自己需要什么，容器按配置元数据（图纸）负责创建、注入、组装与销毁。
+
 Spring<Ioc>
 
 Introduction to the Spring IoC container and beans
@@ -29,6 +31,58 @@ In Spring, the objects that form the backbone of your application and that are m
 
 在 Spring 中，构成应用程序主干并由 Spring IoC 容器管理的对象称为 bean。bean 是由 Spring Ioc 容器实例化，组装和以其他方式管理的对象。此外，bean 只是应用程序中许多对象之一。Bean 及其之间的依赖关系被容器所使用的配置元数据所反射。
 
+### 控制反转到底「反转」了什么
+
+```mermaid
+flowchart LR
+    subgraph 传统写法
+        A1[OrderService] -->|自己 new| A2[JdbcOrderDao]
+        A2 -->|自己 new| A3[DataSource]
+    end
+    subgraph IoC 容器
+        B0[ApplicationContext<br/>容器] -->|创建并注入| B1[OrderService]
+        B0 -->|创建并注入| B2[JdbcOrderDao]
+        B0 -->|创建并注入| B3[DataSource]
+        B1 -.只声明依赖.-> B2
+        B2 -.只声明依赖.-> B3
+    end
+    A1 -.反转给容器.-> B0
+```
+
+图解说明：
+
+- 传统写法里，**控制权在对象自己手上**：谁需要什么就自己 `new` 什么，依赖关系被硬编码进业务代码，换实现必须改源码。
+- IoC 写法里，**控制权反转给了容器**：业务类只留一个「我需要 OrderDao」的声明（构造器参数 / setter / 字段），具体给哪个实现由容器决定。
+- 反转的收益是解耦：业务代码不再关心依赖怎么来的，测试时可以轻松塞一个 mock 实现进来。
+
+### 依赖注入的三种入口
+
+```text
+构造器注入（推荐）
+  class OrderService {
+      private final OrderDao dao;              // 可 final，不可变
+      OrderService(OrderDao dao) { this.dao = dao; }
+  }
+  → 对象一旦创建就是「完全初始化」的；缺点：无法解决构造器循环依赖
+
+Setter / 字段注入
+  class OrderService {
+      @Autowired private OrderDao dao;         // 或 setDao(...)
+  }
+  → 灵活，可选依赖友好；缺点：对象可能处于「半初始化」状态
+
+工厂方法注入
+  <bean id="dao" class="DaoFactory" factory-method="createDao"/>
+  <bean id="dao" factory-bean="daoFactory" factory-method="createDao"/>
+  → 适合构建过程复杂、无法靠反射 + 属性注入搞定的对象
+```
+
+图解说明：
+
+- 三种方式对应原文说的「构造函数参数、工厂方法参数、构造后设置的属性」，容器在创建 bean 时按这三条路把依赖塞进去。
+- 官方推荐**构造器注入**：依赖可声明为 `final`，避免「注入前就被使用」的 NPE，也便于单元测试直接 `new`。
+- 工厂方法注入是 `FactoryBean` 的雏形：真正造对象的逻辑写在工厂里，容器只负责登记与调用。
+
 Container overview
 
 ------------------------------------------------------------------------------
@@ -40,6 +94,69 @@ The interface org.springframework.context.ApplicationContext represents the Spri
 Several implementations of the ApplicationContext interface are supplied out-of-thebox with Spring. In standalone applications it is common to create an instance of ClassPathXmlApplicationContext or FileSystemXmlApplicationContext. While XML has been the traditional format for defining configuration metadata you can instruct the container to use Java annotations or code as the metadata format by providing a small amount of XML configuration to declaratively enable support for these additional metadata formats.
 
 ApplicationContext 接口的几个实现是 Spring 提供的开箱即用的。在独立应用程序中，通常创建一个 ClassPathXmlApplicationContext 或 FileSystemXmlApplicationContext 的实例。尽管 XML 是定义配置元数据的传统格式，但你可以通过提供少量的 XML 配置来声明性地支持这些额外的元数据格式，从而指示容器使用 Java 注释或代码作为元数据格式。
+
+### 容器工作全景图（原文「Spring 如何工作」那张图）
+
+```mermaid
+flowchart TD
+    A[业务类 POJO<br/>Service / DAO / Controller] --> C
+    B[配置元数据<br/>XML / 注解 / JavaConfig] --> C
+    C[ApplicationContext<br/>IoC 容器] --> C1[读取并解析元数据<br/>BeanDefinitionReader]
+    C1 --> C2[登记 BeanDefinition<br/>BeanDefinitionRegistry]
+    C2 --> C3[按图纸实例化 + 注入依赖]
+    C3 --> C4[初始化回调<br/>Aware / init-method / BPP]
+    C4 --> D[完全配置好的可执行应用]
+    D --> E[容器 close<br/>执行销毁回调]
+```
+
+图解说明：
+
+- 左边两个输入缺一不可：**业务类**提供「造什么」，**配置元数据**提供「怎么造、依赖谁」。
+- 中间四步是容器的全部工作：解析元数据 → 登记图纸（BeanDefinition）→ 实例化并注入 → 初始化回调。
+- 容器关闭时还有第五步：单例 Bean 的销毁回调被触发（`DisposableBean` / `destroy-method` / `@PreDestroy`）。
+
+### ApplicationContext 家族（常见实现类）
+
+```mermaid
+classDiagram
+    class BeanFactory {
+        <<interface>>
+        +getBean(String) Object
+        +getBean(Class) T
+        +containsBean(String) boolean
+        +isSingleton(String) boolean
+    }
+    class ListableBeanFactory {
+        <<interface>>
+        +getBeanDefinitionNames() String[]
+        +getBeansOfType(Class) Map
+    }
+    class ApplicationContext {
+        <<interface>>
+        +getEnvironment() Environment
+        +publishEvent(ApplicationEvent)
+        +getMessage(String, Object[], Locale) String
+        +getResource(String) Resource
+    }
+    class ClassPathXmlApplicationContext
+    class FileSystemXmlApplicationContext
+    class AnnotationConfigApplicationContext
+    class WebApplicationContext {
+        <<interface>>
+    }
+    BeanFactory <|-- ListableBeanFactory
+    ListableBeanFactory <|-- ApplicationContext
+    ApplicationContext <|.. ClassPathXmlApplicationContext
+    ApplicationContext <|.. FileSystemXmlApplicationContext
+    ApplicationContext <|.. AnnotationConfigApplicationContext
+    ApplicationContext <|-- WebApplicationContext
+```
+
+图解说明：
+
+- `BeanFactory` 是最底层接口，只有「取 Bean」这点能力；`ApplicationContext` 在它之上叠加了事件、国际化、资源加载、环境属性等企业级能力。
+- 三个常见实现类的区别只在**从哪里读元数据**：类路径 XML、文件系统 XML、Java 注解配置类。
+- Web 环境用的是 `WebApplicationContext` 体系，它额外感知 `ServletContext`（从而能拿到 request/session 作用域）。
 
 In most application scenarios, explicit user code is not required to instantiate one or more instances of a Spring IoC container. For example, in a web application scenario, a simple eight (or so) lines of boilerplate web descriptor XML in the web.xml file of the application will typically suffice (see the section called “Convenient ApplicationContext instantiation for web applications”). If you are using the Spring Tool Suite Eclipse-powered development environment this boilerplate configuration can be easily created with few mouse clicks or keystrokes.
 
@@ -84,6 +201,77 @@ For information about using other forms of metadata with the Spring container, s
 Spring configuration consists of at least one and typically more than one bean definition that the container must manage. XML-based configuration metadata shows these beans configured as <bean/ > elements inside a top-level <beans/> element. Java configuration typically uses @Bean annotated methods within a @Configuration class.
 
 Spring 配置包括容器必须管理的至少一个，通常多个 bean 定义。基于 XML 的配置元数据显示这些 bean 配置为顶级元素内的元素。Java 配置通常在@Configurationclass 中使用 @Bean 注解方法。
+
+### 配置元数据的三种书写格式（容器本身不关心格式）
+
+```mermaid
+mindmap
+  root((配置元数据))
+    XML
+      beans 标签
+      bean 标签
+        id / class
+        property
+        constructor-arg
+      import 标签
+      命名空间与 xsd
+    注解
+      @Component 及其派生
+        @Service
+        @Repository
+        @Controller
+      @Autowired / @Qualifier / @Value
+      @PostConstruct / @PreDestroy
+      需配合组件扫描
+    JavaConfig
+      @Configuration 配置类
+      @Bean 方法
+      @Import
+      @DependsOn
+      @Profile / @Conditional
+    编程式
+      GenericBeanDefinition
+      registerBeanDefinition
+      BeanDefinitionRegistry
+```
+
+图解说明：
+
+- 四个分支最终都收敛到同一件事：产出一批 `BeanDefinition` 注册进容器，容器**与配置格式完全解耦**。
+- XML 是传统格式，粒度最细（能表达所有装配细节）；注解最省事但依赖组件扫描；JavaConfig 适合第三方库的装配。
+- 编程式注册是「最底层」方式，其余三种最终都由框架内部调用它来实现。
+
+### 一个 BeanDefinition 里到底装了什么
+
+```text
+BeanDefinition（图纸）—— 一张卡片上记录的关键字段
+
+  ┌───────────────┬──────────────────────────────────────────┐
+  │ class         │ 全限定类名，反射实例化的依据              │
+  ├───────────────┼──────────────────────────────────────────┤
+  │ scope         │ singleton / prototype / request / ...     │
+  ├───────────────┼──────────────────────────────────────────┤
+  │ lazyInit      │ true = 首次使用才创建                    │
+  ├───────────────┼──────────────────────────────────────────┤
+  │ propertyValues│ <property> 或 @Autowired 注入的值/引用    │
+  ├───────────────┼──────────────────────────────────────────┤
+  │ constructor   │ <constructor-arg> 构造参数               │
+  │ ArgumentValues│                                          │
+  ├───────────────┼──────────────────────────────────────────┤
+  │ initMethod    │ 初始化回调方法名                          │
+  │ destroyMethod │ 销毁回调方法名                            │
+  ├───────────────┼──────────────────────────────────────────┤
+  │ dependsOn     │ 显式声明「先造谁」                        │
+  └───────────────┴──────────────────────────────────────────┘
+
+  注意：BeanDefinition 只是「图纸」，此时对象一个都还没 new。
+```
+
+图解说明：
+
+- 容器启动早期只收集图纸（全部注册完才开始实例化），所以它才能做依赖分析、`@Conditional` 过滤、`@DependsOn` 排序。
+- `class` 决定「造什么」，`propertyValues`/`constructorArgumentValues` 决定「怎么装」，`initMethod`/`destroyMethod` 决定「生老病死的钩子」。
+- 这张卡片就是后面所有 IoC 行为的唯一数据来源——理解了它，就理解了「配置只是图纸的书写格式」这句话。
 
 These bean definitions correspond to the actual objects that make up your application. Typically you define service layer objects, data access objects (DAOs), presentation objects such as Struts Action instances, infrastructure objects such as Hibernate SessionFactories, JMS Queues, and so forth. Typically one does not configure fine-grained domain objects in the container, because it is usually the responsibility of DAOs and business logic to create and load domain objects. However, you can use Spring’s integration with AspectJ to configure objects that have been created outside the control of an IoC container. See Using AspectJ to dependency-inject domain objects with Spring.
 
@@ -199,6 +387,55 @@ In the preceding example, the service layer consists of the class PetStoreServic
 
 在前面的例子中，服务层包含了 PetStoreServiceImpl，和两个数据访问对象，分别为 JpaAccountDao 和 JpaItemDao （基于 JPA 对象/关系型映射标准）。这个属性名元素映射到名为 Java 对象属性，并且这个引用元素映射另一个对象的定义。这个在编码和应用之间链接元素式地表达了这两个对象的协作依赖。如果想看对象依赖的细节配置，请看依赖章节。
 
+### id / ref 表达出来的依赖关系
+
+```mermaid
+flowchart LR
+    subgraph services.xml
+        P[petStore<br/>PetStoreServiceImpl]
+    end
+    subgraph daos.xml
+        A[accountDao<br/>JpaAccountDao]
+        I[itemDao<br/>JpaItemDao]
+    end
+    P -->|property name=accountDao<br/>ref=accountDao| A
+    P -->|property name=itemDao<br/>ref=itemDao| I
+    P -.->|跨文件，靠 beanName 关联| A
+```
+
+图解说明：
+
+- `<property name="xxx" ref="yyy"/>` 里，`name` 是**目标类上的 JavaBean 属性名**（必须有对应 setter），`ref` 是**另一个 bean 定义的 id**。
+- 两个 XML 文件之间没有任何 import 关系也能互相引用，因为它们被加载进**同一个 BeanDefinitionRegistry**，按 beanName 全局寻址。
+- 这种「靠名字接线」的方式把依赖关系从 Java 代码里搬到了配置里——这正是 IoC「解耦」的具体形态。
+
+### 容器启动时序（new ClassPathXmlApplicationContext 那一刻发生了什么）
+
+```mermaid
+sequenceDiagram
+    participant U as 开发者代码
+    participant C as ApplicationContext
+    participant R as BeanDefinitionReader
+    participant G as BeanDefinitionRegistry
+    participant F as BeanFactory
+    U->>C: new ClassPathXmlApplicationContext("services.xml","daos.xml")
+    C->>R: 传入资源路径（Resource 字符串）
+    R->>R: 解析 XML，校验 xsd
+    R->>G: registerBeanDefinition(beanName, bd) × N
+    G-->>C: 全部图纸登记完毕
+    C->>F: refresh()：执行 BeanFactoryPostProcessor
+    F->>F: 实例化非懒加载单例
+    F-->>U: 容器就绪，getBean 随取随用
+    U->>C: close()
+    C->>F: 触发单例销毁回调
+```
+
+图解说明：
+
+- 第一阶段只做「读图纸」：`BeanDefinitionReader` 把 XML/注解翻译成 BeanDefinition，**一个对象都还没 new**。
+- 第二阶段 `refresh()` 才是重头戏：先让 `BeanFactoryPostProcessor` 加工图纸，再批量实例化非懒加载单例。
+- 容器关闭（`close()` / `registerShutdownHook()`）时才会走销毁回调；只 `new` 不 `close` 会导致销毁方法不执行。
+
 Composing XML-based configuration metadata
 
 基于 XML 的配置元数据的构造
@@ -228,6 +465,36 @@ You can use the application context constructor to load bean definitions from al
 In the preceding example, external bean definitions are loaded from three files: services.xml, messageSource.xml, and themeSource.xml. All location paths are relative to the definition file doing the importing, so services.xml must be in the same directory or classpath location as the file doing the importing, while messageSource.xml and themeSource.xml must be in a resources location below the location of the importing file. As you can see, a leading slash is ignored, but given that these paths are relative, it is better form not to use the slash at all. The contents of the files being imported, including the top level <beans/> element, must be valid XML bean definitions according to the Spring Schema.
 
 在上面的例子中，外部 bean 定义从三个文件中装载：service.xml，messageSource.xml 和 themeSource.xml。所有的位置路径都是相对于当前发出引用动作的文件位置，所以 service.xml 必须在相同的路径或类路径作为文件导入。正如你所见，一个斜杠被忽略，最好不要用斜杠开头，如果要用包含顶层 bean 的元素，必须是基于 Spring 模式的有效 XML 定义。
+
+### 资源路径是怎么被解析的
+
+```text
+假设当前导入文件位于 classpath:/config/app.xml
+
+  <import resource="services.xml"/>
+      → classpath:/config/services.xml          （同目录，相对定位）
+
+  <import resource="resources/messageSource.xml"/>
+      → classpath:/config/resources/messageSource.xml
+
+  <import resource="/resources/themeSource.xml"/>
+      → 开头的 / 被忽略 → classpath:/config/resources/themeSource.xml
+
+  <import resource="../other/beans.xml"/>
+      → 不推荐：跳出当前应用目录，classpath 下会解析到「最近的根」再往上找，
+        类路径结构一变就会解析到错误目录
+
+绝对定位（推荐在需要稳定定位时使用）
+  file:C:/config/services.xml
+  classpath:/config/services.xml
+  ${app.config.dir}/services.xml     ← 用占位符 + JVM 系统属性，保持间接层
+```
+
+图解说明：
+
+- 默认规则只有一条：**相对路径相对于「正在 import 的那个文件」所在位置**，而不是相对于工作目录或 classpath 根。
+- 开头的 `/` 会被直接忽略，所以 `/resources/x.xml` 和 `resources/x.xml` 完全等价——别指望它表示「从根开始」。
+- 想引用应用目录之外的文件时，用绝对定位并加一层占位符（`${...}`）间接层，避免把应用和某个具体磁盘路径焊死。
 
 Note
 

@@ -9,6 +9,8 @@ source: OneNote 本地全文索引导出
 
 JVM参数设置
 
+> **一句话**：JVM 参数是控制虚拟机行为的唯一外部手段；写之前先确认「它属于哪一类、当前 JDK 版本还认不认、写在 `-jar` 之前还是之后」，再动手。
+
 ## 一、背景与参数分类
 
 JVM 参数是控制虚拟机行为的唯一外部手段。一个应用的性能表现，很大程度上由启动参数决定。理解参数的第一步是搞清楚**参数的种类**与**书写位置**。
@@ -23,6 +25,28 @@ JVM 参数是控制虚拟机行为的唯一外部手段。一个应用的性能�
 | 实验性参数 | `-XX:+UnlockExperimentalVMOptions` 之后 | 需先解锁 | `-XX:+UseCGroupMemoryLimitForHeap`、`-XX:G1MaxNewSizePercent` 等 |
 
 原笔记里的 `-XX:+UnlockExperimentalVMOptions` 正是第四类的开关，说明它后面跟着的参数是实验性的。
+
+```mermaid
+flowchart TD
+    A["java [参数] -jar app.jar"] --> B{"参数前缀?"}
+    B -->|"-name"| C["标准参数<br/>所有 JVM 支持，向后兼容<br/>-version / -classpath / -D / -jar"]
+    B -->|"-Xname"| D["非标准参数<br/>仅 HotSpot<br/>-Xms / -Xmx / -Xmn / -Xss / -Xloggc"]
+    B -->|"-XX:name=value"| E["高级参数<br/>HotSpot 专有，最不稳定<br/>-XX:+PrintGCDetails / -XX:MaxHeapSize=..."]
+    C --> F{"是否 -D ?"}
+    F -->|是| G["Java 系统属性<br/>System.getProperty(name)"]
+    F -->|否| H[启动器 / JVM 行为]
+    E --> I{"参数类别标签?"}
+    I -->|product| J[直接可用]
+    I -->|experimental| K["需先 -XX:+UnlockExperimentalVMOptions"]
+    I -->|diagnostic| L["需先 -XX:+UnlockDiagnosticVMOptions"]
+    I -->|develop| M["仅调试版 JVM 支持"]
+```
+
+图解说明：
+
+- 四类参数的**稳定性递减**：标准参数几乎不变，`-X` 可能变，`-XX` 随版本增删（CMS 相关参数在 JDK 14 被整体移除就是例子）。
+- `experimental` / `diagnostic` 必须先「解锁」，否则 JVM 直接报 `Unrecognized VM option` 启动失败——所以参数顺序上解锁开关必须在前面。
+- `-D` 虽然写在 JVM 参数区，但设置的是 **Java 系统属性**，读它的是 `System.getProperty`，不是虚拟机内部逻辑。
 
 ### 1.2 `-XX` 布尔与键值
 
@@ -168,6 +192,50 @@ Java 的 `SecureRandom` 需要熵源。默认情况下，它使用 `/dev/random`
 
 这是容器化 Java 应用最经典的问题。
 
+```mermaid
+flowchart LR
+    A["容器启动，cgroup limit = 2GB"] --> B["JVM 读取可用内存"]
+    B --> C{"是否具备容器感知?"}
+    C -->|"JDK 8u191 之前<br/>读 sysconf 物理内存"| D["读到宿主机 64GB"]
+    D --> E["默认堆 = 64GB / 4 = 16GB"]
+    E --> F["容器用到 2GB 即被 OOM Killer 杀掉<br/>Java 层无任何异常"]
+    C -->|"UseContainerSupport<br/>或 UseCGroupMemoryLimitForHeap"| G["读到 cgroup limit 2GB"]
+    G --> H["堆 = 2GB × MaxRAMPercentage(75%) = 1.5GB"]
+    H --> I["堆外留 0.5GB 余量<br/>进程内存可控"]
+    F -.->|"根本解：升级 JDK<br/>或显式设 -Xmx"| I
+```
+
+图解说明：
+
+- 症状的辨识特征是「**容器被杀但没有 Java 异常**」，要去看 `dmesg` 里的 `Out of memory: Kill process`。
+- 容器感知只是让 JVM 读对分母，真正安全的做法仍然是**显式设置 `-Xmx`** 或 `-XX:MaxRAMPercentage`。
+- `MaxRAMFraction=1` 把容器内存全给堆，堆外（Metaspace、Code Cache、线程栈、直接内存）就没余量了，是典型的事故配置。
+
+```text
+容器内存 8GB 的两种分配方式
+
+  错误：MaxRAMFraction=1（堆吃掉全部）
+  ┌──────────────────────────────────────────────────────┐
+  │                    堆 -Xmx 8GB                        │ ← 堆外无余量
+  └──────────────────────────────────────────────────────┘
+     元空间 / CodeCache / 线程栈 / 直接内存  → 只能挤占或直接 OOM Killer
+
+  正确：MaxRAMPercentage=75（堆 6GB，堆外 2GB）
+  ┌───────────────────────────────────┬──────────────────┐
+  │           堆 6GB (75%)            │  堆外 2GB (25%)  │
+  │  年轻代 2GB │ 老年代 4GB          │ 元空间 256MB     │
+  │  Eden 1.6G │ From 0.2G │ To 0.2G │ CodeCache 240MB  │
+  │                                   │ 线程栈 N × 1MB   │
+  │                                   │ 直接内存 / GC 开销│
+  └───────────────────────────────────┴──────────────────┘
+```
+
+图解说明：
+
+- `-Xmx` 只管堆，进程内存 = 堆 + 元空间 + Code Cache + 线程栈 + 直接内存 + GC 自身结构，容器配额必须按**总和**算。
+- 堆内部分再按新生代/老年代、Eden/Survivor 细分，图中比例只是示意，实际要看 GC 日志里的存活集。
+- 线程栈这一项容易被低估：`线程数 × -Xss`，1000 个线程 × 1 MB 就是 1 GB。
+
 ### 3.2 三个参数的分工
 
 - `-XX:+UnlockExperimentalVMOptions`：解锁实验性参数。`UseCGroupMemoryLimitForHeap` 在老版本属于实验性，必须先解锁。
@@ -238,6 +306,48 @@ JDK 11+ 提供了更直观的百分比参数（JDK 8u191+ 也已回移植）：
 - `-XX:SurvivorRatio=8`：**Eden 与一个 Survivor 的比值**。8 意味着 `Eden : From : To = 8 : 1 : 1`，Eden 占新生代 8/10。HotSpot 默认值就是 8。
 
   在 `-Xmn400m` 下：Eden = 320 MB，每个 Survivor = 40 MB。
+
+```text
+-Xms1024m -Xmx1024m -Xmn400m -XX:SurvivorRatio=8  的堆布局
+
+  堆 1024 MB
+  ┌─────────────────────────────────┬────────────────────────────────────┐
+  │        新生代 400 MB (39%)       │         老年代 624 MB (61%)         │
+  ├──────────────┬────────┬─────────┤                                    │
+  │  Eden 320MB  │From 40 │ To 40   │   存放熬过多轮 GC 的对象            │
+  │  (8/10)      │ (1/10) │ (1/10)  │   与 PretenureSizeThreshold 大对象  │
+  └──────────────┴────────┴─────────┴────────────────────────────────────┘
+
+  线程栈 -Xss1M × 线程数   →  堆外，不在 1024 MB 之内
+  元空间 256 MB            →  堆外，MaxMetaspaceSize 硬上限
+```
+
+图解说明：
+
+- `-Xmn400m` 一旦给出，`-XX:NewRatio` 就失效；两者不要同时写。
+- SurvivorRatio 的分母是**一个** Survivor，所以 Eden 占新生代的 `8/(8+1+1)` 而不是 `8/9`。
+- 堆外那两块（线程栈、元空间）不在 `-Xmx` 之内，容量预算时必须单独算。
+
+```mermaid
+flowchart TD
+    A["new 一个对象"] --> B{"逃逸分析判定未逃逸?"}
+    B -->|是| C["栈上分配 / 标量替换<br/>根本不进堆"]
+    B -->|否| D{"大小 > PretenureSizeThreshold ?"}
+    D -->|是，且收集器是 Serial/ParNew| E["直接进老年代"]
+    D -->|否| F["进入线程的 TLAB"]
+    F --> G["TLAB 用完 → 在 Eden 指针碰撞分配"]
+    G --> H{"Eden 满 → Minor GC"}
+    H --> I{"年龄 >= 晋升阈值<br/>或 To 区装不下?"}
+    I -->|是| J["晋升老年代"]
+    I -->|否| K["复制到 Survivor，年龄 +1"]
+    K --> H
+```
+
+图解说明：
+
+- 「对象不一定从 Eden 分配」：栈上分配、TLAB、大对象直入老年代是三条例外路径。
+- `PretenureSizeThreshold` **只对 Serial / ParNew 生效**，Parallel Scavenge 与 G1 忽略它（G1 用 Humongous Region）。
+- 晋升有两条触发条件：年龄达标，或 Survivor 装不下（动态年龄判定）——后者是线上「对象莫名其妙提前变老」的常见原因。
 
 - `-XX:MaxTenuringThreshold=5`：对象在 Survivor 区每熬过一次 Minor GC 年龄 +1，**年龄达到 5 就晋升到老年代**。默认最大 15（因为对象头 Mark Word 里年龄字段只有 4 bit，0~15）。
 
@@ -404,6 +514,27 @@ java.lang.NullPointerException        ← 没有任何 at xxx 行信息
 **与 `-XX:+DisableExplicitGC` 互斥**，见 4.3 节。
 
 ## 六、OOM 与堆转储
+
+```mermaid
+flowchart TD
+    A["收到 OOM / 进程被杀"] --> B{"报错文本?"}
+    B -->|Java heap space| C["堆满<br/>HeapDumpOnOutOfMemoryError<br/>→ MAT 看 Dominator Tree"]
+    B -->|GC overhead limit exceeded| D["GC 占了绝大部分时间却回收不了<br/>本质是堆太小或泄漏"]
+    B -->|Metaspace / PermGen space| E["类元数据撑爆<br/>查 ClassLoader 泄漏与类卸载日志"]
+    B -->|Direct buffer memory| F["堆外直接内存满<br/>查 MaxDirectMemorySize 与 Cleaner 回收"]
+    B -->|requested ... for Chunk::new| G["Code Cache 满<br/>调 ReservedCodeCacheSize，不是 -Xmx"]
+    B -->|unable to create new native thread| H["线程栈 / 系统资源耗尽<br/>查线程数 × -Xss 与 ulimit"]
+    B -->|无 Java 异常，容器被杀| I["看 dmesg<br/>JVM 未感知 cgroup 限额"]
+    C --> J{"Full GC 后老年代是否回落?"}
+    J -->|不回落| K["内存泄漏：找 GC Roots 引用链"]
+    J -->|回落| L["堆确实太小 / 分配速率过高"]
+```
+
+图解说明：
+
+- 不同的 OOM 文本对应**完全不同的内存区域**，调 `-Xmx` 只能治「Java heap space」这一种。
+- 判断堆问题是「泄漏」还是「太小」的唯一标准：**Full GC 之后老年代使用率是否回落**。
+- 「容器被杀但没有 Java 异常」必须去看 `dmesg`，这类问题在 JVM 参数层面往往无迹可寻。
 
 ```bash
 -XX:+HeapDumpOnOutOfMemoryError

@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Maven<继承>
 
+> **一句话**：继承解决「配置复用」——把 `groupId`/`version`/`properties`/`dependencyManagement`/`pluginManagement` 提到父 POM（必须是 `packaging=pom`），子模块用 `<parent>` 一指就全部继承下来。
+
 > 说明：本篇由 OneNote 骨架笔记整理扩写，保留原有全部要点（parent 标签写法、三条注意事项）。
 
 ## 一、背景：为什么需要继承
@@ -34,6 +36,53 @@ Maven 的每个 `pom.xml` 都是一个 `project` 对象，子 POM 通过 `<paren
 - 父 POM 同样可以有父 POM，形成继承链，最终收敛到所有 Maven 项目都继承的「超级 POM」（Super POM），它提供了默认的 `build` 目录、`target` 输出目录、默认插件版本等默认值。
 - 继承是**单向**的：子模块能看到父 POM 的配置，父 POM 不知道子模块存在（除了 `<modules>` 列表）。
 - 父 POM 中被继承的元素有明确的清单（见下文「继承的规则」），不是所有元素都会被继承。
+
+```mermaid
+flowchart TD
+    SUPER["超级 POM（Super POM）<br/>Maven 内置默认值"] --> CP["company-parent<br/>packaging=pom<br/>JDK 级别 / 插件版本 / 仓库"]
+    CP --> PP["project-parent（webapp-demo）<br/>packaging=pom<br/>properties + dependencyManagement + pluginManagement"]
+    PP --> M1["user-core<br/>packaging=jar<br/>只写 artifactId"]
+    PP --> M2["user-log<br/>packaging=jar"]
+    PP --> M3["user-service<br/>packaging=jar<br/>依赖 user-core"]
+    PP -.->|"仅声明版本，不引入依赖"| DM["dependencyManagement"]
+    PP ==>|"真实下发依赖"| DEP["dependencies"]
+    DM --> M3
+    DEP --> M1
+    DEP --> M2
+    DEP --> M3
+```
+
+图解说明：
+
+- 继承链最终收敛到**超级 POM**，它提供了 `target` 目录、默认插件版本等基础默认值，所以任何模块的 effective POM 都会比源码里的长得多。
+- 虚线与实线的区别是继承里最关键的一点：`dependencyManagement` 只传版本模板，`dependencies` 才是真把 jar 塞给每个子模块。
+- 继承是**单向**的：子模块能看到父 POM，父 POM 除了 `<modules>` 之外不知道子模块的存在。
+
+```mermaid
+sequenceDiagram
+    participant M as Maven
+    participant S as 子模块 POM
+    participant P as 父 POM
+    participant SP as 超级 POM
+    M->>S: 读取子模块 pom.xml
+    M->>S: 解析 parent 元素（GAV 与 relativePath）
+    M->>P: 按 relativePath 找本地文件
+    alt 本地找到
+        P-->>M: 使用本地父 POM
+    else 本地没有
+        M->>SP: 回退到本地/远程仓库按 GAV 查找
+        SP-->>M: 使用仓库里的父 POM（可能是旧版本）
+    end
+    M->>SP: 继续向上解析，直到超级 POM
+    M->>M: 合并：父 → 子覆盖，属性插值
+    M-->>S: 得到 effective POM
+```
+
+图解说明：
+
+- 合并是「父配置打底、子配置覆盖」，但要注意**属性插值发生在合并之后**——子模块覆盖 `spring.version` 会连带改变父 POM 里 `${spring.version}` 的引用结果。
+- `relativePath` 找本地文件优先于仓库，这既是「本地改了父 POM 立即生效」的原因，也是「写错路径导致用到仓库旧版本」的坑。
+- 排查继承问题永远看 `mvn help:effective-pom` 的输出，而不是自己脑补合并结果。
 
 ## 三、详细用法
 
@@ -150,6 +199,28 @@ Maven 的每个 `pom.xml` 都是一个 `project` 对象，子 POM 通过 `<paren
 <relativePath/>
 ```
 
+```mermaid
+flowchart TD
+    A["子模块声明 <parent>"] --> B{"relativePath 怎么写?"}
+    B -->|"默认 ../pom.xml 或显式路径"| C["先按相对路径在文件系统找"]
+    B -->|"<relativePath/> 置空"| D["直接跳过文件系统"]
+    C --> E{"本地找到 pom.xml ?"}
+    E -->|是| F["用本地父 POM（改了立即生效）"]
+    E -->|否| G["回退：按 GAV 到本地仓库 / 远程仓库找"]
+    D --> G
+    G --> H{"仓库里有吗?"}
+    H -->|有| I["用仓库里的父 POM<br/>可能是旧版本 → 改了没效果"]
+    H -->|没有| J["构建失败：Non-resolvable parent POM"]
+    F --> K["合并生成 effective POM"]
+    I --> K
+```
+
+图解说明：
+
+- 显式写 `../pom.xml` 能保证「本地源码里的父 POM」优先于「仓库里的旧版本」，是避免「改了父 POM 却没生效」的第一道保险。
+- 外部父 POM（公司级 parent、BOM）必须把 `relativePath` 置空，否则 Maven 会在错误的目录里白找一遍再回退仓库。
+- 「改了没生效」几乎总是解析到了仓库里的旧父 POM，用 `mvn -X` 观察实际解析路径最快定位。
+
 ### 3.3 继承的规则：哪些会被继承，哪些不会
 
 这是继承中最容易出错的部分。
@@ -179,6 +250,32 @@ Maven 的每个 `pom.xml` 都是一个 `project` 对象，子 POM 通过 `<paren
 - 父 POM 的 `<dependencyManagement>`：**只声明版本和 scope，不会引入依赖**。子模块仍需自己写 `<dependency>`，但可以省略 `<version>`（以及继承 scope/exclusions）。适合「部分模块用到，但版本必须统一」的依赖。
 
 这是控制多模块版本一致性的主力手段：版本只在父 POM 出现一次，子模块只写 `groupId`/`artifactId`。
+
+```text
+父 POM 两种配置的效果差异
+
+  [A] 父 POM <dependencies>（真引入）
+      父 POM : dependencies -> slf4j-api 1.7.36
+        |
+        +--> user-core     : 有 slf4j
+        +--> user-log      : 有 slf4j
+        +--> user-service  : 有 slf4j        <-- 无条件全下发
+
+  [B] 父 POM <dependencyManagement>（只管版本）
+      父 POM : dependencyManagement -> spring-core, version 5.3.30
+        |
+        +--> user-core     : 没有 spring-core
+        +--> user-log      : 没有 spring-core
+        +--> user-service  : 自己写了 <dependency> 才真正引入，版本继承
+
+  口诀：dependencies = 全员发；dependencyManagement = 谁要谁领，版本统一
+```
+
+图解说明：
+
+- 把「多数模块用不到」的依赖写进父 POM 的 `dependencies`，会让所有子模块都背上它，这是最常见的依赖污染来源。
+- `dependencyManagement` 不会引入任何 jar，但子模块声明时能省略 `<version>`、继承 `scope` 与 `exclusions`。
+- 经验法则：**公共到所有模块必须有的才放 `dependencies`，其余一律走 `dependencyManagement` 或 BOM**。
 
 ### 3.5 属性与覆盖
 
@@ -210,6 +307,33 @@ Maven 的每个 `pom.xml` 都是一个 `project` 对象，子 POM 通过 `<paren
 | 是否可单独存在 | 可以（父 POM 只发布到仓库供继承） | 可以（聚合模块不作为 parent） |
 
 实践中二者经常合并，但**不是必须绑定**：可以有一个纯聚合的 `aggregator` POM，同时所有模块都继承公司统一的 `company-parent`。
+
+```text
+继承与聚合的方向正好相反
+
+  继承（inheritance）：子找父，配置向上流
+        user-core ─┐
+        user-log  ─┼──► <parent> webapp-demo
+        user-svc  ─┘
+        「我从哪拿配置？」
+
+  聚合（aggregation）：父列子，构建向下展开
+        webapp-demo ─┬──► <modules> user-core
+                     ├──► user-log
+                     └──► user-service
+        「我一次构建谁？」
+
+  三种常见组合：
+    ① 根 POM 既是 parent 又是 aggregator（最常见）
+    ② 纯聚合 POM + 外部 company-parent（模块各自继承公司 parent）
+    ③ 纯 parent 只发布到仓库，不含 modules（供其他项目继承）
+```
+
+图解说明：
+
+- 方向相反是理解两者的关键：继承回答「配置从哪来」，聚合回答「一次构建包含谁」。
+- 二者合用时容易混淆「聚合模块要不要同时是 parent」——答案是都可以，取决于是否要统一配置。
+- 使用继承后，parent 自己也要能被构建（加入 `<modules>` 或作为 reactor 根），否则子模块会取到仓库里的旧版本。
 
 ## 五、典型示例
 

@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # 运行时数据区
 
+> **一句话**：运行时数据区是《Java 虚拟机规范》给出的抽象划分——线程私有（pc 寄存器、虚拟机栈、本地方法栈）与线程共享（堆、方法区及其中的运行时常量池），规范只定用途，不定实现。
+
 ## 一、背景与总览
 
 Java 虚拟机在执行 Java 程序时，会把它所管理的内存划分为若干个区域，这些区域统称为**运行时数据区（Run-Time Data Areas）**。这套划分来自《Java 虚拟机规范》（JVMS 第 2.5 节），是**规范级概念**：规范只规定每个区域的用途、线程归属和生命周期，不规定具体实现，所以不同虚拟机（HotSpot、J9、GraalVM 等）的内存布局可以不同。
@@ -32,6 +34,31 @@ Java 虚拟机在执行 Java 程序时，会把它所管理的内存划分为若
 ```
 
 之所以要划分成"线程私有"和"线程共享"，根本原因是并发：共享区域（堆、方法区）是所有线程都能访问的，因此需要同步、锁、内存屏障等机制来保证线程安全；私有区域（pc、栈）天然不存在竞争，访问无需同步，速度快。
+
+```mermaid
+flowchart TD
+    A["JVM 进程内存"] --> B["线程私有<br/>随线程创建 / 销毁"]
+    A --> C["线程共享<br/>随虚拟机启动 / 关闭"]
+    A --> D["非规范区域<br/>HotSpot 常见"]
+    B --> B1["pc 寄存器<br/>当前字节码指令地址<br/>native 方法时 undefined"]
+    B --> B2["Java 虚拟机栈<br/>栈帧：局部变量表 + 操作数栈<br/>+ 动态链接 + 返回地址"]
+    B --> B3["本地方法栈<br/>native 方法执行栈<br/>HotSpot 中与 B2 合并"]
+    C --> C1["Java 堆<br/>对象实例与数组<br/>GC 主战场"]
+    C --> C2["方法区<br/>类结构 / 字节码 / 特殊方法"]
+    C2 --> C3["运行时常量池<br/>字面量 + 符号引用"]
+    D --> D1["直接内存 Direct Memory<br/>NIO / JNI"]
+    D --> D2["Code Cache<br/>JIT 机器码"]
+    B2 -.->|StackOverflowError| E["异常"]
+    C1 -.->|Java heap space| E
+    C2 -.->|Metaspace / PermGen space| E
+    D1 -.->|Direct buffer memory| E
+```
+
+图解说明：
+
+- 私有区域**不需要同步**，所以访问极快；共享区域必须靠锁、内存屏障、TLAB 等机制保证安全，这也是并发开销的来源。
+- 每块区域对应的异常类型基本固定：**栈 → StackOverflowError，堆 → Java heap space，方法区 → Metaspace，线程数 → unable to create new native thread**。
+- 规范之外的直接内存与 Code Cache 不在六大区域内，但同样决定进程的实际内存占用，排查时不能漏。
 
 ## 二、pc 寄存器
 
@@ -74,6 +101,28 @@ Java 虚拟机在执行 Java 程序时，会把它所管理的内存划分为若
 | 附加信息 | 调试信息、栈帧缓存信息等（规范未强制） |
 
 栈帧的大小在**编译期**就已经基本确定（局部变量表与操作数栈的最大深度由编译器算好，写入 `Code` 属性的 `max_locals`、`max_stack`），这也是为什么 `javap -c` 能看到这些数字。
+
+```mermaid
+sequenceDiagram
+    participant M as main 栈帧
+    participant A as foo 栈帧
+    participant B as bar 栈帧
+    Note over M: 压入 main 栈帧，pc 指向 main 的字节码
+    M->>M: 准备参数并压入操作数栈
+    M->>A: invokevirtual → 压入 foo 栈帧<br/>保存返回地址
+    Note over A: pc 改为 foo 的字节码<br/>main 栈帧保留现场
+    A->>B: invokestatic → 压入 bar 栈帧
+    Note over B: bar 内部抛异常
+    B-->>A: 查 bar 异常表 → 无匹配 handler → 栈帧出栈
+    A-->>M: 查 foo 异常表 → 匹配 → pc 跳到 handler_pc
+    Note over M: 若一路无 handler，异常逃出 main → 线程终止
+```
+
+图解说明：
+
+- 方法调用就是**压栈帧**，返回就是**弹栈帧**；每个栈帧自带返回地址与异常表，所以异常可以沿调用链逐层回溯。
+- 「异常表匹配不到就出栈、把异常抛给上层」这条规则，正是 Java 异常栈信息（`at ...`）的生成方式。
+- 规范允许栈帧分配在堆上、栈内存不连续，因此「栈」只是逻辑概念——这个自由度让 OSR（栈上替换）成为可能。
 
 ### 3.2 栈的操作与异常
 
@@ -182,6 +231,24 @@ ZGC / Shenandoah
 
 JDK 7 已经把**字符串常量池**从永久代移到了堆中；JDK 8 彻底移除了永久代，把方法区实现改为元空间。使用元空间的直接好处：不再容易出现永久代 OOM，类元数据大小受本地内存与操作系统限制，而不是受堆大小限制。
 
+```mermaid
+flowchart LR
+    S["规范：方法区 Method Area<br/>类结构 + 字节码 + 运行时常量池"] --> P["JDK 7 及之前<br/>永久代 Perm Gen<br/>堆内，-XX:MaxPermSize"]
+    S --> M["JDK 8 及之后<br/>元空间 Metaspace<br/>本地内存，-XX:MaxMetaspaceSize"]
+    P --> P1["字符串常量池（JDK 7 起迁入堆）"]
+    P --> P2["静态变量（JDK 7 起迁入堆）"]
+    P -.->|"溢出报错"| E1["OutOfMemoryError: PermGen space"]
+    M -.->|"溢出报错"| E2["OutOfMemoryError: Metaspace"]
+    M --> M1["MaxMetaspaceSize 默认不限制<br/>生产必须显式设置"]
+    M --> M2["MetaspaceSize 是首次触发 Full GC 的阈值<br/>不是初始大小"]
+```
+
+图解说明：
+
+- 「方法区」是**规范名词**，永久代与元空间都是 HotSpot 的实现，其他虚拟机（J9、JRockit）的实现方式各不相同。
+- 元空间搬到本地内存后，容量上限从 `-Xmx` 变成了物理内存，所以不设 `MaxMetaspaceSize` 等于放弃了这块的安全边界。
+- `MetaspaceSize` 最容易被误解：它是**触发 Full GC 的阈值**（动态调整的高水位线），不是「初始分配多少」。
+
 注意事项：
 
 - `-XX:MaxMetaspaceSize` **默认不限制**，理论上可以一直申请直到本地内存耗尽，生产环境建议显式设置；
@@ -221,6 +288,28 @@ class 文件常量池表（Constant Pool Table）中常见的条目类型：
 
 class 文件被加载后，符号引用在运行时常量池中被**解析（resolution）**为直接引用。这个解析是**惰性**的：第一次使用某个方法/字段时才解析（`invokevirtual` 首次执行时），这也是"类第一次使用才加载"这一行为的实现基础。
 
+```mermaid
+flowchart TD
+    A["class 文件常量池<br/>（静态，全部是名字与描述符）"] --> B["加载进方法区<br/>变成运行时常量池"]
+    B --> C["符号引用条目<br/>类名 + 方法名 + 描述符"]
+    C --> D{"是否已被解析?"}
+    D -->|"是（缓存命中）"| E["直接使用已缓存的直接引用"]
+    D -->|"否（首次执行到调用点）"| F["按全限定名找到目标类"]
+    F --> G{"类 / 方法 / 字段存在?"}
+    G -->|否| H["NoClassDefFoundError<br/>NoSuchMethodError / NoSuchFieldError"]
+    G -->|是| I{"访问权限允许?"}
+    I -->|否| J["IllegalAccessError"]
+    I -->|是| K["写入直接引用<br/>（地址 / 偏移量 / vtable 槽位）"]
+    K --> E
+    B --> L["运行时可动态添加常量<br/>String.intern() / invokedynamic"]
+```
+
+图解说明：
+
+- 常量池是 class 文件的**静态**表示，运行时常量池是它的**动态**表示，后者比前者多了「已解析的直接引用」与「运行时新增的常量」。
+- 解析是**惰性且可缓存**的：第一次执行到调用点才解析，结果写回常量池条目，之后同一调用点不再重复查找。
+- 这一步也是 `NoSuchMethodError` / `NoClassDefFoundError` / `IllegalAccessError` 的产地——它们都是**链接错误**，而非加载错误。
+
 ### 6.2 为什么说它"比符号表范围更广"
 
 传统符号表（symbol table）只存标识符与地址的映射；运行时常量池除了标识符，还存字面量、字符串对象、动态生成的类型信息（`MethodType`、`MethodHandle`），并且是**可变的**——运行时可以向里面添加常量（例如 `String.intern()` 会把字符串放入字符串常量池；`LambdaMetafactory` 动态生成的实现类其常量也落在运行时常量池里）。规范也明确：运行时常量池的分配与回收由虚拟机实现决定，方法区回收的收益通常很低。
@@ -259,6 +348,28 @@ Java 方法 foo()  →  调用 native 方法 bar()
 ```
 
 调用 native 方法时，虚拟机的 pc 变为 `undefined`（规范原文），实际执行位置由本地 CPU 的寄存器维护；native 方法返回后 pc 恢复为调用点之后的字节码地址。
+
+```mermaid
+sequenceDiagram
+    participant J as Java 线程（Java 栈帧）
+    participant N as native 方法（本地方法栈帧）
+    participant C as 本地 CPU 寄存器
+    Note over J: pc 指向字节码偏移 X
+    J->>J: 把参数压入操作数栈
+    J->>N: 通过 JNI 调用 native 方法 → 压入本地方法栈帧
+    Note over J: pc 变为 undefined
+    N->>C: 执行位置由本地 IP/RIP 寄存器维护
+    C-->>N: 取指、执行、返回
+    N-->>J: native 方法返回 → 本地栈帧出栈
+    Note over J: pc 恢复为调用点之后的字节码地址
+    J->>J: 继续执行后续字节码
+```
+
+图解说明：
+
+- HotSpot 把 Java 栈与本地方法栈**合二为一**，所以一条线程只有一个栈，Java 帧与 native 帧共用同一段栈空间。
+- native 方法执行期间 **pc 是 undefined**：JVM 的 pc 只能表达字节码位置，本地机器码的执行位置由 CPU 自己的寄存器记录。
+- 因为共用一个栈，JNI 里的深度递归同样会表现为 `StackOverflowError`；而进入 native 的线程**无法响应安全点暂停信号**，这也是长 JNI 调用会拖慢 GC 的原因。
 
 ### 7.3 异常
 

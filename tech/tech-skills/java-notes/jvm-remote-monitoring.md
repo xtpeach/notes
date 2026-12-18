@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # JVM<远程监控>
 
+> **一句话**：让目标 JVM 开一个 JMX 端口，客户端通过 RMI 读 MBean；配不对几乎总是卡在 `hostname`、随机端口和 `-D` 位置这三件事上。
+
 ## 1. 背景：为什么需要远程监控
 
 生产环境的 JVM 通常跑在独立的服务器、容器甚至云上，出于安全与资源考虑，一般不会开放图形界面，也不方便在服务器上直接跑 `jvisualvm`／`jconsole`。但我们又确实需要在开发机上实时观察堆内存、GC、线程、类加载等指标。JMX（Java Management Extensions，Java 管理扩展）就是为此而生的标准方案：**被监控 JVM 开启 JMX 远程端口 → 监控工具通过 RMI 协议连接 → 读取 MBean 中的运行时数据**。
@@ -17,6 +19,49 @@ source: OneNote 本地全文索引导出
 - **`jstatd`**：基于 RMI 的轻量级服务，只提供 `jstat` 所需的数据，无法做堆转储、线程分析等功能。
 
 本笔记记录的是第一种（JMX Agent）方式，这是日常排障最常用的方案。
+
+整条链路画出来是这样的：
+
+```mermaid
+flowchart LR
+    subgraph SRV["服务器 / 容器（192.168.2.45）"]
+        direction TB
+        APP["被监控的 Java 应用"] --> AGENT["JMX Agent<br/>com.sun.management.jmxremote"]
+        AGENT --> MB["MBean Server"]
+        MB --> M1["java.lang:type=Memory"]
+        MB --> M2["type=GarbageCollector,name=*"]
+        MB --> M3["java.lang:type=Threading"]
+        MB --> M4["type=ClassLoading / OperatingSystem / Runtime"]
+        REG["RMI Registry<br/>端口 10101（jmxremote.port）"]
+        RMIS["RMI Server<br/>默认随机端口，可用 rmi.port 固定"]
+        AGENT --> REG
+        AGENT --> RMIS
+    end
+    subgraph CLI["开发机"]
+        direction TB
+        JC["jconsole"]
+        JV["jvisualvm"]
+        JMC["JMC / JFR"]
+        EX["Exporter → 指标系统"]
+    end
+    JC -->|1 连 Registry| REG
+    REG -->|2 返回 stub<br/>含 hostname:端口| JC
+    JC -->|3 按 stub 再连| RMIS
+    JV --> REG
+    JMC --> REG
+    EX --> REG
+    FW["防火墙 / 安全组"] -.放行.-> REG
+    FW -.放行.-> RMIS
+```
+
+图解说明：
+
+- 数据源是 JVM 内部的 **MBean Server**，监控工具不直接读内存，而是读写这些 MBean 的属性与操作。
+- 客户端要连**两个**东西：先连 Registry 拿 stub，再按 stub 里的地址连真正的 RMI Server——这就是「配了端口还是连不上」的根源。
+- `java.rmi.server.hostname` 决定 stub 里公布的地址，填错时第一步能成功、第二步必然超时。
+- 长期监控不要靠人开着 jconsole，而是让 Exporter 定期读 MBean 再推给指标系统，避免高频采样拖垮生产。
+
+
 
 ## 2. 核心概念
 
@@ -42,6 +87,35 @@ JMX 远程连接默认基于 RMI，流程是：
 3. 客户端再根据 stub 里的地址去连接 **RMI Server 端口**。
 
 这带来两个经典坑：
+
+```mermaid
+sequenceDiagram
+    participant C as 客户端（jconsole / jvisualvm）
+    participant R as RMI Registry :10101
+    participant S as RMI Server（默认随机端口）
+    Note over C,S: 第 1 步：连 Registry 拿 stub
+    C->>R: 连接 192.168.2.45:10101
+    R-->>C: 返回 stub（内含 java.rmi.server.hostname:端口）
+    Note over C: 客户端解析 stub 里的地址
+    alt hostname 正确且 RMI Server 端口放行
+        C->>S: 第 2 步：按 stub 连接真正的服务
+        S-->>C: MBean 数据（内存 / GC / 线程）
+        Note over C,S: 连接成功，界面出现指标
+    else hostname 是 localhost / 内网短名
+        C--xS: 连不通 → 连接成功但随后超时
+    else RMI Server 端口被防火墙拦
+        C--xS: Connection refused / 长时间挂起
+    end
+```
+
+图解说明：
+
+- 「连得上 Registry 但随后卡住」是 JMX 排障里最有代表性的症状，它**不是**网络不通，而是第二步的地址或端口不对。
+- stub 里的地址由 `java.rmi.server.hostname` 决定，它必须是**客户端视角能访问到的地址**，不是服务器自己看着顺眼的主机名。
+- RMI Server 端口默认随机，防火墙没法提前写规则；把它固定成与 `jmxremote.port` 相同即可只放行一个端口。
+- 容器场景同理：`hostname` 要填容器内 IP 或 Service 名，否则 stub 里会带上一个客户端根本连不到的地址。
+
+
 
 - **坑一：hostname 不对**。stub 里带的地址由 `java.rmi.server.hostname` 决定。如果 JVM 解析出的主机名是 `localhost` 或内网短名，客户端拿到 stub 后会去连一个它连不通的地址，表现为「连接成功 Registry 但随后超时／Connection refused」。
 - **坑二：随机端口**。RMI Server 端口默认是随机分配的，防火墙没法提前放行，表现为「端口都放行了还是连不上」。
@@ -149,6 +223,26 @@ ssh -N -L 10101:127.0.0.1:10101 user@192.168.2.45
 
 因为 RMI stub 里返回的是 `127.0.0.1:10101`，客户端会连本地转发端口，隧道即可生效。这就是为什么「固定 RMI Server 端口」在隧道场景下尤其重要。
 
+从「能连」到「敢连」，安全等级是逐级叠加的：
+
+```mermaid
+flowchart TD
+    L0["裸连：ssl=false + authenticate=false<br/>任何人可触发 Full GC、读内存"] --> L1
+    L1["只限内网：防火墙/安全组限制来源 IP"] --> L2
+    L2["开启认证：authenticate=true<br/>jmxremote.password + access"] --> L3
+    L3["开启 SSL：ssl=true<br/>keystore / truststore"] --> L4
+    L4["不暴露端口：SSH 隧道或 kubectl port-forward<br/>hostname 设 127.0.0.1"]
+    L4 --> L5["排障结束即关闭<br/>长期采集改用 JFR / 指标导出"]
+    L0 -.风险.-> R1["公网暴露 = 交出 JVM 完全控制权"]
+```
+
+图解说明：
+
+- 安全措施是**叠加**而非替代：只做内网限制不等于安全，最好「内网可达 + 认证」，跨网段再加 SSL。
+- SSH 隧道是性价比最高的方案：不改启动参数、不开公网端口，代价是必须把 `hostname` 设成 `127.0.0.1`，否则流量会绕开隧道。
+- `authenticate=false` + `ssl=false` 的组合等同于把 JVM 的控制权公开，攻击面包括触发 Full GC、读取内存数据、通过 MBean 执行操作。
+- 最后一级是「用完就关」：持续高频采样本身有 CPU 与 GC 开销，长期开放端口也扩大了攻击面。
+
 ### 3.6 用 jstatd 做只读监控
 
 若只需要 `jstat` 级别的数据（各分代大小、GC 次数与耗时、编译统计），`jstatd` 更轻量：
@@ -169,6 +263,33 @@ jstatd -J-Djava.security.policy=/opt/app/jstatd.policy -p 1099
 ```
 
 然后在本地用 `jstat -gcutil <pid>@<host>:<port> 1000` 查看。注意 `jstatd` **功能有限**：不能做堆转储、线程栈、动态修改，也不能用 jvisualvm 的完整界面。
+
+两条通道的能力边界对比：
+
+```text
+                        JMX Agent（jmxremote）              jstatd
+                     ┌───────────────────────────┐  ┌──────────────────┐
+  启动方式           │ -Dcom.sun.management       │  │ jstatd -p 1099   │
+                     │   .jmxremote.port=10101   │  │ 需 policy 文件   │
+                     └───────────────────────────┘  └──────────────────┘
+  协议               RMI，两段式连接                 RMI
+  客户端             jconsole / jvisualvm / JMC      只能 jstat
+  读指标             内存 / GC / 线程 / 类 / OS       仅 jstat 所需数据
+  线程栈、死锁检测    ✔                              ✘
+  堆转储             ✔（配合工具）                    ✘
+  触发 GC、改配置     ✔（可写）                       ✘（只读）
+  图形界面           完整                            无
+  安全控制           认证 / SSL / 隧道                几乎无，慎用
+                     └───────────────────────────┘  └──────────────────┘
+  结论：临时排障与交互诊断 → JMX Agent；只要 GC/分代统计 → jstatd 更轻
+```
+
+图解说明：
+
+- `jstatd` 是「只读 + 只要 `jstat` 那部分数据」的轻量服务，功能上限明显低于 JMX Agent。
+- 需要线程栈、死锁检测、堆转储或主动触发 GC 时，必须用 JMX Agent，`jstatd` 无能为力。
+- 两者可以并存，但**端口不同**（常见 10101 与 1099），防火墙规则要分别放行。
+- `jstatd` 依赖策略文件授权，且 JDK 9+ 没有 `tools.jar`，策略写法不同，**以所用版本为准**。
 
 ### 3.7 容器环境
 
@@ -309,6 +430,29 @@ jstat -gcutil <pid>@192.168.2.45:1099 1000
 
 因此工程上常见的分工是：**JMX 远程连接用于临时排障与交互式诊断；长期指标采集用「MBean → 指标系统（如 Prometheus 生态的 exporter）」的方式；深度问题靠 JFR 与 Heap Dump**。
 
+工具分工可以画成一张「问题 → 该用什么」的分流图：
+
+```mermaid
+flowchart TD
+    Q[线上 JVM 出了什么问题?] --> Q1{现象是什么?}
+    Q1 -->|堆持续上涨| A1[JMX 看趋势 + GC 次数]
+    A1 --> A2{涨到 OOM 或需要定位持有者?}
+    A2 -->|是| A3[堆转储 Heap Dump<br/>离线分析对象引用链]
+    Q1 -->|CPU 飙高 / 线程卡住| B1[JMX 线程栈 + 死锁检测]
+    B1 --> B2{需要方法级耗时?}
+    B2 -->|是| B3[Profiler 或 JFR<br/>采样调用栈]
+    Q1 -->|想长期盯指标| C1[MBean → Exporter → 指标系统]
+    Q1 -->|偶发难复现| D1[JFR 持续录制<br/>事后回放分析]
+    Q1 -->|只是快速看一眼 GC| E1[jstat / jstatd]
+```
+
+图解说明：
+
+- JMX 的定位是「**告诉你发生了什么**」，不是「告诉你为什么」——对象级泄漏必须靠堆转储。
+- JFR 与 Profiler 补的是 JMX 缺的两块：分配热点与方法级耗时；JFR 开销更低，适合长期录制。
+- 长期指标不要靠人连着 jconsole，应当让 Exporter 定期拉 MBean 并推给监控系统。
+- 快速判断 GC 是否异常时，`jstat -gcutil` 一条命令就够，不必启动完整图形界面。
+
 ## 8. 排障流程速查
 
 遇到「配了 JMX 但连不上」时，按下面的顺序逐条排除，通常几分钟就能定位：
@@ -344,6 +488,32 @@ sudo firewall-cmd --list-ports
 - **第 3 步通，但 JMX 客户端随后超时** → `java.rmi.server.hostname` 配错，或 RMI Server 随机端口被拦；
 - **提示认证失败** → 用户名密码或 `jmxremote.password`／`jmxremote.access` 配置有误；
 - **提示 SSL 相关异常** → 双方 SSL 配置不匹配，或证书未被信任。
+
+同样的排查逻辑画成决策树，按「越靠前越容易查」的顺序走：
+
+```mermaid
+flowchart TD
+    A[JMX 连不上] --> B{jcmd VM.flags / ps 里<br/>有 jmxremote 参数吗?}
+    B -->|没有| B1["参数没生效<br/>-D 写在 -jar 后面 / 拼写错 / 没重启"]
+    B -->|有| C{ss -lntp 有 10101 监听吗?}
+    C -->|没有| C1["进程没起来或端口被占<br/>看应用日志"]
+    C -->|有| D{客户端 telnet/nc 通吗?}
+    D -->|不通| D1["防火墙 / 安全组 / 容器端口映射<br/>iptables、firewalld、Security Group"]
+    D -->|通| E{Registry 连上后<br/>随后是否超时?}
+    E -->|超时| E1["hostname 配错或 RMI Server 随机端口被拦<br/>→ 设 java.rmi.server.hostname + rmi.port"]
+    E -->|不超时| F{报什么错?}
+    F -->|认证失败| F1["jmxremote.password / access 配置<br/>或权限不是 600"]
+    F -->|SSL 异常| F2["双方 SSL 配置不匹配 / 证书未信任"]
+    F -->|AccessDeniedException| F3["JDK 9+ 模块限制<br/>可能需要 --add-opens（以版本为准）"]
+    F -->|连上了但没数据| F4["某些标签页无数据<br/>检查 MBean 权限与版本差异"]
+```
+
+图解说明：
+
+- 顺序刻意设计成「先本地后网络」：`jcmd`/`ps` 与 `ss` 都在服务器本机执行，能瞬间排除掉参数与监听两类问题。
+- 「`telnet` 通但 JMX 超时」是最容易被误判成网络问题的场景，实际原因几乎总是 `hostname` 或随机端口。
+- 认证失败优先怀疑文件权限：`jmxremote.password` 权限过大时 JVM 会直接启动失败，而不是给出温和提示。
+- 全部走通仍无数据时，才轮到模块系统、版本差异这类进阶原因。
 
 ## 9. 小结
 

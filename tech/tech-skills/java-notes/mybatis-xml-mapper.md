@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Mybatis<XML 映射配置文件>
 
+> **一句话**：MyBatis 把 SQL 当一等公民——SQL 你自己写，框架只替你干三件苦力活：**参数绑定**、**结果集到对象的映射**、**资源与事务管理**；mapper XML 就是这三件事的声明处。
+
 Mybatis<XML 映射配置文件>
 
 ## 一、背景与定位
@@ -33,6 +35,57 @@ SQL 映射文件有很少的几个顶级元素（按照它们应该被定义的�
 | 8 | `select` | 映射查询语句。 |
 
 注意「顺序」这件事是有约束力的：`resultMap`、`sql` 等被引用的元素必须出现在引用它们的语句之前，否则 MyBatis 在解析 XML 阶段就会报「引用不到」的错（不同版本对同一文件内前向引用的容忍度不同，为稳妥起见始终按上表顺序书写）。一个 mapper 文件只有一个 `mapper` 根元素，`namespace` 属性是必填的，命名规则见后文「常见问题」。
+
+标签关系脑图（谁定义、谁引用、谁嵌套谁）：
+
+```mermaid
+mindmap
+  root((mapper XML))
+    根元素 mapper
+      namespace 必填 唯一
+      引用规则 被引用者先定义
+    缓存
+      cache 本命名空间二级缓存
+      cache-ref 引用别的命名空间
+    结果映射
+      resultMap
+        constructor / idArg / arg
+        id 主键列 去重关键
+        result 普通列
+        association 一对一
+        collection 一对多
+        discriminator / case 多态
+    可复用片段
+      sql 定义片段
+      include 引用 refid
+        property 解析期替换
+    语句
+      select
+        resultType 简单自动映射
+        resultMap 复杂映射
+      insert
+        useGeneratedKeys + keyProperty
+        selectKey
+          order BEFORE / AFTER
+      update
+      delete
+    动态 SQL
+      if / choose-when-otherwise
+      where / set / trim
+      foreach 批量
+      bind
+    参数写法
+      #{} 预编译占位符 安全
+      ${} 字符串替换 需白名单
+      javaType / jdbcType / typeHandler / mode
+```
+
+图解说明：
+
+- 整份文件只有两条主线：**定义**（`resultMap` / `sql` / `cache`）和**使用**（`select` / `insert` / `update` / `delete`），使用方必须写在定义方之后。
+- 结果映射那一支是全文件最复杂的部分，`id` 子元素是嵌套去重的关键，漏写就会出现重复对象。
+- 动态 SQL 不是独立顶级元素，而是嵌在语句内部的子标签，用来拼 WHERE 条件和批量 VALUES。
+- 参数写法只有两种：`#{}` 走预编译（默认首选），`${}` 走文本替换（只用于表名/列名等标识符，且必须白名单）。
 
 ## 三、select：查询语句
 
@@ -64,6 +117,38 @@ ps.setInt(1, id);
 当然，这需要很多单独的 JDBC 的代码来提取结果并将它们映射到对象中，这就是 MyBatis 节省时间的地方。我们需要深入了解参数和结果映射。
 
 `#{}` 的价值在于：SQL 文本在 MyBatis 启动时被解析成模板并缓存，运行期只替换占位符，因此**同一形态的 SQL 只需要数据库解析和编译一次**，既安全又能复用数据库端执行计划。
+
+一条 mapper 语句从接口调用到返回对象的完整链路：
+
+```mermaid
+sequenceDiagram
+    participant A as 业务代码
+    participant P as Mapper 代理
+    participant S as SqlSession
+    participant E as Executor
+    participant H as TypeHandler
+    participant D as JDBC / 数据库
+    A->>P: userMapper.selectPerson(1)
+    P->>S: 按 namespace + id 找到 MappedStatement
+    S->>E: 交给 Executor 执行
+    E->>E: 先查一级缓存（SqlSession 级）
+    E->>E: 动态 SQL 求值（if/foreach）拼出最终 SQL
+    E->>H: 参数对象 → JDBC 类型（javaType/jdbcType）
+    H->>D: PreparedStatement 绑定 ? 参数
+    D-->>H: 返回 ResultSet
+    H->>E: 按 resultType / resultMap 逐行映射成对象
+    E->>E: 写回一级缓存，按 useCache 决定是否进二级缓存
+    E-->>S: 返回对象 / List
+    S-->>P: 提交 / 关闭（事务边界）
+    P-->>A: 结果对象
+```
+
+图解说明：
+
+- 入口是**Mapper 接口的动态代理**：方法名对应 XML 里的 `id`，接口全限定名对应 `namespace`，两者必须一致。
+- 「解析」与「执行」是分离的：XML 在启动时被解析成 `MappedStatement` 并缓存，运行期只做参数绑定和结果映射，所以拼 SQL 的开销不在每次调用上。
+- 参数和结果都靠 **TypeHandler** 转换：Java 类型 → JDBC 类型（`setXxx`），JDBC 类型 → Java 类型（`getXxx`），自定义类型处理也插在这一环。
+- 缓存分两级：一级缓存绑定 SqlSession（默认开启、随会话结束失效），二级缓存是命名空间级（需显式配 `<cache>`，跨会话共享）。
 
 ### 3.3 select 元素的全部属性
 
@@ -255,6 +340,31 @@ selectKey Attributes：
 
 典型场景：Oracle 序列取号用 `order="BEFORE"` + `select seq.nextval from dual`；MySQL 用 `order="AFTER"` + `select last_insert_id()`（不过 MySQL 更推荐直接用 `useGeneratedKeys`）。注意 `selectKey` 的 SQL 会作为独立语句执行，因此如果放在事务外或连接池配置不当，可能与主语句不在同一连接上——默认情况下 MyBatis 在同一个 SqlSession 内复用同一连接，一般无需担心。
 
+两种主键回填方式的选择：
+
+```mermaid
+flowchart TD
+    A[插入后需要拿到主键] --> B{数据库/驱动支持自增主键吗?}
+    B -->|支持 MySQL / SQL Server| C[useGeneratedKeys=true<br/>keyProperty=id]
+    C --> C1[insert 执行 → JDBC getGeneratedKeys<br/>→ 回填到参数对象属性]
+    B -->|不支持 Oracle 序列等| D[selectKey]
+    D --> E{主键在插入前还是插入后确定?}
+    E -->|之前 序列取号| F["order=BEFORE<br/>select seq.nextval from dual"]
+    E -->|之后 取回自增值| G["order=AFTER<br/>select last_insert_id()"]
+    F --> H[先执行 selectKey → 写入 keyProperty → 再执行 insert]
+    G --> I[先执行 insert → 再执行 selectKey → 写入 keyProperty]
+    C1 --> J[Java 侧直接 author.getId 即可]
+    H --> J
+    I --> J
+```
+
+图解说明：
+
+- `useGeneratedKeys` 依赖数据库与驱动的自增能力，一次往返搞定，是首选；`selectKey` 是通用兜底，但会**多发一条 SQL**。
+- `order` 决定执行顺序：`BEFORE` 适合序列（先取号再插入），`AFTER` 适合自增回取（先插入再查）。
+- 两条路最终都把值写进**传入的参数对象**（`keyProperty` 指定的属性），所以 Java 代码不需要再查一次库。
+- `selectKey` 是独立语句，务必保证它与主语句在同一 SqlSession / 事务内，否则可能落到不同连接上取到错误的值。
+
 ## 五、sql：可重用的 SQL 片段
 
 这个元素可以被用来定义可重用的 SQL 代码段，可以包含在其他语句中。它可以被静态地（在加载参数）参数化。不同的属性值通过包含的实例变化。比如：
@@ -393,6 +503,38 @@ MyBatis 也支持很多高级的数据类型，比如结构体，但是当注册
 #{lastName}
 ```
 
+参数绑定在底层到底发生了什么：
+
+```text
+源码写法                          解析结果（启动期）              运行期动作
+#{id}                        →  属性名 id，类型靠推断     →  TypeHandler.setParameter(ps, 1, value, jdbcType)
+#{age,javaType=int,
+  jdbcType=NUMERIC}          →  显式声明类型              →  ps.setInt / ps.setNull(NUMERIC)
+#{height,javaType=double,
+  jdbcType=NUMERIC,
+  numericScale=2}            →  保留两位小数              →  ps.setBigDecimal / setDouble
+#{middleInitial,
+  jdbcType=VARCHAR}          →  可空列必须写 jdbcType      →  传 null 时 ps.setNull(1, VARCHAR)
+#{department,mode=OUT,
+  jdbcType=CURSOR,
+  resultMap=...}             →  存储过程出参              →  cs.registerOutParameter(...)，执行后回写属性
+
+  Java 对象                     MyBatis                    JDBC
+ ┌──────────────┐         ┌──────────────┐        ┌──────────────────┐
+ │ User {        │  读属性 │ TypeHandler  │  setXxx│ PreparedStatement│
+ │   id=1,       │ ──────▶ │ javaType →   │ ─────▶ │  1: ?  ← 1       │
+ │   name="tom"  │         │ jdbcType     │        │  2: ?  ← "tom"   │
+ │ }             │         └──────────────┘        └──────────────────┘
+ └──────────────┘            ↑ 这一环决定 null、精度、枚举、自定义类型怎么落到 JDBC
+```
+
+图解说明：
+
+- `#{}` 里的名字是**参数对象的属性名**（或 Map 的 key、`@Param` 起的名字），不是列名；MyBatis 靠它找到值再交给 TypeHandler。
+- `javaType` 基本总能推断出来，真正必须手写的是**可空列的 `jdbcType`**——传 null 时部分驱动（典型是 Oracle）会报「无效的列类型」。
+- `typeHandler` 是扩展点：枚举、JSON、加密字段都靠自定义 TypeHandler 落地，业务代码无需感知。
+- `mode=OUT/INOUT` 只在 `statementType="CALLABLE"` 的存储过程场景有意义，执行完会把出参回写到参数对象里。
+
 ## 七、字符串替换（`${}`）
 
 默认情况下，使用 `#{}` 格式的语法会导致 MyBatis 创建 PreparedStatement 参数并安全地设置参数（就像使用 ? 一样）。这样做更安全，更迅速，通常也是首选做法，不过有时你就是想直接在 SQL 语句中插入一个不转义的字符串。比如，像 ORDER BY，你可以这样来使用：
@@ -426,6 +568,35 @@ ORDER BY ${columnName}
 ```
 
 顺带一提：`${}` 也常用于动态表名、动态库名等无法参数化的位置，同样必须白名单化。
+
+`#{}` 与 `${}` 在 SQL 文本上的差别（决定安全性的根本原因）：
+
+```text
+#{} —— 预编译占位符
+  模板： select * from users where id = #{id}
+  实际： select * from users where id = ?          ← SQL 文本固定，值走参数通道
+  绑定： ps.setInt(1, 1)
+  攻击者传  1 or 1=1  →  只是把「1 or 1=1」当成一个 id 值比较，注入无效
+  优点： 安全 + 同一模板可复用数据库执行计划
+
+${} —— 文本替换
+  模板： select * from users order by ${columnName}
+  实际： select * from users order by user_name     ← 直接拼进 SQL 文本
+  攻击者传  user_name; drop table users --  →  拼出多语句，注入成立
+  缺点： 不安全；每次 SQL 文本都不同，数据库要重新解析
+
+结论：
+  值（where 条件、insert 值、limit 数量）  →  一律 #{}
+  标识符（表名、列名、order by 方向）    →  只能 ${}，但必须 Java 侧白名单
+  白名单做法：enum 校验 → 传入；或用 <choose><when> 枚举所有合法列名
+```
+
+图解说明：
+
+- 差别不在「写法」，而在**值是走参数通道还是拼进 SQL 文本**：前者数据库无法把它当语法解析，后者可以。
+- `${}` 唯一正当的用途是**不能参数化的位置**：表名、列名、`ORDER BY` 的排序方向等，值的位置永远用 `#{}`。
+- 常见误区是「我用 `${}` 只是为了动态排序，不会有事」——只要参数来自前端，注入面就等于零门槛。
+- 最稳的做法是把合法取值写成 `<choose><when>` 分支，让 SQL 文本在 XML 里就固定下来，前端只能选分支。
 
 ## 八、Result Maps
 
@@ -548,6 +719,38 @@ ResultMap 最优秀的地方在于，虽然你已经对它相当了解了，但�
 
 一般经验：单表 CRUD 且列名规整，用 `resultType`；涉及多表关联、嵌套对象、需要复用映射或构造器注入时，用 `resultMap`。
 
+结果映射的两条路径：
+
+```text
+路径一：resultType（自动映射）
+  ResultSet 行                      目标对象
+ ┌───────────────────────┐        ┌──────────────────┐
+ │ user_id   = 1          │        │ id = 1           │
+ │ user_name = "tom"      │ ─────▶ │ userName = "tom" │
+ │ hashed_password = "x"  │        │ password = "x"   │
+ └───────────────────────┘        └──────────────────┘
+   靠 ① SQL 写 as 别名对齐属性名
+      ② 或全局 mapUnderscoreToCamelCase=true 自动把 user_name → userName
+   匹配不上 → 属性保持默认值（null/0），不报错，所以「值没进来」要靠测试发现
+
+路径二：resultMap（显式映射）
+  <resultMap id="userResultMap" type="User">
+    <id     property="id"       column="user_id"/>       ← 标记主键列
+    <result property="username" column="user_name"/>
+    <result property="password" column="hashed_password"/>
+  </resultMap>
+  → 映射规则集中一处，多条 SQL 复用；改字段只改一处
+
+注意：resultType 与 resultMap 互斥，同时写会报错
+```
+
+图解说明：
+
+- 自动映射的失败方式是**静默的**：列名对不上就是属性拿不到值，编译期和启动期都不报错，所以必须配单元测试验证。
+- `resultType` 写的是**元素类型**不是集合类型：接口返回 `List<User>` 时，XML 里写 `User`。
+- 显式 `resultMap` 的成本是多写一段声明，收益是映射集中、复用、可处理关联与构造器注入。
+- 两者的选择标准是「列名是否规整、是否需要关联」：规整单表用 `resultType`，其余用 `resultMap`。
+
 ## 九、高级结果映射
 
 ### 9.1 问题的来源
@@ -647,6 +850,13 @@ resultMap
           · 嵌套结果映射 – 一个 case 也是一个映射它本身的结果，因此可以包含很多相同的元素，或者它可以参照一个外部的 resultMap。
 ```
 
+图解说明：
+
+- 这棵树的层级就是**书写顺序**：构造器参数 → 主键 → 普通列 → 关联 → 集合 → 鉴别器，越靠前越先被处理。
+- `id` / `idArg` 不只是语义标记，MyBatis 用它判断「这一行是不是已经创建过的对象」，是嵌套结果能正确去重的关键。
+- `association`（一对一）与 `collection`（一对多）都可以「内联子映射」或「引用外部 resultMap」，后者用于复用。
+- `discriminator` 是多态入口：先按某列取值选 `case`，再决定用哪套映射，典型场景是「草稿/正式」这类同表不同类型。
+
 ### 9.3 resultMap 的属性列表
 
 | 属性 | 描述 |
@@ -674,6 +884,35 @@ resultMap
 | 适用场景 | 关联层数少、数据量可控 | 关联深度大、按需加载 |
 
 若必须用嵌套查询，务必配合 `lazyLoadingEnabled`（延迟加载）与 `aggressiveLazyLoading` 等全局开关，并注意一级/二级缓存对重复查询的抵消作用，具体行为以所用版本为准。
+
+两种关联加载方式的 SQL 行为对比：
+
+```mermaid
+flowchart TD
+    subgraph N["嵌套结果：一条 join 查完"]
+        N1["select B.*, A.*, P.* from Blog B<br/>left join Author A ... left join Post P ..."]
+        N2["返回宽表（列名加前缀区分）"]
+        N3["MyBatis 按 id 列去重合并<br/>一次装配出 Blog→Author→Posts"]
+        N1 --> N2 --> N3
+    end
+    subgraph Q["嵌套查询：1 + N 条 SQL"]
+        Q1["select * from Blog where id = ?"]
+        Q2["对每个 Blog：select * from Author where id = ?"]
+        Q3["对每个 Post：select * from Comment where post_id = ?"]
+        Q1 --> Q2 --> Q3
+    end
+    N3 --> R["网络往返 1 次<br/>SQL 复杂、列名要加前缀"]
+    Q3 --> S["网络往返 1 + N 次（N+1 问题）<br/>每条 SQL 简单、可按需延迟加载"]
+    R --> T["选择：关联层数少、数据量可控 → 嵌套结果"]
+    S --> T2["选择：关联深、只需部分数据 → 嵌套查询 + 延迟加载"]
+```
+
+图解说明：
+
+- N+1 问题的本质是**把「关联」翻译成了「循环查询」**：主表 N 行就多发 N 条子查询，数据量一大直接打爆数据库。
+- 嵌套结果用一条 join 换掉 N 次往返，代价是 SQL 变复杂、同名列必须加前缀（否则后出现的列会覆盖前者）。
+- 嵌套查询的唯一优势是**可延迟加载**（配 `lazyLoadingEnabled`）与 SQL 简单、便于复用，但必须确认缓存能抵消重复查询。
+- 折中做法：主列表用嵌套结果一次拿完，详情页再用嵌套查询按需加载深层关联。
 
 ### 9.6 最佳实践
 

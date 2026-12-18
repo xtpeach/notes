@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Mybatis<入门>
 
+> **一句话**：MyBatis 把 JDBC 的样板代码（建连、设参、读结果集）全部收走，只把 SQL 留给你自己写——用 `SqlSessionFactory → SqlSession → Mapper 代理 → Executor → JDBC` 这条链路把「对象 ↔ 关系表」的双向转换变成配置。
+
 Mybatis<入门>
 
 ## 一、背景与官方资源
@@ -32,6 +34,45 @@ MyBatis 的核心执行链路可以粗略概括为：
 SqlSessionFactoryBuilder → SqlSessionFactory → SqlSession → Mapper 代理 → Executor → JDBC
         (一次性)                (应用级单例)        (请求级)     (方法级)     (语句级)
 ```
+
+```mermaid
+flowchart TD
+    CFG["mybatis-config.xml<br/>+ mapper XML / 注解"] --> B["SqlSessionFactoryBuilder<br/>（一次性，方法级）"]
+    B --> CONF["Configuration 对象<br/>数据源 / 事务 / 别名 / 插件 / 全部 MappedStatement"]
+    CONF --> F["SqlSessionFactory<br/>（应用级单例）"]
+    F --> S["SqlSession<br/>（请求/方法级，非线程安全）"]
+    S --> M["Mapper 代理对象<br/>JDK 动态代理"]
+    M --> EX["Executor<br/>SQL 调度 + 一级缓存"]
+    EX --> ST["StatementHandler<br/>预编译 / 参数绑定"]
+    ST --> JDBC["JDBC / 数据库驱动"]
+    JDBC --> RS["ResultSet"]
+    RS --> MH["ResultSetHandler<br/>结果映射成 POJO"]
+    EX --> TX["Transaction<br/>commit / rollback"]
+```
+
+图解说明：
+
+- 链路前半段（Builder → Factory → Configuration）属于**启动期**，只做一次；后半段（SqlSession → Mapper → Executor）属于**请求期**，每次请求都要重新走。
+- `Configuration` 是 MyBatis 的「总账本」：数据源、事务管理器、类型别名、插件、全部 `MappedStatement`（`namespace + id`）都记在里面。
+- `Executor` 负责缓存与语句调度，`StatementHandler` 负责预编译与参数绑定，`ResultSetHandler` 负责把结果集映射成对象——三层分工正是「半自动 ORM」的体现：SQL 你写，脏活它干。
+
+```text
+MyBatis 与全自动 ORM 的分工边界
+
+  Hibernate / JPA（全自动）           MyBatis（半自动）
+  ├─ 表 → 对象：框架生成 SQL          ├─ 表 → 对象：你自己写 SQL
+  ├─ 复杂查询：HQL / Criteria          ├─ 复杂查询：手写 + 动态 SQL 标签
+  └─ 调优手段：改配置 / 加索引          └─ 调优手段：直接改 SQL、DBA 可审查
+
+  MyBatis 消除的是：建连、PreparedStatement 设参、ResultSet 遍历、类型转换、关闭资源
+  MyBatis 不消除：SQL 本身、表结构设计、执行计划优化
+```
+
+图解说明：
+
+- 「半自动」意味着 SQL 完全可控：能加索引提示、能写存储过程、能做 SQL 审查，这是它在互联网公司比全自动 ORM 更受欢迎的根本原因。
+- 代价是表结构与查询必须自己设计，跨库/分表等场景也要自己兜底。
+- 判断该用哪个的关键问题是：**你的查询是否大量依赖手写 SQL 与数据库特性**——是则 MyBatis，否则全自动 ORM 更省事。
 
 ## 二、安装
 
@@ -163,6 +204,33 @@ try {
 
 `getMapper` 返回的是 JDK 动态代理对象：MyBatis 根据接口方法名（`selectBlog`）在 `Configuration` 中找到 `namespace + id` 相同的 MappedStatement，再根据方法签名决定调用 `selectOne`/`selectList`/`insert`/`update`/`delete` 中的哪一个。**方法名必须与 XML 中语句的 id 一致**，这是接口绑定的唯一契约。
 
+```mermaid
+sequenceDiagram
+    participant C as 业务代码
+    participant S as SqlSession
+    participant P as Mapper 代理对象
+    participant CF as Configuration
+    participant E as Executor
+    participant DB as 数据库
+    C->>S: session.getMapper(BlogMapper.class)
+    S->>P: 生成 JDK 动态代理（实现 BlogMapper 接口）
+    S-->>C: 返回代理实例
+    C->>P: mapper.selectBlog(101)
+    P->>CF: 按 "全限定名.方法名" 查 MappedStatement
+    CF-->>P: 命中 namespace=BlogMapper, id=selectBlog
+    P->>E: 按返回类型选择 selectOne / selectList
+    E->>DB: PreparedStatement 预编译 + 绑定参数 101
+    DB-->>E: ResultSet
+    E-->>P: 映射成 Blog 对象（走一级缓存）
+    P-->>C: 返回 Blog
+```
+
+图解说明：
+
+- 代理对象里**没有任何 SQL**，它只是一个「跳板」：拦截方法调用 → 拼出 `namespace + id` → 去 `Configuration` 查语句。
+- 查不到就抛 `BindingException`，这就是 `namespace` 或方法名写错时的典型报错。
+- 返回类型决定走 `selectOne` 还是 `selectList`；返回 `List` 时 XML 里的 `resultType` 要写**元素类型**而不是 `List`。
+
 ## 六、探究已映射的 SQL 语句
 
 现在，或许你很想知道 SqlSession 和 Mapper 到底执行了什么操作，而 SQL 语句映射是个相当大的话题，可能会占去文档的大部分篇幅。不过为了让你能够了解个大概，这里会给出几个例子。
@@ -267,9 +335,58 @@ try {
 
 在你的所有的代码中一致性地使用这种模式来保证所有数据库资源都能被正确地关闭。
 
+```mermaid
+stateDiagram-v2
+    [*] --> 已创建: sqlSessionFactory.openSession()
+    已创建 --> 查询中: selectOne / selectList / Mapper 方法
+    查询中 --> 查询中: 同一会话内相同 SQL+参数命中一级缓存
+    查询中 --> 变更中: insert / update / delete
+    变更中 --> 待提交: 执行成功（autoCommit=false）
+    待提交 --> 已提交: session.commit()
+    待提交 --> 已回滚: session.rollback()
+    查询中 --> 已关闭: session.close()（try-with-resources 自动触发）
+    已提交 --> 已关闭: session.close()
+    已回滚 --> 已关闭: session.close()
+    已关闭 --> [*]: 连接归还连接池
+    note right of 待提交
+      忘记 commit 就 close
+      → 写操作被静默回滚
+    end note
+```
+
+图解说明：
+
+- 一个 `SqlSession` 就是一次「事务边界 + 一级缓存边界」：跨会话的写操作彼此看不见，除非提交。
+- `openSession()` 默认 `autoCommit=false`，写完必须 `commit()`；用 try-with-resources 只能保证 `close()`，不能保证提交。
+- 一级缓存是会话级的：同一会话内相同 SQL + 相同参数会直接返回缓存对象，因此「改了数据却读到旧值」往往是会话没关或没提交。
+
 补充：关于事务与提交。`openSession()` 默认不自动提交（autoCommit=false），执行完 insert/update/delete 必须显式 `session.commit()`，否则关闭时会回滚。`openSession(true)` 表示自动提交。`SqlSession` 内部持有一级缓存（本地缓存），同一个会话内相同 SQL + 相同参数会直接命中缓存，所以**跨会话的数据可见性问题**常由「忘记 commit」或「在别的会话改了数据」引起。
 
 ## 八、映射器实例（Mapper Instances）
+
+```text
+作用域阶梯（越往下生命周期越短、越不该被缓存）
+
+  应用级 Application  ──  SqlSessionFactory
+        │                全进程只建一次，重复构建 = 坏味道
+        ▼
+  请求级 Request      ──  SqlSession
+        │                线程不安全，禁止放进静态/成员变量、HttpSession
+        ▼
+  方法级 Method       ──  Mapper 代理对象
+        │                随用随取，无需显式关闭
+        ▼
+  一次性 One-shot     ──  SqlSessionFactoryBuilder
+                         建完 Factory 即可丢弃，别长期持有
+
+  违反代价：轻则连接泄漏、脏读；重则高并发下结果串号、连接被并发占用
+```
+
+图解说明：
+
+- 阶梯每往下一层，生命周期更短、线程安全要求更宽松；越往上越必须做成单例。
+- 最常见的错误是把 `SqlSession` 或 Mapper 存成成员变量——`SqlSession` **不是线程安全的**，多线程共享会直接导致数据错乱。
+- 交给依赖注入框架（MyBatis-Spring）托管时，这些边界由容器保证，业务代码可以不管，但理解它有助于排查事务与缓存问题。
 
 映射器是一个你创建来绑定你映射的语句的接口。映射器接口的实例是从 SqlSession 中获得的。因此从技术层面讲，任何映射器实例的最大作用域是和请求它们的 SqlSession 相同的。尽管如此，映射器实例的最佳作用域是方法作用域。也就是说，映射器实例应该在调用它们的方法中被请求，用过之后即可废弃。并不需要显式地关闭映射器实例，尽管在整个请求作用域（request scope）保持映射器实例也不会有什么问题，但是很快你会发现，像 SqlSession 一样，在这个作用域上管理太多的资源的话会难于控制。所以要保持简单，最好把映射器放在方法作用域（method scope）内。下面的示例就展示了这个实践：
 
@@ -362,6 +479,25 @@ public interface BlogMapper {
 10. **不要在 XML 中写 `useGeneratedKeys` 却忘了 `keyProperty`**：主键不会回填到对象上，代码里读到的是默认值。
 
 ## 十一、小结
+
+```mermaid
+flowchart TD
+    A["getMapper / 调用方法报 BindingException"] --> B{"namespace 与接口全限定名<br/>完全一致?"}
+    B -->|否| C["改 mapper XML 的 namespace"]
+    B -->|是| D{"方法名与语句 id 一致?"}
+    D -->|否| E["改 id 或方法名<br/>（IDE 不会提示，需人工核对）"}
+    D -->|是| F{"mapper 是否已注册到<br/>config 的 mappers?"}
+    F -->|否| G["补 resource / class / package 注册"]
+    F -->|是| H{"配置文件是否在 classpath 根?"}
+    H -->|否| I["移到 src/main/resources<br/>或改 Resources 路径"]
+    H -->|是| J["用 mvn help:effective-pom / 依赖树<br/>排查 mybatis 版本与冲突"]
+```
+
+图解说明：
+
+- `BindingException` 的根因几乎总是「XML 与接口对不上」，按 namespace → id → 注册 → classpath 的顺序排查最快。
+- 这类错误**编译期发现不了**（XML 不参与编译），所以把 XML 与接口放同一包、用 IDE 的 MyBatis 插件跳转能显著降低出错率。
+- 注解方式（`@Select`）没有 id 契约问题，但复杂动态 SQL 又回到 XML，两者混用时务必约定好谁负责什么。
 
 - MyBatis 是「SQL 优先」的半自动持久层框架：它消除的是 JDBC 样板代码与结果集映射，而不是 SQL 本身。
 - 启动链路：`Resources` → `SqlSessionFactoryBuilder` → `SqlSessionFactory` → `SqlSession` → Mapper 代理。

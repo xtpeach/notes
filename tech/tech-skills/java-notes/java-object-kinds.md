@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Java<各种对象>
 
+> **一句话**：PO/DO/DTO/VO/BO 这些名字不是语言规范，而是**分层架构给不同阶段的数据形态起的标签**——重要的不是缩写本身，而是「这一层用这个对象承载什么职责」。
+
 ## 一、背景：为什么会有这么多「对象」
 
 在早期的 Java 企业级开发（J2EE 时代）里，一个业务请求往往要穿过多个层次：页面展示层（Web/UI）、服务层（Service）、数据访问层（DAO）以及最底层的数据库。每一层关心的东西不一样：
@@ -20,6 +22,50 @@ source: OneNote 本地全文索引导出
 需要特别强调的是：**这些命名并不是 Java 语言规范或 J2EE 标准强制规定的**，它们多数来自 Sun 的 J2EE 设计模式、Martin Fowler 的企业应用架构模式，以及阿里巴巴 Java 开发手册等业界规约。不同团队、不同框架对同一个缩写可能有不同解释（例如 VO 在某些团队里指 View Object，在另一些团队里指 Value Object）。因此真正重要的不是名字，而是**「这一层用这个对象承载什么职责」**。下面按数据流动的方向逐个说明。
 
 ## 二、概念逐条解析
+
+```mermaid
+mindmap
+  root((Java 对象分类))
+    数据访问层
+      PO 持久对象
+        与表结构一一对应
+        不含数据库操作
+      DO 数据对象
+        阿里规约的 Data Object
+    领域层
+      DO 领域对象
+        DDD 的 Domain Object
+        带业务行为
+      BO 业务对象
+        聚合多个 PO
+        封装业务逻辑
+    传输层
+      TO 传输对象
+        跨模块边界
+      DTO 数据传输对象
+        粗粒度聚合
+        可序列化
+    展示层
+      VO 展示对象
+        按页面裁剪
+        带格式化文本
+      VO 值对象
+        无标识 不可变
+        重写 equals
+    通用
+      POJO
+        纯 Java Bean
+        是以上各类统称
+      DAO
+        封装 CRUD
+        隔离数据库细节
+```
+
+图解说明：
+
+- 同一缩写在不同团队含义不同（`VO` 既是 View Object 也是 Value Object，`DO` 既是 Domain Object 也是 Data Object），**统一命名后缀比选哪种定义更重要**。
+- `POJO` 是「统称」而不是并列概念：一个足够「纯」的 PO/DTO/VO 都可以叫 POJO，但**不要把类命名成 `xxxPOJO`**。
+- `DAO` 与其他几个不同类：它**不是数据载体，而是行为载体**——负责把数据从库里搬出来变成 PO。
 
 ### 1. PO（Persistent Object）持久对象
 
@@ -227,6 +273,24 @@ DAO（数据访问层）     ← PO
 数据库
 ```
 
+```mermaid
+flowchart TD
+    B["浏览器 / 前端"] -->|"HTTP JSON"| C["Controller 展示层<br/>入参 RequestDTO<br/>出参 VO"]
+    C -->|"MapStruct / 手工转换"| S["Service 业务层<br/>BO / DTO，承载业务规则"]
+    S -->|"调用"| D["DAO 数据访问层<br/>入参 PO，出参 PO"]
+    D -->|"SQL"| DB["数据库"]
+    DB -->|"ResultSet"| D
+    D -->|"PO"| S
+    S -->|"DTO"| C
+    C -->|"VO"| B
+```
+
+图解说明：
+
+- 每一次向下的箭头都是**一次对象转换**：越靠近数据库字段越贴近表结构，越靠近前端字段越贴近页面需要。
+- 转换点是分层的价值所在：改了表结构只需动 PO，改了页面只需动 VO，两者互不波及。
+- 转换成本要可控：字段少时手写，字段多时用 MapStruct 这类**编译期生成**的方案，避免反射式拷贝静默失败。
+
 对应的转换代码（手工版，工程上常用 MapStruct、BeanUtils 等工具简化）：
 
 ```java
@@ -242,6 +306,42 @@ public OrderListVO toVO(OrderPO po, UserPO buyer) {
 ```
 
 ## 四、常见问题与注意事项
+
+```text
+一次请求里各层对象在内存中的样子（示意）
+
+  线程栈（每个方法一个栈帧，存的是引用）
+  ┌──────────────────────────────────────────────┐
+  │ Controller.doGet()                           │
+  │   request  ──► RequestDTO   (0x1A)           │
+  │   response ──► OrderListVO  (0x1B)           │
+  ├──────────────────────────────────────────────┤
+  │ Service.createOrder()                        │
+  │   dto      ──► OrderDTO     (0x2A)           │
+  │   bo       ──► OrderBO      (0x2B)           │
+  ├──────────────────────────────────────────────┤
+  │ UserDAOImpl.selectById()                     │
+  │   po       ──► UserPO       (0x3A)           │
+  └──────────────────────────────────────────────┘
+                    │ 引用指向堆中的对象
+                    ▼
+  堆（对象本体，GC 回收）
+  ┌──────────────────────────────────────────────┐
+  │ 0x1A RequestDTO { userId, page }             │
+  │ 0x1B OrderListVO { orderNo, payAmountText }  │
+  │ 0x2A OrderDTO  { orderId, payAmount }        │
+  │ 0x2B OrderBO   { base, items[], buyer }      │
+  │ 0x3A UserPO     { id, userName, pwdHash }   │
+  └──────────────────────────────────────────────┘
+
+  同一份业务数据在堆里可能同时存在 3~4 个不同形态的副本
+```
+
+图解说明：
+
+- 栈上只放**引用**，对象本体全在堆里；每多一层对象就多一份堆内存与一次 GC 压力。
+- 对象数量的代价是实打实的：字段翻倍 → 内存翻倍、转换代码翻倍、改一个字段要改多个类。
+- 因此中小型 CRUD 应用可以「一个对象贯穿到底」，只在**跨进程传输（RPC / 对外 API）**时强制拆出独立 DTO。
 
 1. **不要教条化**。中小型项目如果每一层都搞一套对象，一个字段改动要改四五个类，纯粹是负担。经验做法是：单体 CRUD 应用可以「一个对象贯穿到底」；但**跨进程传输（RPC、对外 API）时必须有独立的 DTO**，避免把数据库结构直接暴露出去。
 2. **不要让 PO 泄漏到前端**。直接返回 PO 会带来两个风险：一是敏感字段（如 `passwordHash`）泄露，二是数据库表结构变化会直接打断前端契约。
@@ -283,6 +383,24 @@ public class Order {
 
 实践建议：**存量 CRUD 系统用贫血模型即可，不必为了「正统」强行充血**；但新做的核心业务域（计费、风控、库存）值得投入充血模型，把最容易出错的业务不变量封装到对象内部。
 
+```mermaid
+flowchart LR
+    subgraph ANEMIC["贫血模型（Anemic）"]
+        A1["OrderDTO / OrderPO<br/>只有字段 + getter/setter"] --> A2["OrderService<br/>承载全部业务规则"]
+        A2 --> A3["规则散落在多个 Service 方法里<br/>Service 容易膨胀成大事务脚本"]
+    end
+    subgraph RICH["充血模型（Rich）"]
+        R1["Order 领域对象<br/>字段 + 不变量校验 + 业务方法"] --> R2["OrderService<br/>只做编排与事务"]
+        R2 --> R3["非法状态无法构造<br/>规则内聚、易单测"]
+    end
+```
+
+图解说明：
+
+- 贫血模型的优点是**分层清晰、对象简单、序列化友好**，缺点是业务规则容易散落在多个 Service 方法里。
+- 充血模型把「金额不得超限」这类不变量放进构造函数或工厂方法，让**非法状态根本无法被构造出来**。
+- 选择标准不是「哪个更正统」，而是业务复杂度：核心域（计费、风控、库存）值得充血，边缘 CRUD 用贫血即可。
+
 ## 六、对象转换的工程选择
 
 分层多了，转换代码就多。常见方案对比：
@@ -312,6 +430,29 @@ public interface OrderConverter {
 ```
 
 无论用哪种方式，**核心原则都是显式**：转换逻辑应当能被搜索到、被测试到，避免「字段名改了但转换悄悄不生效」这类隐蔽缺陷。
+
+```mermaid
+sequenceDiagram
+    participant S as Service
+    participant C as OrderConverter（MapStruct）
+    participant G as 编译期生成的 Impl
+    participant P as OrderPO
+    participant V as OrderListVO
+    Note over C,G: 编译期：注解处理器生成实现类
+    C->>G: 生成 OrderConverterImpl（纯 getter/setter，无反射）
+    S->>C: toVO(orderPO)
+    C->>G: 委托给生成实现
+    G->>P: 读取 getOrderNo() / getPayAmount()
+    G->>V: 写入 setOrderNo() / setPayAmountText()
+    G-->>S: 返回 OrderListVO
+    Note over S,V: 字段名不一致时：@Mapping 显式指定<br/>反射式拷贝则会静默丢字段
+```
+
+图解说明：
+
+- MapStruct 在**编译期**生成实现类，运行期零反射、类型安全，字段映射关系写在注解上可以被搜索到。
+- 反射式 `BeanUtils.copyProperties` 在字段名不一致时**不报错**，只是字段悄悄为 `null`——这类缺陷往往到线上才暴露。
+- 无论选哪种方案，转换方法都应当有单元测试覆盖，尤其是跨表聚合字段与格式化字段。
 
 ## 七、小结
 

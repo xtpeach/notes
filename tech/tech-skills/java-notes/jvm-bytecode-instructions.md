@@ -308,6 +308,35 @@ obj.setName("x").setAge(1);
 
 `setName` 返回 `this` 引用，编译器用 `dup` 把这个引用留在栈上，供下一步 `setAge` 使用。
 
+栈管理指令的「栈形态」示意（栈顶在右，`...` 表示更深的元素）：
+
+```text
+pop     ... , v1            →  ...               弹出 1 个（int/float/引用）
+pop2    ... , v2 , v1       →  ...               弹出 2 个，或 1 个 long/double
+dup     ... , v1            →  ... , v1 , v1     复制栈顶
+dup_x1  ... , v2 , v1       →  ... , v1 , v2 , v1
+dup_x2  ... , v3 , v2 , v1  →  ... , v1 , v3 , v2 , v1
+swap    ... , v2 , v1       →  ... , v1 , v2     交换栈顶两个（仅限非 long/double）
+
+为什么需要它们？——「一个值要用两次」的典型场景
+  ① new Demo()      → new 压入引用，后面既要被 <init> 用掉，又要留给 astore
+                     字节码：new / dup / invokespecial <init> / astore_1
+                     栈：    [r] → [r, r] → [r] → []
+  ② a = b = c       → 先算 b = c，赋值表达式本身还要返回值
+                     字节码：iload c / dup / istore b / istore a
+  ③ obj.setX().setY() → setX 的返回值 this 还要继续用，必须 dup 留一份
+  ④ finally 块里    → 保存待返回的异常对象，finally 执行完再 aload 回来 athrow
+```
+
+图解说明：
+
+- `dup` 家族存在的根本原因是**栈是消耗式的**：一个值被指令消费掉就没了，需要用两次就得先复制一份。
+- `dup_x1` / `dup_x2` 的 `xN` 表示「复制栈顶后，插到栈顶下第 N 个值**之下**」，目的同样是保持参数顺序。
+- `pop` / `pop2` 的 1 或 2 说的是**占几个 slot**，不是「弹几个值」：一个 `long`/`double` 就是 `pop2`。
+- 读字节码时看到 `dup` 先别慌，它几乎总是「这个引用/值后面还要用一次」的信号。
+
+
+
 ### 2.2 运算与转换
 
 | 过程 | 符号 |
@@ -332,6 +361,35 @@ obj.setName("x").setAge(1);
 - `i2b`/`i2c`/`i2s` 是**缩窄转换**，会截断高位（`i2b` 相当于 `(byte)` 强转）。这正是 `byte b = (byte) 200;` 得到 `-56` 的原因。
 - 浮点比较（`fcmpl`/`fcmpg`/`dcmpl`/`dcmpg`）在遇到 `NaN` 时行为不同，这是 `NaN == NaN` 为 false 的底层实现。
 
+类型提升与转换在字节码上的样子：
+
+```text
+byte b1 = 1, b2 = 2;
+int  c  = b1 + b2;          // 编译期就把 b1/b2 提升为 int
+
+  iload_1        // b1（byte 在局部变量表里仍占 1 个 slot，值已是 int 形态）
+  iload_2
+  iadd           // 没有 iadd 之外的 badd —— 字节码里根本没有 byte 运算指令
+  istore_3
+
+缩窄转换（强转）会截断高位：
+  (byte) 200   →  i2b   →  200 的补码 0x000000C8 → 截断为 0xC8 → -56
+  (char) -1    →  i2c   →  0xFFFFFFFF → 0x0000FFFF → 65535
+  (short) 70000 →  i2s   →  截断低 16 位 → 结果为负数
+
+放宽转换是「无损」的，但要占更多 slot：
+  int → long  : i2l  （long 从此占 2 个 slot，locals 计数 +1）
+  int → float : i2f  （可能有精度损失：int 有 32 位有效位，float 只有 24 位尾数）
+  int → double: i2d
+```
+
+图解说明：
+
+- 字节码里**没有 byte/short/char/boolean 的运算指令**，它们一律先被提升为 `int` 再运算，所以 `b1 + b2` 的结果类型本来就是 `int`。
+- `i2b` / `i2c` / `i2s` 是缩窄转换，只保留低位，符号位由目标类型决定——这就是 `byte b = (byte) 200` 得到 `-56` 的原因。
+- `i2f` 这类「放宽」在数值上并不总是无损：超过 24 位有效位的 `int` 转 `float` 会丢精度。
+- 除法/取模的差异也要记住：整数除数为 0 抛 `ArithmeticException`，浮点除零得到 `Infinity` 或 `NaN`，不会抛异常。
+
 ### 2.3 条件转移
 
 | 过程 | 符号 |
@@ -346,6 +404,40 @@ obj.setName("x").setAge(1);
 - `lcmp` / `fcmpl` / `fcmpg` / `dcmpl` / `dcmpg` 本身**不跳转**，它们把比较结果（1/0/-1）压栈，然后配合 `if*` 指令跳转。
 - `tableswitch` 用于 **case 值连续** 的 switch（内部用跳转表，O(1) 查找）；`lookupswitch` 用于 **case 值稀疏** 的 switch（内部用有序键值表，二分查找）。**编译器根据 case 值的密度自动选择**。
 - `jsr` / `jsr_w` / `ret` 是旧版 `finally` 的实现方式（把返回地址存进局部变量再 `ret` 回来），**JDK 6 之后 javac 已不再生成**，改用**异常表 + 复制 finally 代码块**实现，因此现代字节码里基本见不到这三条指令。
+
+`tableswitch` 与 `lookupswitch` 的结构差异（同一个 switch 的两种编译结果）：
+
+```text
+case 1, 2, 3, 4  → 连续，编译器用 tableswitch
+
+  tableswitch      // 跳转表：default + low/high + 连续的 offset 表
+    1: 28          ← low
+    4: 40          ← high
+    default: 52
+    28 / 32 / 36 / 40     ← 4 个连续槽位，直接用 case 值做下标，O(1)
+
+case 1, 100, 10000  → 稀疏，编译器用 lookupswitch
+
+  lookupswitch     // 键值表：default + npairs + 有序的 (match, offset) 对
+    3: 28
+    100: 36
+    10000: 44
+    default: 52
+  ↑ 按 match 值二分查找，O(log n)；若用 tableswitch 要填 10000 个槽位，class 体积爆炸
+
+两者共同点：
+  操作数前有 0~3 字节填充，使后续操作数按 4 字节对齐；
+  跳转目标都是「相对当前 switch 指令起始偏移」的值。
+```
+
+图解说明：
+
+- 选哪一种**由编译器按 case 值的稠密程度决定**，源码里写的是同一个 `switch`，字节码却可能完全不同。
+- `tableswitch` 用空间换时间（下标直取，O(1)），`lookupswitch` 用时间换空间（二分，O(log n)）。
+- 两个指令都要求操作数按 4 字节对齐，所以前面会有填充字节，这也是它们在字节码里偏移跨度大的原因。
+- `switch` 作用于 `String` 时字节码会明显变长：编译器先 `hashCode()` 分派一次，再用 `equals()` 二次确认。
+
+
 
 ### 2.4 类与数组
 
@@ -428,6 +520,36 @@ flowchart TD
 ## 3. JVM 指令集表
 
 以下按操作码顺序列出全部指令（0x00 ~ 0xc9）。原笔记中标注为"`<待补充>`"的条目已补全；原笔记中被截断的描述已补全并保留原文信息。
+
+操作码区间地图（记住区间就等于记住了整张表的骨架）：
+
+```text
+0x00 ─┬─ 0x14  常量入栈      nop / aconst_null / iconst_* / ldc / ldc_w / ldc2_w
+0x15 ─┼─ 0x35  加载           iload / lload / fload / dload / aload（+ _0~_3 特化版）
+0x36 ─┼─ 0x56  存储           istore / lstore / fstore / dstore / astore（+ _0~_3 特化版）
+0x57 ─┼─ 0x5f  栈管理         pop / pop2 / dup / dup_x1 / dup_x2 / dup2 / swap
+0x60 ─┼─ 0x83  算术运算       iadd … irem、ineg、移位、位运算（每种类型一套）
+0x84 ─┤       iinc            唯一直接改局部变量的指令（不经过操作数栈）
+0x85 ─┼─ 0x93  类型转换       i2l / i2f / i2d …（放宽）与 i2b / i2c / i2s（缩窄）
+0x94 ─┼─ 0x98  比较           lcmp / fcmpl / fcmpg / dcmpl / dcmpg
+0x99 ─┼─ 0xa9  条件与跳转     ifeq…if_acmpne / goto / jsr / ret
+0xaa ─┼─ 0xab  switch         tableswitch / lookupswitch
+0xac ─┼─ 0xb1  返回           ireturn / lreturn / freturn / dreturn / areturn / return
+0xb2 ─┼─ 0xb5  字段访问       getstatic / putstatic / getfield / putfield
+0xb6 ─┼─ 0xba  方法调用       invokevirtual / invokespecial / invokestatic / invokeinterface / invokedynamic
+0xbb ─┼─ 0xc5  对象与数组     new / newarray / anewarray / arraylength / athrow /
+                            checkcast / instanceof / monitorenter / monitorexit / wide / multianewarray
+0xc6 ─┼─ 0xc7  空值判断       ifnull / ifnonnull
+0xc8 ─┼─ 0xc9  宽版跳转       goto_w / jsr_w（遗留）
+0xca ─┴─ 0xff  保留 / 未使用  （0xca 为 breakpoint；HotSpot 另有 fast_ 开头的高速指令，不在规范内）
+```
+
+图解说明：
+
+- 区间是**按功能聚类**的，记忆时按段记比按条记省力得多：常量→加载→存储→栈管理→运算→转换→比较→跳转→返回→字段→调用→对象。
+- 加载与存储区间最长（0x15~0x56），因为每种类型都要提供 `load`/`store` 两个方向，加上 `_0`~`_3` 的特化版本。
+- `iinc`（0x84）单独占一格很显眼：它是唯一**不碰操作数栈**就修改局部变量的指令。
+- `0xca` 之后是保留区；HotSpot 有 `fast_` 前缀的内部指令用于 JIT 优化，但不属于《Java 虚拟机规范》，跨 JVM 不通用。
 
 ### 3.1 常量（0x00 ~ 0x14）
 
@@ -780,6 +902,42 @@ javap -c -p -v Demo.class > Demo.txt
 - `invokevirtual #6` 调用 `add`，`#7` 调用 `println`。
 - 偏移从 0 到 3 有跳跃，因为 `new` 带 2 字节操作数、`dup` 无操作数、`invokespecial` 带 2 字节——**指令长度不等导致偏移不连续**，这在读字节码时很常见。
 
+`main` 执行的完整栈帧推演（操作数栈在右）：
+
+```text
+偏移  指令                 操作数栈                  局部变量表
+ 0:   new #3               [r]                       args=[arr]          ← 只分配内存，不调构造器
+ 3:   dup                  [r, r]                    args=[arr]          ← 留一份给 astore_1
+ 4:   invokespecial <init> [r]                       args=[arr]          ← 用掉一份调构造器
+ 7:   astore_1             []                        args=[arr], d=r     ← 引用存进 slot 1
+ 8:   getstatic #5         [out]                     同上                 ← 取 System.out
+11:   aload_1              [out, r]                  同上
+12:   iconst_1             [out, r, 1]               同上
+13:   iconst_2             [out, r, 1, 2]            同上
+14:   invokevirtual add    [out, 3]                  同上                 ← 压入新栈帧执行 add，返回值压回
+17:   invokevirtual println []                        同上
+20:   return               []                        同上                 ← void 方法用 return
+
+方法调用时发生了什么：
+  ┌── 调用者栈帧（main）──────────────────────────┐
+  │ 局部变量表  |  操作数栈  [out, r, 1, 2]        │
+  │             |  ↑ 实参已按序压栈                 │
+  ├──────────────────────────────────────────────┤
+  │ 被调用者栈帧（add）  ← 新建，压在调用者之上     │
+  │   局部变量表: slot0=this, slot1=a, slot2=b     │
+  │   操作数栈:  []  → iload_1/iload_2/iadd/istore_3 │
+  │   返回地址: 15（main 中下一条指令）            │
+  └──────────────────────────────────────────────┘
+  add 执行 ireturn：弹出整个栈帧，把返回值 3 压回 main 的操作数栈
+```
+
+图解说明：
+
+- `new` + `dup` + `invokespecial <init>` 是 Java 对象创建的固定三连：`new` 只分配内存，`dup` 留一份引用，`invokespecial` 才真正跑构造器。
+- 方法调用前**实参必须先全部压栈**，被调用方法的局部变量表 slot 从 0 开始重新编号，所以 `add` 里的 `iload_1` 和 `main` 里的 `iload_1` 完全不是一回事。
+- `invokevirtual` 会新建一个栈帧压到虚拟机栈上，`ireturn` 时整帧弹出、返回值压回调用者的操作数栈——这就是「栈式虚拟机天然支持嵌套调用与递归」的机制。
+- 读字节码时把「偏移 + 指令 + 栈变化」三列对着看，比逐条查指令表快得多。
+
 ### 4.3 try-finally 的字节码
 
 ```java
@@ -874,6 +1032,36 @@ try-finally（无 catch）           try-catch-finally
    - `a = i++`：先 `iload_i` 压栈，再 `iinc`，再 `istore_a`——存入的是自增前的值。
    - `a = ++i`：先 `iinc`，再 `iload_i`，再 `istore_a`——存入的是自增后的值。
    单独作为语句时（`i++;`）两者生成的字节码完全相同。
+
+`i++` / `++i` 的字节码对照（设 i 在 slot 1，a 在 slot 2）：
+
+```text
+a = i++;                          a = ++i;
+  iload_1     // 先把 i 的旧值压栈     iinc 1, 1   // 先自增
+  iinc 1, 1   // 再自增（不动栈）      iload_1     // 再把新值压栈
+  istore_2    // 存入的是旧值          istore_2    // 存入的是新值
+
+  局部变量表 [i=1] → [i=2]           局部变量表 [i=1] → [i=2]
+  操作数栈   [1]  → []  → a=1        操作数栈   [2] → []  → a=2
+
+关键点：iinc 直接改局部变量表，不经过操作数栈
+  → 「先取值还是先自增」只取决于 iload 与 iinc 的先后顺序
+  → 单独一条 i++; 时两者都只有 iinc 1, 1，字节码完全一样
+
+顺带：for (int i = 0; i < n; i++) 的循环体字节码骨架
+  iconst_0 / istore_1        ← 初始化
+  iload_1 / iload_2 / if_icmpge → 跳出循环
+  ...循环体...
+  iinc 1, 1                  ← 自增（不压栈，比 istore 少一次出入栈）
+  goto → 回到条件判断
+```
+
+图解说明：
+
+- 差异的全部来源就是 `iload` 与 `iinc` 的**先后顺序**：`i++` 是「先读后加」，`++i` 是「先加后读」。
+- `iinc` 是唯一直接修改局部变量表的指令，不走操作数栈，所以自增本身没有出入栈开销。
+- 单独成语句时（`i++;`）两者编译结果完全相同，只有当**自增表达式本身的值被使用**（赋值、传参、比较）时才有区别。
+- 这也是读字节码时判断「源码到底写的是 `i++` 还是 `++i`」的唯一可靠依据——变量名和行号都看不出来。
 
 7. **`tableswitch` 与 `lookupswitch` 由编译器自动选**：case 值连续用 `tableswitch`（跳转表，O(1)），稀疏用 `lookupswitch`（二分，O(log n)）。`switch` 作用于 `String` 时会先比较 `hashCode()` 再 `equals()`，字节码会明显变长。
 

@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # RocketMQ 安装与部署
 
+> **一句话**：RocketMQ 部署只有一条固定主线——装 JDK → 配 `ROCKETMQ_HOME` → 调小 JVM 内存 → 先起 Name Server → 再起 Broker → 用 Demo 验证；90% 的启动失败都是内存和地址（`brokerIP1`/VIP 通道）这两类问题。
+
 ## 一、背景
 
 RocketMQ 是 Alibaba 开源、后成为 Apache 顶级项目的分布式消息中间件，架构上由 **Name Server（注册中心）+ Broker（消息存储与转发）+ Producer/Consumer（客户端）** 组成。本笔记整理 RocketMQ 在 Windows 与 Linux 下的安装、启动与常见错误处理，原始记录基于以下环境（版本较老，仅供对照参考，新版本步骤可能不同，以具体版本官方文档为准）：
@@ -35,6 +37,62 @@ RocketMQ 是 Alibaba 开源、后成为 Apache 顶级项目的分布式消息中
 
 生产环境最小部署通常是：2 个以上 Name Server + 至少 2 台 Broker 组成主从。开发调试环境单机全装即可，但**必须改小 JVM 内存**（见下文）。
 
+### 2.1 四个角色的关系
+
+```mermaid
+flowchart TB
+    subgraph NS["Name Server 集群（无状态、互不通信）"]
+        N1[NameServer-1<br/>:9876]
+        N2[NameServer-2<br/>:9876]
+    end
+    subgraph BR["Broker 集群"]
+        BM[broker-a<br/>master brokerId=0<br/>:10911]
+        BS[broker-a<br/>slave brokerId=1]
+        BM -->|主从同步 :10912| BS
+    end
+    P[Producer] -->|1 查询路由| N1
+    C[Consumer] -->|1 查询路由| N1
+    BM -->|2 注册路由 + 心跳| N1
+    BM -->|2 注册路由 + 心跳| N2
+    P -->|3 直连发消息| BM
+    C -->|3 直连拉消息| BM
+```
+
+图解说明：
+
+- Name Server 只做**路由注册与查询**，不存消息、不转发消息，所以它几乎无状态，挂一台不影响已拿到路由的客户端。
+- Broker 启动时向**所有** Name Server 注册；Producer/Consumer 启动时向任一 Name Server 拿路由，然后**直连 Broker**。
+- Name Server 之间互不通信、也互相同步不了数据，所以多部署几个即可，单个 Name Server 内部就是一份路由表。
+- 主从之间靠 brokerName 相同 + brokerId 区分角色（0 主、>0 从），同步走独立端口。
+
+### 2.2 部署与启动顺序
+
+```mermaid
+flowchart TD
+    A[安装 JDK 8<br/>配好 JAVA_HOME] --> B[解压发行包]
+    B --> C[配 ROCKETMQ_HOME<br/>写入 profile 并 source]
+    C --> D{内存够不够?}
+    D -->|开发机| E[改小 runserver.sh / runbroker.sh / tools.sh<br/>的 -Xms -Xmx]
+    D -->|生产机| F[按压测结果设定堆大小]
+    E --> G[启动 Name Server<br/>nohup sh mqnamesrv]
+    F --> G
+    G --> H[看日志确认 boot success]
+    H --> I[启动 Broker<br/>nohup sh mqbroker -n localhost:9876]
+    I --> J[看日志确认 boot success]
+    J --> K[tools.sh 跑 Producer/Consumer 验证]
+    K --> L{收发正常?}
+    L -->|否| M[回查第六章：内存 / 路由 / VIP 通道]
+    M --> I
+    L -->|是| N[部署完成]
+```
+
+图解说明：
+
+- 顺序是**硬约束**：Broker 启动时要向 Name Server 注册，先起 Broker 会导致客户端报「无路由」。
+- 开发机几乎必然卡在「内存」这一步——三份脚本默认按生产大内存设计，不改 `-Xms/-Xmx` 就是启动即崩。
+- `ROCKETMQ_HOME` 缺失会在脚本第一步就报错退出（见 6.1），所以环境变量要先于一切启动动作。
+- 验证必须走一次真实收发（`tools.sh` 的 Producer/Consumer），只看「boot success」不足以证明链路通。
+
 ## 三、Windows 下安装
 
 ### 3.1 步骤
@@ -54,6 +112,41 @@ ROCKETMQ_HOME=D:\RocketMQ
 ```
 
 4. 依次启动：先 `mqnamesrv.cmd`，再 `mqbroker.cmd -n localhost:9876`（在 `bin` 目录下运行；版本不同启动脚本名可能不同，4.x 早期为 `mqnamesrv.cmd`/`mqbroker.cmd`）。
+
+解压后的目录结构（Linux/Windows 通用，脚本后缀不同）：
+
+```text
+rocketmq-all-x.x.x-bin-release/     ← 这个目录就是 ROCKETMQ_HOME
+├── bin/                            启动与运维脚本
+│   ├── mqnamesrv(.sh|.cmd)         启动 Name Server
+│   ├── mqbroker(.sh|.cmd)          启动 Broker
+│   ├── mqadmin(.sh|.cmd)           运维命令（clusterList/topicRoute/...）
+│   ├── mqshutdown(.sh|.cmd)        关闭 Broker / Name Server
+│   ├── tools(.sh|.cmd)             跑官方示例 Producer/Consumer
+│   ├── runserver(.sh|.cmd)         Name Server 的 JVM 参数（要改内存就改这里）
+│   ├── runbroker(.sh|.cmd)         Broker 的 JVM 参数（Windows 还要补 CLASSPATH 引号）
+│   └── mqnamesrv.cmd / mqbroker.cmd 内部会引用 ROCKETMQ_HOME 定位 classpath
+├── conf/                           配置模板（broker.conf、logback 日志配置）
+├── lib/                            依赖 jar
+└── benchmark/                      压测脚本（部分版本有）
+
+运行时产生的数据与日志（不在安装目录里，务必注意）：
+├── ~/store/                        Broker 数据目录（storePathRootDir 可改）
+│   ├── commitlog/                  所有 Topic 共用的顺序写日志
+│   ├── consumequeue/               按 Topic/队列的索引
+│   └── index/                      按 Key/时间查消息的索引
+└── ~/logs/rocketmqlogs/            日志目录
+    ├── namesrv.log
+    ├── broker.log
+    └── ...
+```
+
+图解说明：
+
+- `ROCKETMQ_HOME` 必须指向**包含 `bin/` 的那一层**，配错层级会导致脚本找不到 classpath。
+- `bin/` 里的 `runserver`/`runbroker` 才是真正拼 JVM 命令的地方，「调小内存」和「补 CLASSPATH 引号」都改它们，不是改 `mqbroker`。
+- 数据与日志默认落在**用户主目录**下而不是安装目录，重装时如果不清 `~/store`，旧消息与旧 Topic 还在。
+- 生产环境务必用 `storePathRootDir` 把数据挪到独立大容量磁盘——CommitLog 是顺序写，与系统盘混布会互相拖累。
 
 ### 3.2 Windows 注意事项
 
@@ -155,8 +248,56 @@ sh mqadmin wipeWritePerm -b brokerName -n nameserverAddr
 # 注意：-b 后填 broker 名（如 broker-a），-n 后填 Name Server 地址（如 localhost:9876）
 ```
 
+平滑下线的顺序（启动的逆过程）：
+
+```mermaid
+sequenceDiagram
+    participant OP as 运维
+    participant NS as Name Server
+    participant B as 待下线 Broker
+    participant P as Producer
+    OP->>B: mqadmin wipeWritePerm -b broker-a
+    B->>NS: 上报写权限已清除
+    NS-->>P: 路由刷新后不再把新消息派给它
+    Note over P,B: 已建立的在途连接仍在收尾，流量逐步归零
+    OP->>OP: 观察 clusterList 中该 Broker 的 In TPS 降为 0
+    OP->>B: mqshutdown broker
+    B-->>NS: 注销路由
+    Note over OP: 最后才 mqshutdown namesrv（若整台下线）
+```
+
+图解说明：
+
+- 顺序是「先摘写权限 → 观察流量归零 → 再关进程」，直接 kill 会让在途消息失败、客户端反复重试。
+- `wipeWritePerm` 只清写权限，读还可以继续，方便分批灰度下线。
+- 关闭顺序与启动相反：**先 Broker 后 Name Server**，否则 Broker 会反复注册失败并刷错误日志。
+- 下线后新扩容上来的 Broker 上没有历史消息，消费堆积只会出现在新写入上——这是常见的「扩容后数据分布不均」误解来源。
+
 ## 六、常见错误与排查
 
+先看症状分流，再细查：
+
+```mermaid
+flowchart TD
+    S[启动/收发报错] --> Q1{进程起来了吗?}
+    Q1 -->|脚本直接退出| Q2{报什么?}
+    Q2 -->|Please set the ROCKETMQ_HOME variable| A1[配 ROCKETMQ_HOME 并重开 shell]
+    Q2 -->|Cannot allocate memory / 秒退| A2[改小 runserver/runbroker/tools 的 -Xms -Xmx]
+    Q2 -->|找不到或无法加载主类| A3[Windows：给 %CLASSPATH% 补双引号]
+    Q1 -->|进程起来了但连不上| Q3{报什么?}
+    Q3 -->|connect to xxx:10909 failed| A4[查 brokerIP1 注册 IP<br/>+ 客户端关 VIP 通道]
+    Q3 -->|No route info of this topic| A5[查 Broker→NameServer 注册<br/>+ 客户端 namesrvAddr<br/>+ autoCreateTopicEnable]
+    Q3 -->|连接超时| A6[查防火墙/安全组端口<br/>9876 / 10911 / 10909 / 10912]
+    A5 --> Q4{Topic 存在吗?}
+    Q4 -->|不存在且禁止自动创建| A7[用 mqadmin updateTopic 手工建]
+```
+
+图解说明：
+
+- 先分「进程起没起来」这一刀：起不来基本是环境变量/内存/类路径三类，起来了连不上基本是地址与路由。
+- `No route info of this topic` 有三个独立成因（Broker 没注册上、客户端没连上 Name Server、Topic 不存在且禁止自动创建），要逐条排除而不是猜。
+- 内存类问题不会给你友好报错，常常表现为「进程秒退」，要先看日志再动手。
+- 所有连接类问题都建议用 `mqadmin topicRoute` 先确认 Name Server 上到底注册了什么地址。
 ### 6.1 启动 Name Server 报：`Please set the ROCKETMQ_HOME variable in your environment!`
 
 原因：未配置 `ROCKETMQ_HOME` 环境变量。解决：按上文配置 `ROCKETMQ_HOME`（指向安装目录）并重新加载 profile，或直接在当前 shell `export ROCKETMQ_HOME=...`。
@@ -181,6 +322,36 @@ set "JAVA_OPT=%JAVA_OPT% -cp "%CLASSPATH%""
 ```java
 producer.setVipChannelEnabled(false); // 关闭 VIP 通道，只用 10911 主端口
 ```
+
+三个端口与两类地址的关系（理解这个能定位 90% 的连接问题）：
+
+```text
+   客户端                          Broker 所在机器
+┌──────────┐                  ┌────────────────────────────────┐
+│ Producer │                  │  Broker 进程                    │
+│ Consumer │                  │   :10911  主端口（对外服务）     │
+└────┬─────┘                  │   :10909  VIP 通道（10911-2）   │
+     │                        │   :10912  HA 主从同步           │
+     │  ① 查路由  ─────────>  Name Server :9876                │
+     │  ② 拿到的地址是「Broker 自己注册的 IP」                   │
+     │                        └────────────────────────────────┘
+     │  ③ 默认先试 VIP 通道 :10909
+     └──────────────────────────────>✗ 容器/多网卡环境下
+                                       注册的可能是 172.17.0.1
+                                       （Docker 网桥），不可达
+
+   正确姿势：
+   - brokerIP1 显式指定「客户端可达的 IP」，注册到 Name Server 的才是对的
+   - 客户端 setVipChannelEnabled(false)，只用 10911
+   - 防火墙/安全组同时放行 9876、10911、10909、10912
+```
+
+图解说明：
+
+- 客户端**从不**直接配置 Broker 地址，它只连 Name Server，拿到的是「Broker 自己上报的 IP」——所以上报错了客户端就必然连不上。
+- 多网卡、Docker、云主机是「上报错 IP」的高发场景，报错里出现的 `172.17.0.1` 就是典型的 Docker 网桥地址。
+- 4.x 客户端默认先试 VIP 通道（10909，主端口减 2），很多环境这个端口不通，关掉即可。
+- 排查顺序：先看 Name Server 上报的路由对不对（`mqadmin topicRoute`），再看端口是否放行，最后看客户端是否关了 VIP 通道。
 
 ### 6.4 启动 Producer 报 `MQClientException: No route info of this topic, TopicTest2`
 

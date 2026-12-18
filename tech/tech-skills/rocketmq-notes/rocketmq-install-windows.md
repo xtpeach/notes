@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # windows下RocketMQ安装部署
 
+> **一句话**：Windows 上跑 RocketMQ 就是「装 JDK → 配 `ROCKETMQ_HOME` → 先 `start mqnamesrv.cmd` 再 `start mqbroker.cmd`」，记住别关日志窗口、CLASSPATH 加引号这两点就够用。
+
 ## 一、背景与概述
 
 RocketMQ 是 Apache 旗下的开源分布式消息中间件（Message Queue，消息队列），最初由阿里巴巴开发并开源，后捐献给 Apache 基金会成为顶级项目。消息中间件解决的是系统之间的“通信解耦”问题：发送方（生产者）只管把消息投递到 Broker，接收方（消费者）按自己的节奏去拉取处理，双方不必同时在线，也不必知道彼此的地址。它的典型应用场景包括：
@@ -24,6 +26,25 @@ RocketMQ 是 Apache 旗下的开源分布式消息中间件（Message Queue，�
 - **Broker（消息代理）**：真正存储和转发消息的进程，负责消息的接收、存储（落盘）、投递。生产环境通常部署主从（master/slave）多个 Broker 组成集群以保高可用；开发环境单机单 Broker 即可。
 
 理解这两个角色后，部署顺序就顺理成章：先装 JDK，再装 RocketMQ，**先启动 NameServer，再启动 Broker**（Broker 启动时要向 NameServer 注册），最后可选装一个图形化控制台。
+
+```mermaid
+flowchart TB
+    P[Producer 生产者] -->|① 查路由| NS[NameServer<br/>:9876<br/>轻量路由注册中心]
+    C[Consumer 消费者] -->|① 查路由| NS
+    B[Broker<br/>:10911 服务 / :10909 VIP / :10912 HA<br/>存储与转发] -->|② 启动时注册 + 定期心跳| NS
+    P -->|③ 直连发消息| B
+    C -->|③ 直连拉消息| B
+    B --> S[(本地 store 目录<br/>CommitLog + ConsumeQueue)]
+    D[rocketmq-console<br/>:8080] -->|读取路由与运行状态| NS
+    D --> B
+```
+
+图解说明：
+
+- NameServer 只管「谁在哪儿」，不存也不转消息；Broker 才是真正落盘与投递的进程。
+- 客户端**不配置 Broker 地址**，而是先问 NameServer 拿路由，再直连 Broker——所以 NameServer 挂掉时，已拿到路由的客户端仍能继续收发。
+- 控制台只是一个普通客户端，它连的是 NameServer 与 Broker，因此 Broker 没注册上时控制台里什么也看不到。
+- 启动顺序是硬约束：Broker 必须能连上 NameServer 才能注册，反过来先起 Broker 会导致客户端报「无路由」。
 
 ### 2. 消息模型速览（帮助理解后续控制台页面）
 

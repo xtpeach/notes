@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # IntelliJ IDEA<快捷键>
 
+> **一句话**：快捷键不是要背的清单，而是「动作 → 键位」的映射；记不住就双击 `Shift` 搜动作名。
+
 IntelliJ IDEA<快捷键>
 
 > 说明：本篇快捷键以 **Windows / Linux 的 Default keymap** 为准（macOS 通常把 `Ctrl` 换成 `Cmd`、`Alt` 换成 `Option`）。不同版本、不同 Keymap（Eclipse、VS Code、macOS 等）以及用户自定义设置会存在差异，**以具体版本为准**；随时可用 `Help → Find Action`（或 `Ctrl+Shift+A`）搜索动作名来确认当前键位。
@@ -19,7 +21,100 @@ IntelliJ IDEA 的核心竞争力是「让手不离键盘」。它把几乎所有
 - 忘记键位时，**连续按两下 `Shift`（Search Everywhere）** 或 `Ctrl+Shift+A`（Find Action）输入动作名，比翻菜单快得多；
 - 可以在 `Settings → Keymap` 中给常用动作自定义键位、导出/导入 keymap。
 
+IDEA 的快捷键查找是一条「动作 → 键位」的双向链路，忘记键位时有三条退路：
+
+```text
+   你想做的事（动作）
+        │
+        ├── 记得键位 ────────────────────► 直接按键（最快）
+        │
+        ├── 记得动作名 ──► Ctrl+Shift+A ──► 输入动作名 ──► 回车执行 / 看键位
+        │
+        ├── 只记得大概 ──► 双击 Shift ────► Search Everywhere
+        │                    ├─ 搜类名 / 文件名 / 符号
+        │                    ├─ 搜动作名
+        │                    └─ 搜设置项
+        │
+        └── 只记得键位 ──► Settings → Keymap
+                             └─ 搜索框右侧「按快捷键搜索」反查动作
+
+   键位冲突的三个常见来源：
+     输入法（尤其中文输入法）抢占 Ctrl+Alt+L / Ctrl+Shift+F
+     QQ / 微信等软件抢占 Ctrl+Alt+L 等组合
+     自定义 Keymap 覆盖了默认绑定
+```
+
+图解说明：
+
+- 三条退路的成本递增：直接按键 < `Ctrl+Shift+A` 搜动作 < 翻 Keymap 设置。
+- 双击 `Shift` 的搜索范围同时覆盖类、文件、符号、动作与设置，是「完全没头绪」时的入口。
+- Keymap 界面支持**按快捷键反查动作**，这一点很多人不知道——它能把「这个组合键是干什么的」直接答出来。
+- 快捷键失效时先怀疑输入法与即时通讯软件，它们抢键位的概率远高于 IDEA 本身出问题。
+
+
+
 ## 二、非常重要的快捷键
+
+先把后面所有清单装进一张分类脑图，再逐条看就容易定位：
+
+```mermaid
+mindmap
+  root((IDEA 快捷键))
+    补全与修正
+      Alt+Enter 意图动作/快速修复
+      Ctrl+Space 基本补全
+      Ctrl+Shift+Space 智能补全
+      Ctrl+P 参数提示
+      Tab 展开 Live Template
+    导航与查找
+      Ctrl+N 查找类
+      Ctrl+Shift+N 查找文件
+      Ctrl+Shift+Alt+N 查找符号
+      Ctrl+B 跳到声明
+      Ctrl+Alt+B 找实现
+      Ctrl+E 最近文件
+      Ctrl+F12 文件结构
+      Ctrl+H 类型继承树
+    生成与重构
+      Alt+Insert 生成代码
+      Shift+F6 重命名
+      Ctrl+Alt+V 引入变量
+      Ctrl+Alt+M 抽取方法
+      Ctrl+Alt+T Surround With
+      Ctrl+Alt+L 格式化
+      Ctrl+Alt+O 优化导入
+    编辑与窗口
+      Ctrl+D 复制行
+      Ctrl+X 剪切/删除行
+      Ctrl+W 逐级扩大选区
+      Ctrl+/ 注释
+      Esc 焦点回编辑器
+      Shift+Esc 关工具窗口
+      Ctrl+F4 关闭标签页
+      Alt+1 工程面板
+    运行与调试
+      Shift+F10 Run
+      Shift+F9 Debug
+      F8 Step Over
+      F7 Step Into
+      Alt+F9 Run to Cursor
+      Ctrl+F8 断点
+    版本控制
+      Ctrl+K Commit
+      Ctrl+T Update
+    兜底
+      双击 Shift 全局搜索
+      Ctrl+Shift+A 按动作名搜索
+```
+
+图解说明：
+
+- 六大类里日常使用频率最高的是「补全与修正」和「导航与查找」，这两组合计覆盖了大部分操作。
+- 「兜底」两项是最重要的：**双击 `Shift` 与 `Ctrl+Shift+A` 能查到任何动作**，记不住键位时不必去翻菜单。
+- 所有分类的共同点是「动作优先」：先想清楚要做什么动作，再找它的键位，而不是从键位反推功能。
+- `Ctrl+W` 的逐级扩大选区、`Alt+Enter` 的意图动作，是 IDEA 相对其他编辑器最有辨识度的两个操作。
+
+
 
 ```text
 Alt+回车            导入包, 自动修正（Show Intention Actions / Quick Fix）
@@ -120,6 +215,41 @@ Ctrl+H        → 打开类型继承树，判断该类的父类/子类关系
 Ctrl+F12      → 查看当前文件结构，快速跳到某个方法
 ```
 
+把「定位一个东西」的三种场景画成流程：
+
+```mermaid
+flowchart TD
+    A[我要去某个地方] --> B{知道什么?}
+    B -->|类名| C["Ctrl+N 查找类"]
+    B -->|文件名/路径| D["Ctrl+Shift+N 查找文件"]
+    B -->|方法/变量/字段名| E["Ctrl+Shift+Alt+N 查找符号"]
+    B -->|一段文本| F["Ctrl+Shift+F 全工程搜文本"]
+    B -->|第几行| G["Ctrl+G 定位行列"]
+    C --> H[落在声明处]
+    D --> H
+    E --> H
+    F --> I[结果列表 → 回车跳转]
+    G --> H
+    H --> J{还想继续追?}
+    J -->|看实现| K["Ctrl+Alt+B 找所有子类/实现"]
+    J -->|看类型| L["Ctrl+Shift+B 跳到类型声明"]
+    J -->|看谁调用了它| M["Ctrl+Alt+F7 显示所有用法"]
+    J -->|看父类| N["Ctrl+H 打开继承树"]
+    J -->|看文件内结构| O["Ctrl+F12 文件结构"]
+    K --> P["Ctrl+Alt+←/→ 回到上一个位置"]
+    L --> P
+    M --> P
+    N --> P
+    O --> P
+```
+
+图解说明：
+
+- 入口选择只取决于「你手上有什么信息」：名字、路径、符号还是文本，选错入口会慢很多。
+- 落到声明处之后还有一层「继续追」：实现、类型、调用点、继承关系，这几步构成了理解陌生代码的主路径。
+- `Ctrl+Alt+←/→` 是这条链路的安全网：任何一次深跳之后都能原路返回，敢跳才敢探索。
+- `Ctrl+Alt+F7`（Show Usages）与 `Ctrl+F7`（当前文件内引用）的区别在于**范围**：前者是全工程，后者只限当前文件。
+
 ## 五、自动代码
 
 ```text
@@ -147,6 +277,39 @@ CTRL+X    剪切, 删除行
 ```
 
 `Ctrl+X` / `Ctrl+D` 在**没有选中内容**时作用的是整行，这是 IDEA 与多数编辑器不同的地方（很多编辑器没有选区时剪切/复制的是光标所在词）。另有常用组合：`Ctrl+Y` 删除整行、`Ctrl+Shift+Enter` 补全语句并换行（以具体版本为准）。
+
+选区与整行操作是 IDEA 与多数编辑器差别最大的地方：
+
+```text
+  Ctrl+W 逐级扩大选区（每按一次向外扩一层）
+     第 1 次 → 单词        user
+     第 2 次 → 表达式      user.getName()
+     第 3 次 → 语句        user.getName();
+     第 4 次 → 行
+     第 5 次 → 代码块      { ... }
+     第 6 次 → 方法
+     第 7 次 → 类
+     （Shift+Ctrl+W 反向收缩）
+
+  没有选区时的整行语义（与多数编辑器不同）：
+     Ctrl+D  → 复制当前整行（不是复制光标所在单词）
+     Ctrl+X  → 剪切当前整行 = 删除整行
+     Ctrl+Y  → 直接删除整行
+     Ctrl+Shift+Enter → 补全当前语句并换行
+
+  列选择模式（Shift+Alt+Insert 或 Alt+鼠标拖拽）：
+     user.setName("a");
+     user.setAge(1);
+     user.setCity("b");
+     ^   ^   ^        三行同一列同时出现光标，可批量改前缀/缩进/分隔符
+```
+
+图解说明：
+
+- `Ctrl+W` 的层级顺序固定（词 → 表达式 → 语句 → 行 → 块 → 方法 → 类），反向用 `Shift+Ctrl+W` 收缩。
+- 「无选区时操作整行」是 IDEA 的默认行为，习惯了其他编辑器的人最容易在这里踩坑。
+- 列选择模式解决的是「多行同一位置批量修改」，典型场景是批量加前缀、改分隔符、统一缩进。
+- Live Template 的 `Tab` 展开也属于「让 IDE 写代码」：输入 `sout`/`psvm` 后按 `Tab` 即可生成整段。
 
 ## 七、其他快捷方式
 
@@ -218,6 +381,38 @@ CTRL+F4              非常重要（关闭当前标签页，下班都用）
 - 大型项目（Spring 全家桶、多模块）建议调大 `-Xmx`（例如 2048m~4096m），但**不要超过物理内存的一半**，否则会挤压操作系统与文件系统缓存；
 - 除了堆，IDEA 的索引与搜索还依赖**文件系统缓存**与 CPU，安装在 SSD 上提升明显。
 
+配置文件的位置与生效优先级（不同版本略有差异，**以具体版本为准**）：
+
+```text
+  安装目录 bin\idea.exe.vmoptions        ← 旧版本 32 位配置
+  安装目录 bin\idea64.exe.vmoptions      ← 新版本 64 位默认配置
+              │
+              │  被下面这个覆盖（同名项以用户级为准）
+              ▼
+  Help → Edit Custom VM Options...       ← 推荐入口，直接改用户级文件
+  （位于用户配置目录下，如 %USERPROFILE%\AppData\Roaming\JetBrains\<IDE>\idea64.exe.vmoptions）
+
+  参数含义与版本差异：
+     -Xms64m            初始堆
+     -Xmx256m           最大堆 → 大型项目常调到 2048m~4096m
+     -XX:MaxPermSize    永久代上限 → JDK 8 起失效，改用 -XX:MaxMetaspaceSize
+     -ea                开启断言
+     -server            Server VM
+     -Dsun.awt.keepWorkingSetOnMinimize=true  最小化时不释放工作集
+
+  调参原则：
+     -Xmx 不要超过物理内存的一半，否则挤压操作系统与文件系统缓存
+     索引与搜索还吃 CPU 与磁盘 IO，装在 SSD 上提升明显
+     大目录（target/、build/、node_modules）标记 Excluded 减少索引量
+```
+
+图解说明：
+
+- 现代版本应通过 `Help → Edit Custom VM Options` 修改用户级配置，它会覆盖安装目录里的同名文件，升级 IDE 也不会丢。
+- `-XX:MaxPermSize` 是旧版参数，JDK 8 之后由 Metaspace 取代，继续写它不会报错但完全无效。
+- 卡顿不一定是内存问题：索引、文件系统缓存、CPU 都会影响，先看右下角是否仍在 Indexing。
+- 排除大目录与装 SSD 这两项的收益，往往比单纯调大 `-Xmx` 更明显。
+
 ## 九、补充：运行、调试与版本控制常用键位
 
 上面是原笔记整理的清单，下面补充一组日常同样高频的默认键位（Windows / Linux Default keymap，**以具体版本与当前 Keymap 为准**）：
@@ -244,6 +439,40 @@ Ctrl+Shift+A         Find Action（按动作名搜索，等价于菜单 Help →
 - `Alt+F9` 让程序直接跑到光标所在行，配合条件断点（断点上右键设置条件）可以省掉大量单步；
 - 调试过程中可在 `Variables` 窗口右键变量修改值（Set Value），或用 `Evaluate Expression` 临时执行一段代码验证假设——**这是排查「为什么进不去这个分支」最快的方式**；
 - `Ctrl+F9` 编译 + `Shift+F10` 运行是最基础的循环；改完代码若没生效，先确认是否触发编译（IDEA 的「自动构建」可在 `Settings → Build, Execution, Deployment → Compiler` 中开启）。
+
+调试键位的状态流转，以及每种「前进」方式的适用场景：
+
+```mermaid
+stateDiagram-v2
+    state "运行中" as Running
+    state "断点暂停" as Paused
+    state "单步跳过 F8" as Over
+    state "进入方法 F7" as Into
+    state "智能进入 Shift+F7" as Smart
+    state "跑到光标 Alt+F9" as Cursor
+    state "求值 / 改值" as Eval
+    [*] --> Running: Shift+F9 启动 Debug
+    Running --> Paused: 命中断点（Ctrl+F8 切换）
+    Paused --> Over
+    Paused --> Into
+    Paused --> Smart
+    Paused --> Cursor
+    Paused --> Eval
+    Over --> Paused
+    Into --> Paused
+    Smart --> Paused
+    Cursor --> Paused
+    Eval --> Paused
+    Paused --> Running: F9 Resume 到下一断点
+    Running --> [*]: 程序结束
+```
+
+图解说明：
+
+- 所有「暂停态」都是同一个状态，区别只在从它出发的动作；`F9` 是唯一回到运行态的键。
+- `F8` 与 `F7` 的选择标准很简单：第三方库或 JDK 方法不想进就用 `F8` 跳过。
+- `Shift+F7`（Smart Step Into）专为链式调用设计，一行里多个方法可选中进入哪一个。
+- 「求值 + 改值」是排查分支逻辑最快的手段：不必重启改代码，直接在暂停态验证假设。
 
 ## 十、Keymap 的自定义与迁移
 

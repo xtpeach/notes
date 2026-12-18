@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Spring<Framework>
 
+> **一句话**：Spring 是一套「模块化、非侵入式」的企业级基础设施——用 IoC 容器装配 POJO，用 AOP 透明地加事务与横切逻辑，其余能力按需引入。
+
 Spring<Framework>
 
 Download
@@ -107,6 +109,77 @@ Background
 
 “现在的问题是，什么方面的控制是（它们）正在反转的？”Martin Fowler 在2004年他的网站上提出了关于反转控制（IoC）的问题。Fowler 建议重命名这个原则，使其更加一目了然，并提出了“依赖注入”。
 
+### 容器启动流程（从 new ApplicationContext 到 Bean 可用）
+
+```mermaid
+flowchart TD
+    A[new ApplicationContext<br/>传入配置源] --> B[创建 BeanFactory<br/>DefaultListableBeanFactory]
+    B --> C[BeanDefinitionReader<br/>解析 XML / 注解 / 配置类]
+    C --> D[registerBeanDefinition<br/>图纸全部入库]
+    D --> E[refresh 刷新容器]
+    E --> F[BeanFactoryPostProcessor<br/>加工图纸：占位符 / @Configuration 解析]
+    F --> G[注册 BeanPostProcessor]
+    G --> H[实例化非懒加载单例]
+    H --> I[实例化 → 注入 → Aware<br/>→ init 回调 → BPP 后置处理]
+    I --> J[容器就绪：单例缓存随取随用]
+    J --> K[close / ShutdownHook<br/>执行销毁回调]
+```
+
+图解说明：
+
+- 前四步只做「读图纸」，此时一个对象都还没 `new`——所以容器能先做依赖分析与条件过滤。
+- `refresh()` 是容器启动的真正入口，里面集中了「加工图纸 → 注册 BPP → 批量生产单例」三大动作。
+- 销毁回调只在容器被正常关闭时执行；不注册 `registerShutdownHook()` 的话，进程被杀时销毁逻辑不会跑。
+
+### Bean 生命周期（单例 Bean 的 10 个观察点）
+
+```mermaid
+sequenceDiagram
+    participant F as BeanFactory
+    participant B as Bean
+    participant P as BeanPostProcessor
+    Note over F,B: 1 实例化
+    F->>B: 反射调用构造器 / 工厂方法
+    Note over F,B: 2 属性赋值
+    F->>B: populateBean（@Autowired / @Value / <property>）
+    Note over F,B: 3 Aware 回调
+    F->>B: setBeanName / setBeanFactory / setApplicationContext
+    Note over F,P: 4 初始化前
+    F->>P: postProcessBeforeInitialization
+    Note over F,B: 5 初始化
+    F->>B: @PostConstruct → afterPropertiesSet → init-method
+    Note over F,P: 6 初始化后
+    F->>P: postProcessAfterInitialization（AOP 代理在此生成）
+    Note over F,B: 7 使用中
+    Note over F,B: 8 容器关闭
+    F->>B: @PreDestroy → destroy() → destroy-method
+```
+
+图解说明：
+
+- 「实例化 → 属性赋值 → 初始化 → 销毁」是四大阶段，**Aware 与两个后置处理都挤在初始化前后**。
+- AOP 代理在 `postProcessAfterInitialization` 之后生成，所以注入到别处的引用拿到的是代理而不是原始对象。
+- 初始化回调三套机制并存时顺序固定：注解 → 接口 → XML/`@Bean(initMethod)`；销毁按同样顺序的「注解 → 接口 → destroy-method」执行。
+
+### IoC 思想与 DI 实现的关系
+
+```mermaid
+flowchart LR
+    A[IoC 控制反转<br/>思想：控制权交给容器] --> B[DI 依赖注入<br/>实现手段]
+    B --> B1[构造器注入]
+    B --> B2[Setter / 字段注入]
+    B --> B3[工厂方法注入]
+    A --> C[容器负责：创建 / 装配 / 生命周期]
+    C --> D[业务代码只声明：我需要什么]
+    D --> E[解耦 + 可测试 + 便于替换实现]
+```
+
+图解说明：
+
+- **IoC 是思想，DI 是落地方式**：Fowler 之所以建议改名，就是因为「依赖注入」更自解释——说清了「谁把什么交给了谁」。
+- 三种注入方式里，官方推荐构造器注入（依赖不可变、对象创建即完整、便于单测）。
+- 收益集中在最后一点：业务代码不再 `new` 依赖，所以换实现、造 mock 都只需要改配置。
+
 Framework Modules
 
 ------------------------------------------------------------------------------
@@ -118,6 +191,87 @@ Spring 框架由大约20个功能模块组成。这些模块分为核心容器�
 The following sections list the available modules for each feature along with their artifact names and the topics they cover. Artifact names correlate to artifact IDs used in Dependency Management tools.
 
 以下列出了每个功能可用的功能模块及其构件名称，以及涵盖的主题。构建名称与构件关联id用于管理工具的依赖。
+
+### Spring 全家桶模块脑图（原文那张模块图的文字版）
+
+```mermaid
+mindmap
+  root((Spring Framework 约20个模块))
+    Core Container
+      spring-core 核心工具
+      spring-beans BeanFactory / DI
+      spring-context ApplicationContext
+      spring-context-support 第三方集成
+      spring-expression SpEL
+    AOP and Instrumentation
+      spring-aop 代理式 AOP
+      spring-aspects AspectJ 集成
+      spring-instrument 类增强
+      spring-instrument-tomcat
+    Messaging
+      spring-messaging Message / Channel
+    Data Access / Integration
+      spring-jdbc JDBC 抽象
+      spring-tx 事务管理
+      spring-orm JPA / Hibernate 集成
+      spring-oxm 对象 XML 映射
+      spring-jms 消息
+    Web
+      spring-web 基础 web 支持
+      spring-webmvc MVC + REST
+      spring-websocket WebSocket / STOMP
+      spring-webmvc-portlet 已弃用
+    Test
+      spring-test JUnit / TestNG 支持
+```
+
+图解说明：
+
+- 六大分组里，只有 **Core Container** 是必须的，其余都可以按需引入——这就是「模块化」的实际含义。
+- `spring-core` / `spring-beans` 是地基（IoC），`spring-context` 在其上叠出 ApplicationContext，再往上才是 web、orm、test。
+- 模块名和 artifactId 一一对应（`spring-webmvc` 就是那个 jar），所以看依赖树就能知道引入了哪些能力。
+
+### 模块之间的依赖方向（谁压在谁上面）
+
+```mermaid
+flowchart TD
+    CORE[spring-core<br/>基础工具类] --> BEANS[spring-beans<br/>BeanFactory / DI]
+    BEANS --> CTX[spring-context<br/>ApplicationContext]
+    EXPR[spring-expression<br/>SpEL] --> CTX
+    CTX --> AOP[spring-aop / spring-aspects]
+    CTX --> DAO[spring-jdbc / spring-tx / spring-orm / spring-oxm / spring-jms]
+    CTX --> WEB[spring-web]
+    WEB --> MVC[spring-webmvc / spring-websocket]
+    CTX --> MSG[spring-messaging]
+    CTX --> TEST[spring-test]
+```
+
+图解说明：
+
+- 依赖是**单向的**：越靠上越具体，越靠下越基础。上层模块可以独立选用，但下层模块被上层间接传递引入。
+- `spring-core` 是所有模块的公共底座（也是唯一强制依赖日志的地方），所以任何 Spring 应用都会带上它。
+- 想只做依赖注入而不碰 Web：引 `spring-context` 就够了，它会自动带来 core / beans / expression。
+
+### 核心容器内部协作
+
+```text
+spring-core  ──► 工具基础（资源加载、类型转换、反射工具）
+     │
+spring-beans ──► BeanFactory / BeanDefinition / DI 实现
+     │              └─ DefaultListableBeanFactory：图纸仓库 + 三级缓存
+     ▼
+spring-context ─► ApplicationContext = BeanFactory + 企业级能力
+                    ├─ ApplicationEventPublisher  事件
+                    ├─ MessageSource              国际化
+                    ├─ ResourceLoader             统一资源定位
+                    └─ Environment                环境与属性
+```
+
+图解说明：
+
+- 三层各司其职：core 提供工具，beans 提供「图纸 + 生产」，context 提供「面向开发者的完整外壳」。
+- 日常代码几乎只接触 `ApplicationContext`；`BeanFactory` 主要出现在源码和需要极简容器的场景。
+- 一句话记忆：**BeanFactory 是引擎，ApplicationContext 是整辆车。**
 
 Core Container
 
@@ -227,6 +381,48 @@ The building blocks described previously make Spring a logical choice in many sc
 
 之前描述的构建块使 Spring 成为许多场景中的逻辑（也就是下意识的合理的 ）选择，从资源受限的嵌入式程序到成熟的企业应用程序都可以使用 Spring 事务管理功能和 web 框架集成。
 
+### 典型全功能 Spring Web 应用的分层
+
+```mermaid
+flowchart TD
+    C[浏览器 / 客户端] --> WEB[Web 层<br/>DispatcherServlet + Controller]
+    WEB -->|表单参数绑定 / 校验| SVC[业务层 POJO<br/>@Service 事务边界在这里]
+    SVC --> DAO[数据访问层<br/>DAO / Repository]
+    DAO --> ORM[ORM 映射<br/>Hibernate / JPA / MyBatis]
+    ORM --> DB[(数据库)]
+    SVC -.AOP 织入.-> TX[声明式事务<br/>spring-tx]
+    SVC -.AOP 织入.-> LOG[日志 / 权限 / 监控]
+    WEB -.-> INFRA[基础设施 Bean<br/>DataSource / SessionFactory / MQ]
+```
+
+图解说明：
+
+- 每一层都是**普通 POJO**，由 IoC 容器装配；层与层之间只通过接口依赖，不直接 `new` 下层实现。
+- **事务边界通常划在业务层**：一个 Service 方法对应一个事务，DAO 层不再自己开事务。
+- 校验、日志、权限这些横切逻辑不写在业务代码里，而是通过 AOP 或 Spring 的校验抽象统一织入。
+
+### 三种典型使用场景对比
+
+```text
+① 完整 Spring Web 应用
+   spring-webmvc + spring-tx + spring-orm + IoC
+   → 从请求到落库全链路都由 Spring 管理
+
+② Spring 中间层 + 第三方 Web 框架
+   Struts / JSF / Tapestry 前端  ──►  WebApplicationContext  ──►  Spring 业务层
+   → 前端不动，只把中间层换成 Spring（用它的声明式事务）
+
+③ 远程调用场景
+   客户端 ──► Hessian / Rmi / JaxRpc 代理 ──► 服务端 Spring Bean
+   → 把本地 POJO 暴露成远程服务，业务代码零改动
+```
+
+图解说明：
+
+- 场景①是「全用 Spring」，场景②③体现的是**非侵入性与可组合性**——Spring 不强迫你全盘替换。
+- ②的关键是 `WebApplicationContext`：它把 Servlet 环境接进 IoC 容器，让第三方前端也能拿到 Spring 管理的 Bean。
+- ③的核心是各种 `*ProxyFactory`：代理把「远程调用」伪装成本地方法调用，业务代码只看到普通接口。
+
 Typical full-fledged Spring web application
 
 ------------------------------------------------------------------------------
@@ -286,6 +482,46 @@ Maven Central, which is the default repository that Maven queries, and does not 
 So the first thing you need to decide is how to manage your dependencies: we generally recommend the use of an automated system like Maven, Gradle or Ivy, but you can also do it manually by downloading all the jars yourself.
 
 所以你需要决定的第一件事是如何管理你的依赖：我们一般建议使用一个自动化系统，如 Maven，Gradle 或 Ivy，但你也可以手动下载所有的 jar 本身。
+
+### 直接依赖与传递依赖（为什么版本会打架）
+
+```mermaid
+flowchart TD
+    A[你的应用<br/>my-app] -->|直接依赖| B[spring-context 5.x]
+    A -->|直接依赖| C[第三方库 X]
+    B -->|传递| D[spring-core]
+    B -->|传递| E[spring-beans]
+    B -->|传递| F[spring-expression]
+    C -->|传递| G[spring-core 4.x ⚠️]
+    G -.版本冲突.-> D
+    H[spring-framework-bom<br/>import 到 dependencyManagement] -.统一版本.-> B
+    H -.统一版本.-> D
+    H -.统一版本.-> E
+    H -.统一版本.-> F
+```
+
+图解说明：
+
+- 你只声明了 `spring-context`，Maven 却会把 `spring-core` / `spring-beans` / `spring-expression` 一起拉进来——这就是**传递依赖**。
+- 第三方库可能拖着老版本的 `spring-core`，Maven 的「最短路径优先 / 先声明优先」规则会悄悄选一个版本，于是出现 `NoSuchMethodError`、`ClassNotFoundException`。
+- 用 BOM（`spring-framework-bom` + `scope=import`）把所有 Spring 构件钉在同一版本，并且之后引入 Spring 模块**不用再写 `<version>`**。
+
+### 依赖管理 vs 依赖注入（两个常被混淆的概念）
+
+```text
+依赖注入（DI）                          依赖管理（Dependency Management）
+  对象层面                                构件层面
+  「OrderService 需要 OrderDao」          「我的 classpath 上要有 spring-core-5.x.jar」
+  由 IoC 容器在运行期注入                 由 Maven/Gradle 在编译期解析
+  虚拟组件（对象）                        物理资源（jar 文件）
+  解决：业务代码解耦                       解决：版本一致、传递依赖可控
+```
+
+图解说明：
+
+- 两者名字像但层次完全不同：DI 发生在**对象与对象之间**，依赖管理发生在**jar 与 jar 之间**。
+- 依赖管理不会「注入」任何东西，它只是决定最终往 classpath 里放哪些物理文件。
+- 常见组合是：Maven/BOM 管好 jar 版本，IoC 容器管好对象装配，两者互不替代。
 
 GroupId
 
@@ -608,6 +844,50 @@ Spring 中的强制性日志依赖性是 Jakarta Commons Logging API（JCL）。
 The nice thing about commons-logging is that you don’t need anything else to make your application work. It has a runtime discovery algorithm that looks for other logging frameworks in well known places on the classpath and uses one that it thinks is appropriate (or you can tell it which one if you need to). If nothing else is available you get pretty nice looking logs just from the JDK (java.util.logging or JUL for short). You should find that your Spring application works and logs happily to the console out of the box in most situations, and that’s important.
 
 关于 commons-logging 的好处是，你不需要任何其他东西就能让你的应用程序工作。它有一个运行时发现算法，该算法在众所周知的 classpath 路径下寻找其他日志框架，并使用它认为是最合适的（或者你可以告诉它，如果你需要）。如果没有其他可用的，你可以从 JDK （java.util.loggin 或简称 JUL）获得漂亮的日志查看。你应该会发现，你的 Spring 应用程序在大多数情况下可以很好地工作和记录到控制台，这很重要。
+
+### 日志门面与实现的选择路径
+
+```mermaid
+flowchart TD
+    A[Spring 内部代码<br/>只依赖 JCL 日志 API] --> B[commons-logging<br/>JCL 门面]
+    B --> C{classpath 上有什么?}
+    C -->|有 Log4j 1.2 / 2.x| D[桥接到 Log4j]
+    C -->|有 SLF4J + 绑定| E[桥接到 SLF4J]
+    C -->|有 Logback| F[桥接到 Logback]
+    C -->|什么都没有| G[退回 java.util.logging]
+    D --> H[统一日志配置<br/>一个 log4j.properties / logback.xml]
+    E --> H
+    F --> H
+    G --> H
+```
+
+图解说明：
+
+- Spring 只对 **JCL（Jakarta Commons Logging）** 有强制依赖，它本身不绑定任何具体实现——所以换日志框架不需要改 Spring 代码。
+- 运行时由 JCL 的**发现算法**看 classpath 上有什么就用什么，实在没有就退回 JDK 自带的 JUL。
+- 这就是「日志是唯一强制外部依赖」却不会绑死你的原因：门面（API）与实现分离。
+
+### 统一日志的常见坑
+
+```text
+混乱来源：应用里的每个第三方库都选了自己的日志门面
+  Spring → JCL        Hibernate → JBoss Logging
+  MyBatis → SLF4J     commons-* → JCL
+  Netty → JUL
+
+统一办法：引入桥接包（jcl-over-slf4j / jul-to-slf4j / log4j-over-slf4j）
+  全部日志 → SLF4J 门面 → 单一实现（Logback / Log4j2）
+
+  好处：一个配置文件管全应用，级别、格式、输出位置统一
+  坑：桥接包不能和原实现同时在 classpath（会互相抢类，抛
+      ClassCastException / NoSuchMethodError）
+```
+
+图解说明：
+
+- 桥接包的作用是「把 A 门面的调用转成 B 门面的调用」，最终只留一个实现负责输出。
+- 典型事故是把 `commons-logging` 和 `jcl-over-slf4j` 同时引进来，导致类加载到错误的实现，运行时抛异常。
+- 排查手段：看依赖树里有没有多个日志实现共存（`mvn dependency:tree | grep -i log`）。
 
 Using Log4j 1.2 or 2.x
 

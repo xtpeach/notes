@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # IntelliJ IDEA<简介>
 
+> **一句话**：IDEA 的核心竞争力是基于索引的全局代码理解，把补全、跳转、重构、调试、构建与版本控制整合进同一个窗口；所有操作都能用双击 `Shift` 搜到。
+
 IntelliJ IDEA<简介>
 
 IDEA全称IntelliJ IDEA
@@ -16,6 +18,32 @@ IDEA全称IntelliJ IDEA
 是java语言开发的集成环境，IntelliJ在业界被公认为最好的java开发工具之一，尤其在智能代码助手，代码自动提示、重构、J2EE支持、Ant、JUnit、CSV整合、代码审查、创新的GUI设计等方面的功能可以说是超常的。IDEA是JetBrains公司的产品，这家公司总部位于捷克共和国的首都布拉格，开发人员以严谨著称的东欧程序员为主。
 
 需要拆开两个概念：
+
+IntelliJ Platform 与 JetBrains 全家桶的关系：
+
+```mermaid
+flowchart TD
+    P["IntelliJ Platform<br/>可扩展 IDE 平台<br/>索引 / 补全 / 重构 / 调试 / VCS / 插件体系"]
+    P --> IDEA["IntelliJ IDEA<br/>Java / Kotlin / 企业级"]
+    P --> AS["Android Studio"]
+    P --> PY["PyCharm"]
+    P --> WS["WebStorm"]
+    P --> GO["GoLand"]
+    P --> CL["CLion"]
+    P --> RD["Rider"]
+    IDEA --> CE["Community 社区版<br/>免费开源 Apache 2.0"]
+    IDEA --> UE["Ultimate 旗舰版<br/>商业授权"]
+    P -.共享.-> S["一致的快捷键体系<br/>一致的索引与调试框架<br/>一致的插件市场"]
+```
+
+图解说明：
+
+- IDEA 只是 IntelliJ Platform 上的一个产品，平台层共享索引、调试、版本控制与插件机制。
+- 因此**学会一个基本等于学会一串**：从 IDEA 迁到 PyCharm/WebStorm 时，快捷键与操作心智几乎不用重学。
+- Community 与 Ultimate 的差别不是「功能强弱」而是「支持的技术栈」：框架支持、数据库工具、Profiler、应用服务器部署集中在 Ultimate。
+- 插件体系也是平台级的，所以「某个插件在哪个 IDE 可用」取决于该插件依赖的平台能力。
+
+
 
 - **IntelliJ IDEA**：JetBrains 出品的 Java 集成开发环境，是一款具体产品；
 - **IntelliJ Platform**：IDEA 背后的可扩展平台，Android Studio、PyCharm、WebStorm、GoLand、CLion 等产品都是在它之上构建的。因此 IDEA 的插件体系、快捷键、索引机制、调试框架在 JetBrains 全家桶里高度一致，学会一个基本等于学会一串。
@@ -47,6 +75,30 @@ IDEA 的 IDE 属性体现在它自带：
 - **终端与数据库**：内置 Terminal、Database 工具窗口（Ultimate）；
 - **插件生态**：通过插件市场扩展语言与框架支持。
 
+两种工作方式的差别，本质是「工具之间要不要人来做胶水」：
+
+```text
+  「编辑器 + 命令行」方式                     「IDE」方式
+  ┌────────┐  ┌────────┐  ┌────────┐      ┌──────────────────────────────┐
+  │ 编辑器 │  │ javac  │  │ 调试器 │      │        IDEA 一个窗口          │
+  │ 写代码 │  │ 编译   │  │ gdb    │      │  写代码 → 编译 → 运行 → 调试  │
+  └────────┘  └────────┘  └────────┘      │  → 跑测试 → Git 提交          │
+      │           │           │           │  → 数据库查询 → 终端命令      │
+      ▼           ▼           ▼           └──────────────────────────────┘
+   手动切窗口  手动敲命令  手动对路径              │
+   报错要自己翻日志                              ▼
+                                          统一索引 + 统一上下文
+   优势：轻、启动快、内存小                优势：跨文件理解、跳转与重构安全
+   劣势：跨文件理解靠人脑                  劣势：吃内存、启动慢、首次要建索引
+```
+
+图解说明：
+
+- 「编辑器 + 命令行」把工具拼接的工作交给人，IDE 把这层胶水做掉了，代价是资源占用。
+- IDE 的核心增益来自**索引**：只有把全工程符号关系建好，`Ctrl+B` 跳转与 `Shift+F6` 重命名才安全。
+- 轻量编辑器适合「临时看代码」与「脚本类工作」，IDE 适合「长期维护一个大型工程」。
+- 这不是替代关系：多数人两者都用，同一份代码在 IDEA 里写、在终端里跑构建脚本。
+
 ## 四、两个发行版本：Community 与 Ultimate
 
 这是新手最常问的问题。IDEA 提供两个版本（以具体版本的官方对比表为准）：
@@ -70,6 +122,32 @@ IDEA 的 IDE 属性体现在它自带：
 - 个人学习、算法练习、纯 Java SE / Kotlin / Gradle 项目 → **Community 足够**；
 - 企业级 Java EE、Spring 全家桶、微服务、需要数据库工具和性能分析 → **Ultimate**；
 - 在校学生可凭教育邮箱申请 JetBrains 教育授权（All Products Pack），合法使用 Ultimate。
+
+选版本时可以按「项目用到什么能力」来倒推：
+
+```mermaid
+flowchart TD
+    A[要装 IDEA] --> B{项目技术栈?}
+    B -->|纯 Java SE / Kotlin / 算法练习| C[Community 足够]
+    B -->|Maven / Gradle + Git + JUnit| C
+    B -->|Spring / Java EE / Jakarta EE / JPA| D[Ultimate]
+    B -->|需要内置数据库工具与 SQL| D
+    B -->|需要 Profiler / 性能分析| D
+    B -->|要在 IDE 里部署 Tomcat / JBoss| D
+    B -->|前端 JS/TS + 框架深度支持| D
+    C --> C1["免费开源 Apache 2.0<br/>无框架与数据库能力"]
+    D --> D1["商业订阅；学生/教师/开源项目<br/>可申请免费授权"]
+    C1 --> E{以后要用 Spring?}
+    E -->|是| E1["升级到 Ultimate<br/>（别指望插件补齐框架支持）"]
+    E -->|否| E2[继续用 Community]
+```
+
+图解说明：
+
+- 判断标准是**能力**而不是价格：只要碰 Spring、数据库工具、Profiler 或应用服务器部署，就该用 Ultimate。
+- Community 的框架缺口靠插件基本补不上（多数相关插件本身也要求 Ultimate），不要在这上面浪费时间。
+- 在校学生可凭教育邮箱申请 All Products Pack，合法使用 Ultimate。
+- 版本差异随时间变化，**以具体版本的官方对比表为准**。
 
 ## 五、界面与核心概念
 
@@ -95,6 +173,44 @@ my-project/               # Project（工程根目录）
 - `.idea/` 与 `*.iml` 属于 IDE 元数据，团队协作时一般**提交** `.idea/` 中的部分配置（如代码风格、运行配置）而忽略 `workspace.xml`（个人级状态），常用 `.gitignore` 处理；具体取舍以团队约定为准；
 - **SDK 与语言级别**在 `Project Structure → Project` 中设置；模块可在 `Modules` 中单独设置 JDK 与编译级别。
 
+把工程结构、构建工具映射与版本库策略叠在一起看：
+
+```text
+  my-project/                     ← Project（一个窗口一个 Project）
+  ├── .idea/                      ← IDE 元数据（XML）
+  │   ├── modules.xml               模块清单
+  │   ├── misc.xml                  SDK 与语言级别
+  │   ├── codeStyles/               代码风格（团队共享，常提交）
+  │   ├── runConfigurations/        运行配置（团队共享，常提交）
+  │   └── workspace.xml             个人状态（local history、窗口布局）→ 一般忽略
+  ├── my-module.iml                ← 模块元数据（常被忽略）
+  ├── pom.xml                      ← 构建工具是唯一事实来源
+  └── my-module/                   ← Module（对应 Maven 子工程）
+      ├── pom.xml
+      └── src/
+          ├── main/java/             源码根（Source Root）
+          ├── main/resources/        资源根（Resource Root）
+          ├── test/java/             测试源码根（Test Source Root）
+          └── test/resources/
+
+  三层概念的对应关系：
+     IDEA 概念        构建工具概念            作用
+     ─────────────────────────────────────────────────────
+     Project     ↔   工程根目录 / 聚合 POM    一个窗口
+     Module      ↔   Maven module / Gradle subproject  编译与依赖单元
+     SDK         ↔   JDK                     编译与运行用的工具包
+     Language Level ↔ maven-compiler release  允许的语法级别
+
+  索引范围：只索引 Source Root；target/ build/ node_modules 应标记 Excluded
+```
+
+图解说明：
+
+- `Project` 是窗口单位，`Module` 是编译与依赖单位；一个 Project 可以包含多个 Module。
+- 对 Maven/Gradle 项目，IDEA 尽量「跟随构建工具」：模块结构、依赖、输出目录都从构建文件推导，不要手工往 Libraries 里塞 jar。
+- `.idea/` 里的文件要区别对待：代码风格与运行配置适合团队共享提交，`workspace.xml` 与 `*.iml` 属于个人状态，一般加进 `.gitignore`。
+- 只有 Source Root 会被索引，把 `target/`、`build/` 标记为 Excluded 能明显缩短索引时间。
+
 ### 2. 关键工具窗口
 
 | 窗口 | 作用 |
@@ -107,6 +223,40 @@ my-project/               # Project（工程根目录）
 | Maven / Gradle | 构建工具面板 |
 | Database（Ultimate） | 数据库连接与 SQL 执行 |
 
+界面布局与「焦点在哪」决定了操作效率：
+
+```text
+ ┌──────────────────────────────────────────────────────────────────────┐
+ │ 菜单栏  File  Edit  View  Navigate  Code  Refactor  Build  Run  VCS   │
+ ├──────────────┬───────────────────────────────────────┬───────────────┤
+ │ Project      │                                       │ Maven/Gradle  │
+ │ (Alt+1)      │            编辑器区域                  │ Database      │
+ │              │                                       │ Structure     │
+ │  my-project  │   1  public class Demo {              │  (Alt+7)      │
+ │   ├─ src     │   2      public static void main(     │               │
+ │   │  └─ main │   3          String[] args) {         │               │
+ │   └─ pom.xml │   4          // 光标在这里             │               │
+ │              │   5      }                            │               │
+ │              │   6  }                                │               │
+ ├──────────────┴───────────────────────────────────────┴───────────────┤
+ │ Run / Debug 输出   |   Terminal   |   Version Control (Alt+9)         │
+ │ [INFO] BUILD SUCCESS                                                  │
+ └──────────────────────────────────────────────────────────────────────┘
+   状态栏：右下角显示 Indexing / Scanning 进度
+
+ 焦点流转（靠 Esc 收口）：
+     工具窗口 / 弹窗 ──Esc──► 回到编辑器（不关窗口）
+     工具窗口 / 弹窗 ──Shift+Esc──► 回到编辑器（顺手关掉窗口）
+     双击 Shift ──► Search Everywhere（任何时候都能用它找动作）
+```
+
+图解说明：
+
+- 工具窗口围绕编辑器排布：左侧是工程树，右侧是构建与结构，底部是运行/终端/版本控制。
+- `Esc` 与 `Shift+Esc` 是保持界面干净的利器：前者只把焦点拉回编辑器，后者还会关掉工具窗口。
+- 右下角状态栏的 Indexing / Scanning 进度是判断「卡顿是索引还是真有性能问题」的第一依据。
+- 窗口布局属于个人状态（存在 `workspace.xml`），所以团队协作时通常把它排除在版本库之外。
+
 ### 3. 核心机制：索引
 
 IDEA 首次打开项目会做 **Indexing**（索引）。索引是它「快」的根本原因：类名、方法名、符号引用都被建好索引，所以 `Ctrl+N`、`Ctrl+Shift+Alt+N`、`Ctrl+B` 才能做到毫秒级跳转。
@@ -114,6 +264,32 @@ IDEA 首次打开项目会做 **Indexing**（索引）。索引是它「快」�
 - 索引期间 CPU 占用高是正常现象，**不要强制关闭**；
 - 可以在 `Settings → Directories` 把构建产物目录（`target/`、`build/`）标记为 `Excluded`，减少索引量；
 - 索引损坏时可执行 `File → Invalidate Caches / Restart` 重建。
+
+索引是「快」的来源，也是「卡」的来源：
+
+```mermaid
+flowchart TD
+    A[打开或导入项目] --> B[扫描目录结构<br/>识别 Source Root / Excluded]
+    B --> C[解析构建文件<br/>pom.xml / build.gradle]
+    C --> D[拉取依赖到本地仓库<br/>写入工程类路径]
+    D --> E[建立符号索引<br/>类 / 方法 / 字段 / 引用关系]
+    E --> F{索引完成?}
+    F -->|否| F1["右下角 Indexing 中<br/>CPU 高属正常，不要强关"]
+    F -->|是| G["毫秒级跳转可用<br/>Ctrl+N / Ctrl+B / Ctrl+Shift+Alt+N"]
+    F1 --> F
+    G --> H{索引损坏或行为异常?}
+    H -->|是| H1["File → Invalidate Caches / Restart<br/>重建索引"]
+    H -->|否| I[日常增删改<br/>增量更新索引]
+    B -.优化.-> J["把 target/ build/ node_modules<br/>标记 Excluded，减少索引量"]
+    J --> E
+```
+
+图解说明：
+
+- 索引是**一次性重投入、长期受益**的机制：建得慢，但建好之后所有跳转与补全都是毫秒级。
+- 索引期间 CPU 高是正常现象，强制关闭往往会导致索引损坏，反而更慢。
+- 最有效的优化不是加内存，而是**减少索引范围**：排除构建产物与依赖目录。
+- 索引异常（跳转错乱、补全消失）时的标准动作是 `Invalidate Caches / Restart`，而不是重装 IDE。
 
 ## 六、常用工作流
 

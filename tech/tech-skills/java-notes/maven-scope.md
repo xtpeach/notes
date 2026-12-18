@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Maven<scope>
 
+> **一句话**：scope 就是一张「准入表」——它决定一个 jar 在编译、测试、运行三套 classpath 里分别看不看得见、打不打包、传不传递给下游。
+
 Maven 的依赖范围就是用来控制与编译、测试、运行三种 Classpath 的关系。
 
 *一般来说不会去配置依赖范围，使用默认依赖范围，除非你有特殊的需要。
@@ -30,6 +32,52 @@ Maven 项目中的所有依赖都需要在 pom.xml 中进行配置
 | 运行 classpath | `mvn package` 后的产物运行时 / `java -jar`、`java -cp` 执行时 | 运行时真正需要的类 |
 
 scope 就是这张"准入表"：控制某个 jar 在这三套 classpath 中分别是否出现。
+
+```mermaid
+flowchart TD
+    P["pom.xml 里的一个 dependency"] --> S{"scope 是什么?"}
+    S -->|compile 默认| C["进 编译 classpath"]
+    S -->|provided| PV["进 编译 classpath<br/>运行时交给容器"]
+    S -->|test| T["只进 测试 classpath"]
+    S -->|runtime| R["只进 运行 classpath"]
+    S -->|system| SY["进 编译 classpath<br/>路径写死在 systemPath"]
+    C --> C2["测试 classpath ✔ / 运行 classpath ✔ / 打包 ✔ / 传递 ✔"]
+    PV --> PV2["测试 ✔ / 运行 ✘ / 不打包 / 不传递"]
+    T --> T2["编译 ✘ / 测试 ✔ / 不打包 / 不传递"]
+    R --> R2["编译 ✘ / 测试 ✔ / 运行 ✔ / 打包 ✔ / 传递 ✔"]
+    SY --> SY2["测试 ✔ / 运行 ✘ / 不打包 / 不传递"]
+    C2 --> OUT["最终产物（jar / war / fat jar）"]
+    R2 --> OUT
+```
+
+图解说明：
+
+- 三套 classpath 是**嵌套关系**：测试 classpath ⊇ 编译 classpath；运行 classpath 与编译 classpath 并不重合（runtime 只在运行时出现）。
+- 唯一「全都要」的是 compile，唯一「只要运行时」的是 runtime，唯一「只要测试」的是 test。
+- provided 与 system 行为类似（编译期可见、不打包、不传递），差别只在 system 必须写死本地绝对路径。
+
+```text
+三套 classpath 的包含关系（示意）
+
+  测试 classpath
+    |- 编译 classpath
+    |    |- compile 依赖
+    |    |- provided 依赖
+    |    `- system 依赖
+    |- test 依赖（只在 src/test/java 下可见）
+    `- runtime 依赖（编译期不可见，但测试运行时需要）
+
+  运行 classpath = compile 依赖 + runtime 依赖
+                  （provided / system / test 全部缺席）
+
+  -> 所以「本地 java -jar 能跑」和「放进容器能跑」看到的是不同的 classpath
+```
+
+图解说明：
+
+- 主代码 `import` 不到某个类，第一反应就应该是「它是不是 test 或 runtime scope」。
+- provided 依赖在运行 classpath 里**不存在**，所以本地 `java -jar` 直接跑必然缺类，必须由容器提供。
+- 打包插件（war / Spring Boot repackage）决定运行 classpath 最终落到哪里，scope 只管「算不算数」。
 
 ## 二、五种依赖范围
 
@@ -180,6 +228,27 @@ mvn install:install-file \
 
 注：表中"是否传递"描述的是**依赖传递（transitivity）**行为。下游项目依赖你时，只有 compile 与 runtime 范围的依赖会被带过去；provided、test、system 都会被截断。
 
+```text
+scope 可见性矩阵（Y = 可见 / N = 不可见）
+
+  scope      compile  test  runtime  package  transit   典型依赖
+  -------------------------------------------------------------------
+  compile      Y       Y      Y        Y        Y      commons-lang3 / Jackson
+  provided     Y       Y      N        N        N      servlet-api / lombok
+  test         N       Y      N        N        N      JUnit / Mockito
+  runtime      N       Y      Y        Y        Y      JDBC 驱动 / SLF4J 绑定
+  system       Y       Y      N        N        N      tools.jar（不推荐）
+
+  记忆法：只有 compile 全绿；provided 少了「运行/打包/传递」；
+          test 少了「编译/运行/打包/传递」；runtime 少了「编译」。
+```
+
+图解说明：
+
+- 矩阵里「编译」一列最容易踩坑：test 与 runtime 在主代码里都是**不可见**的，`import` 会直接编译失败。
+- 「打包」一列还要叠加打包方式的差异（普通 jar / war / Spring Boot fat jar），不是绝对结论。
+- 「传递」一列决定了你的项目会不会把依赖污染给下游，provided / test / system 都会在边界处被截断。
+
 ## 四、依赖传递中的 scope 映射
 
 实际项目里的依赖往往是"传递依赖"，最终生效的 scope 由**依赖路径上的 scope 共同决定**。Maven 的规则可以概括为：
@@ -195,6 +264,22 @@ mvn install:install-file \
 | test | test | test | 忽略 | 忽略 |
 
 用一句话记：**传递依赖不会比直接依赖的 scope 更"强"**；provided 和 test 不传递。
+
+```mermaid
+flowchart LR
+    A["项目 A"] -->|直接依赖<br/>scope = X| B["项目 B"]
+    B -->|传递依赖<br/>scope = Y| C["项目 C"]
+    X1["X = compile"] --> M1["Y=compile → compile<br/>Y=runtime → runtime<br/>Y=provided/test → 忽略"]
+    X2["X = provided"] --> M2["Y=compile/runtime → provided<br/>Y=provided/test → 忽略"]
+    X3["X = runtime"] --> M3["Y=compile/runtime → runtime<br/>Y=provided/test → 忽略"]
+    X4["X = test"] --> M4["Y=compile/runtime → test<br/>Y=provided/test → 忽略"]
+```
+
+图解说明：
+
+- 映射规则的本质是**取两者中更弱的那个**：直接依赖的 scope 是天花板，传递依赖不会突破它。
+- provided / test 之所以被忽略，是因为它们在 B 里本来就「不打算随产物走」，自然也不该泄漏给 A。
+- 实践中「A 缺类」的问题，十有八九是 B 把某个依赖声明成了 provided 或 optional，导致传递被截断。
 
 ### 示例
 
@@ -337,6 +422,30 @@ scope 的"是否打包"这一列，实际效果还取决于**打包方式**：
 | `war` | 进 `WEB-INF/lib` | 进 `WEB-INF/lib` | 不进（由容器提供） | 不进 |
 | Spring Boot 可执行 jar（`spring-boot-maven-plugin` repackage） | 进 `BOOT-INF/lib` | 进 `BOOT-INF/lib` | 通常**会**进（内嵌容器需要） | 不进 |
 
+```text
+scope × 打包方式 → 依赖最终落在哪
+
+  普通 jar（maven-jar-plugin）
+    产物只含自己的 class；依赖靠 MANIFEST Class-Path 或 java -cp
+    compile / runtime → 外部引用     provided / test → 完全没有
+
+  war（maven-war-plugin）
+    ├─ WEB-INF/classes   自己的 class
+    ├─ WEB-INF/lib       compile + runtime 依赖 ✔
+    └─ （无）             provided / test ✘，由容器提供
+
+  Spring Boot fat jar（spring-boot-maven-plugin repackage）
+    ├─ BOOT-INF/classes  自己的 class
+    ├─ BOOT-INF/lib      compile + runtime + 通常含 provided ✔
+    └─ （无）             test ✘
+```
+
+图解说明：
+
+- 同一个 `provided` 依赖在 war 里不打包、在 Spring Boot fat jar 里却打包，是因为内嵌容器需要一个真实存在的 servlet-api。
+- 这解释了「本地能跑、部署到容器就冲突」和「容器能跑、本地 `java -jar` 缺类」这两类相反的现象。
+- 判断依据永远是「打开产物看目录」，而不是只看 scope。
+
 关键差异：
 
 - **普通 jar 本身不包含依赖**。`mvn package` 出来的 `demo-1.0.jar` 只有一个薄薄的 jar，依赖要么靠 `maven-assembly-plugin` / `maven-shade-plugin` 打成 fat jar，要么在 `MANIFEST.MF` 里写 `Class-Path`，要么运行时用 `java -cp` 显式指定。
@@ -416,6 +525,28 @@ mvn dependency:tree -Dverbose | grep cglib
 结论：`provided` 和 `optional=true` 都会阻断传递。A 需要显式声明对 `cglib` 的依赖。
 
 ## 十、常见框架中的 scope 惯例
+
+```mermaid
+flowchart TD
+    A["现象：编译报 package does not exist"] --> B["mvn dependency:tree -Dincludes=该坐标"]
+    B --> C{"树里出现这个依赖了吗?"}
+    C -->|没有| D["根本不是 scope 问题<br/>查依赖是否声明 / 是否被 exclusions 排除"]
+    C -->|有| E{"冒号后的 scope 是什么?"}
+    E -->|test| F["主代码不可见<br/>把测试工具类挪出 src/test 或改 scope"]
+    E -->|runtime| G["编译期不可见<br/>只面向接口编程时正确；<br/>若 import 了实现类则改 compile"]
+    E -->|provided| H["编译期可见，运行期由容器提供<br/>本地 java -jar 会缺类"]
+    E -->|compile| I["scope 正常<br/>查版本冲突 / 本地仓库缓存"]
+    A2["现象：运行期 ClassNotFoundException"] --> B2["mvn dependency:tree + 解压产物检查"]
+    B2 --> C2{"依赖在树里是 provided / optional 吗?"}
+    C2 -->|是| D2["被截断或未打包<br/>改 scope / 显式声明 / 用内嵌容器"]
+    C2 -->|否| E2["查打包方式是否把依赖打进去了"]
+```
+
+图解说明：
+
+- 「编译找不到类」与「运行找不到类」是两类问题：前者看 scope 的编译列，后者看打包方式与运行列。
+- `mvn dependency:tree` 里冒号后面那一段就是生效 scope，是排查的第一手证据。
+- 依赖「不在树里」往往比「scope 写错」更常见——被 `exclusions` 排除、被 `dependencyManagement` 只声明未引入，都会造成这种假象。
 
 | 依赖 | 惯用 scope | 原因 |
 | --- | --- | --- |

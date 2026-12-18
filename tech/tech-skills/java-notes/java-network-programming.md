@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Java<网络编程>
 
+> **一句话**：`java.net` 提供 TCP/UDP 两套通信原语，BIO/NIO/AIO 则是「谁来等 IO 完成」的四种组合；无论用哪种，消息边界、超时、资源释放、字符编码、并发上限这五件事都必须自己兜住。
+
 ## 一、背景与基本概念
 
 **网络编程是指编写运行在多个设备（计算机）的程序，这些设备都通过网络连接起来。**
@@ -57,6 +59,29 @@ source: OneNote 本地全文索引导出
 | 同步 | BIO（Java 传统 Socket） | NIO（Selector 多路复用） |
 | 异步 | — | AIO（AsynchronousChannel） |
 
+两组概念组合成四种模型，其中「同步 + 阻塞」「同步 + 非阻塞」「异步」三条线是 Java 里真实存在的：
+
+```mermaid
+flowchart LR
+    subgraph S["同步（应用自己等 IO 就绪）"]
+        direction TB
+        S1["阻塞 BIO<br/>read 一直不返回<br/>线程被挂起"]
+        S2["非阻塞 NIO<br/>read 立即返回 0<br/>Selector 轮询就绪事件"]
+    end
+    subgraph A["异步（内核做完再通知应用）"]
+        A1["AIO<br/>read 立即返回<br/>完成后回调 CompletionHandler"]
+    end
+    S1 --> R1["线程数 ≈ 连接数<br/>并发上限低"]
+    S2 --> R2["一个线程管上千连接<br/>编程复杂"]
+    A1 --> R3["线程数与连接数解耦<br/>Linux 上仍由 epoll 模拟"]
+```
+
+图解说明：
+
+- 判断一个模型看两个问题：**数据没就绪时调用返不返回**（阻塞 / 非阻塞），**IO 完成由谁来确认**（同步 / 异步）。
+- 「异步 + 阻塞」在 Java 网络编程里没有对应实现（异步必然非阻塞），所以表格里那一格是空的。
+- BIO 的成本是「线程数随连接数线性增长」，NIO 的成本是「要自己写状态机与粘包处理」，AIO 的成本是「平台实现不成熟」。
+
 ---
 
 ## 二、Socket 编程
@@ -80,6 +105,58 @@ source: OneNote 本地全文索引导出
 连接建立后，通过使用 I/O 流在进行通信，每一个 socket 都有一个输出流和一个输入流，客户端的输出流连接到服务器端的输入流，而客户端的输入流连接到服务器端的输出流。
 
 TCP 是一个全双向的通信协议，因此数据可以通过两个数据流在同一时间发送。以下是一些类提供的一套完整的有用的方法来实现 socket。
+
+整个过程用时序图表示：
+
+```mermaid
+sequenceDiagram
+    participant C as 客户端 GreetingClient
+    participant K as 内核（协议栈）
+    participant S as 服务端 GreetingServer
+    Note over S: new ServerSocket(6066)<br/>绑定端口 + listen
+    S->>S: accept() 阻塞等待
+    C->>K: new Socket(host, 6066)<br/>发起 connect
+    K->>S: 三次握手完成，放入已完成连接队列
+    S->>S: accept() 返回<br/>得到对端 Socket
+    Note over C,S: 连接建立，双工通道打开
+    C->>S: out.writeUTF("Hello from ...")<br/>客户端输出流 → 服务端输入流
+    S->>S: in.readUTF() 读到请求
+    S->>C: out.writeUTF("谢谢连接我 ...")<br/>服务端输出流 → 客户端输入流
+    C->>C: in.readUTF() 读到响应
+    C->>C: close()
+    C->>S: FIN（四次挥手）
+    S->>S: read 返回 -1 / null，break 退出循环
+```
+
+图解说明：
+
+- 服务端的 `accept()` 与客户端的 `new Socket(...)` 是同一件事的两端：握手由内核完成，`accept()` 只是从**已完成连接队列**里取一个出来。
+- 客户端构造 `Socket` 的那一刻就已经在建连了，所以它必须放在 `try` 里并捕获 `IOException`（连不上直接抛）。
+- 顺序上「先写后读」是对称的：一方写出的字节进入另一方的输入流，谁先 `read` 谁先阻塞。
+
+两条流的方向关系（最容易搞反的地方）：
+
+```text
+        客户端进程                          服务端进程
+  +--------------------+              +--------------------+
+  | Socket client      |              | Socket server      |
+  |                    |              | (accept() 的返回值) |
+  |  getOutputStream() |=============>| getInputStream()   |
+  |   写：out.write    |  字节流 →    |   读：in.read      |
+  |                    |              |                    |
+  |  getInputStream()  |<=============| getOutputStream()  |
+  |   读：in.read      |  ← 字节流    |   写：out.write    |
+  +--------------------+              +--------------------+
+
+  记忆：输出流对输出流不相干，只有「我的输出流 ↔ 你的输入流」这一种配对。
+  两条通道彼此独立，可以同时收发（全双工），互不影响。
+```
+
+图解说明：
+
+- 图里两条横线是**两条独立的通道**，不是一条来回的线；TCP 的全双工指的就是这个。
+- 常见错误是「服务端拿自己的输入流去 write」——输入流只有 `read`，要写必须拿 `getOutputStream()`。
+- 因为是全双工，读写可以放在两个线程里同时进行；但同一个流被两个线程同时写会破坏数据，必须自己加锁或用队列。
 
 ### 2.2 ServerSocket 类的方法
 
@@ -301,6 +378,36 @@ Hello from /127.0.0.1:54567
 
 ## 三、BIO / NIO / AIO 三种 IO 模型
 
+三种模型的本质差别在于「线程与连接怎么配对」：
+
+```mermaid
+flowchart TD
+    subgraph BIO["BIO：一连接一线程"]
+        direction LR
+        B0["accept()"] --> B1["线程 1 ← 连接 1"]
+        B0 --> B2["线程 2 ← 连接 2"]
+        B0 --> B3["线程 N ← 连接 N"]
+        B1 -.读阻塞.-> B4["线程被挂起<br/>无数据时也占着"]
+    end
+    subgraph NIO["NIO：一个线程管所有连接"]
+        direction LR
+        N0["accept()"] --> N1["Selector<br/>注册所有 Channel"]
+        N1 --> N2["select() 阻塞<br/>有事件才返回"]
+        N2 --> N3["只对就绪的连接<br/>开线程处理"]
+    end
+    subgraph AIO["AIO：回调驱动"]
+        direction LR
+        A0["read(buf, handler)"] --> A1["立即返回<br/>线程去做别的事"]
+        A1 --> A2["OS 完成后<br/>回调 completed()"]
+    end
+```
+
+图解说明：
+
+- BIO 的代价藏在「无数据时线程也占着」这一格：连接数一多，线程栈内存与上下文切换成本同步爆炸。
+- NIO 的关键动作是 `select()`——线程平时阻塞在「有没有事件」上，而不是阻塞在「这条连接有没有数据」上。
+- AIO 把「谁去等」这件事交给内核，但 Linux 上仍是 epoll + 线程池模拟，所以生产环境几乎没有性能优势。
+
 ### 3.1 BIO 编程
 
 **Blocking IO：同步阻塞的编程方式**
@@ -324,6 +431,76 @@ NIO 的核心组件（`java.nio` 包）：
 - **Channel（通道）**：双向的读写通道，如 `SocketChannel`、`ServerSocketChannel`、`FileChannel`，对应 BIO 的流；
 - **Buffer（缓冲区）**：数据必须先读进 Buffer 再处理。核心是 `ByteBuffer` 的三个指针：`position`（当前位置）、`limit`（可读/写边界）、`capacity`（容量），配合 `flip()`（写转读）、`clear()`（重置）使用；
 - **Selector（选择器 / 多路复用器）**：把多个 Channel 注册进来，用 `select()` 阻塞等待「至少有一个 Channel 就绪」，把「一个连接一个线程」变成「一个线程管所有连接」。
+
+Buffer 的三个指针是 NIO 最容易搞错的地方（以 `ByteBuffer.allocate(10)` 为例）：
+
+```text
+【刚 allocate 完：写模式】
+ 0    1    2    3    4    5    6    7    8    9
+ +----+----+----+----+----+----+----+----+----+----+
+ |    |    |    |    |    |    |    |    |    |    |
+ +----+----+----+----+----+----+----+----+----+----+
+  ^                         ^                      ^
+ position=0              limit=10              capacity=10
+ 可写区域 = [position, limit)
+
+【put 了 4 个字节后：仍是写模式】
+ +----+----+----+----+----+----+----+----+----+----+
+ | A  | B  | C  | D  |    |    |    |    |    |    |
+ +----+----+----+----+----+----+----+----+----+----+
+                       ^                      ^
+                   position=4              limit=10
+   remaining() = limit - position = 6   ← 还能再写 6 字节
+
+【flip() 之后：切到读模式】
+ +----+----+----+----+----+----+----+----+----+----+
+ | A  | B  | C  | D  |    |    |    |    |    |    |
+ +----+----+----+----+----+----+----+----+----+----+
+  ^                   ^
+ position=0        limit=4                    capacity=10
+   remaining() = 4  ← 只能读到刚写入的那 4 字节，不会读到后面的垃圾
+
+【clear() 之后：回到写模式（数据不清空，只是指针复位）】
+ +----+----+----+----+----+----+----+----+----+----+
+ | A  | B  | C  | D  |    |    |    |    |    |    |   ← 旧数据仍在，只是被「遗忘」
+ +----+----+----+----+----+----+----+----+----+----+
+  ^                                        ^
+ position=0                            limit=10 = capacity
+   再次 put 会直接覆盖旧数据
+```
+
+图解说明：
+
+- `flip()` 只做一件事：`limit = position; position = 0`，把「写了多少」变成「能读多少」，它不移动任何数据。
+- 忘记 `flip()` 是 NIO 新手最高频的 bug：读的时候从 `position=4` 往后读，读到的是上一轮残留的垃圾数据。
+- `clear()` **不会清零缓冲区**，只是复位指针；真要擦除数据得用 `put((byte)0)` 或 `Arrays.fill`，敏感数据（密钥、口令）尤其要注意。
+- 配套还有 `compact()`（把没读完的挪到头部再转写模式）与 `rewind()`（只把 `position` 归零，用于重读）。
+
+Selector 的事件循环时序：
+
+```mermaid
+sequenceDiagram
+    participant T as 事件循环线程
+    participant S as Selector
+    participant C1 as Channel A（空闲）
+    participant C2 as Channel B（有数据）
+    Note over T: 所有 Channel 都是非阻塞模式
+    T->>S: register(ch, OP_READ / OP_ACCEPT)
+    T->>S: select() 阻塞
+    C1-->>S: 无事件
+    C2->>S: 数据到达 → OP_READ 就绪
+    S-->>T: 返回就绪 key 集合
+    T->>C2: ch.read(buf)
+    T->>T: buf.flip() → 处理业务
+    Note over T: 必须 it.remove()<br/>否则同一 key 下次又被处理
+    T->>S: 再次 select()
+```
+
+图解说明：
+
+- `select()` 阻塞的是「有没有任何连接就绪」，而不是「某一条连接有没有数据」——这是 NIO 省线程的全部秘密。
+- 事件循环里**必须调用 `it.remove()`**，因为 `selectedKeys()` 返回的是累积集合，不移除会重复处理同一个 key。
+- Channel 必须先 `configureBlocking(false)`，否则 register 会抛 `IllegalBlockingModeException`。
 
 ```java
 // NIO 服务端骨架（演示用，实际工程建议用 Netty）
@@ -396,6 +573,51 @@ channel.read(buf, 0, null, new CompletionHandler<Integer, Object>() {
 | 适用场景 | 连接数少且固定 | 连接数多、每个连接数据量小 | 理论上连接数多且读写大 |
 | 编程复杂度 | 低 | 高（需自行处理粘包、状态机） | 中 |
 | 代表框架 | 原生 Socket + 线程池 | Netty、Mina | — |
+
+同一次「读 100 字节」在三种模型下的调用形态：
+
+```text
+BIO（同步阻塞）
+  线程:  read() ──────────── 一直不返回 ────────────► 拿到 100 字节
+         [线程被挂起，CPU 让给别人，但线程本身还占着栈内存]
+
+NIO（同步非阻塞）
+  线程:  read() → 返回 0（没数据）
+         select() 阻塞等待事件 …… 某个连接就绪
+         read() → 返回 100
+         [线程平时只挂在 select() 上，一个线程能看管上千条连接]
+
+AIO（异步非阻塞）
+  线程:  read(buf, 0, null, handler) → 立即返回，线程继续干别的
+         ……
+         OS 读完后回调 handler.completed(100, null)
+         [线程从头到尾没有为这次 IO 等待过]
+```
+
+图解说明：
+
+- 三段代码的差别只在「**谁在等**」：BIO 的业务线程等，NIO 的事件线程等（等的是「就绪」而非「完成」），AIO 干脆不等。
+- NIO 的 `read()` 返回 0 是**正常现象**而不是错误，表示当前没有数据；因此每次读都要能处理「读到一部分」的情况。
+- 判定 `read()` 返回值是所有网络代码的基本功：`-1` 表示对端关闭（EOF），`0` 表示暂时没数据（NIO），`>0` 才是真正读到字节。
+
+选型决策：
+
+```mermaid
+flowchart TD
+    A[要写网络服务] --> B{连接数规模?}
+    B -->|几十个以内<br/>内部工具 / 教学| C[BIO + 有界线程池<br/>代码最直观]
+    B -->|成百上千<br/>长连接 / 网关| D[NIO<br/>建议直接用 Netty]
+    B -->|单机内部通信<br/>可接受 HTTP| E[用现成 RPC 框架<br/>不必自己写 Socket]
+    C --> F["注意: 有界队列 + 拒绝策略<br/>设 SO_TIMEOUT"]
+    D --> G["注意: 粘包拆包 / 心跳 / 背压<br/>这些 Netty 已处理好"]
+    E --> H["注意: 连接池与超时配置"]
+```
+
+图解说明：
+
+- 现实里「自己从零写 Socket」的场景极少，绝大多数情况是「选一个成熟框架并配好超时与池大小」。
+- BIO 并不可耻：连接数确定且很小时，它反而最不容易出并发 bug。
+- 真正决定稳定性的是**超时、队列上限、拒绝策略**这三个参数，而不是 BIO 还是 NIO。
 
 ---
 
@@ -615,6 +837,45 @@ exit
    - **定长消息**：每条消息固定长度，简单但浪费空间；
    - **分隔符**：用 `\n`、`\r\n` 等结尾，配合 `readLine`（上面的 BIO 示例就是这种）；
    - **长度前缀**：先写 4 字节长度再写内容，接收方先读长度再读够字节（工业界最常用，Netty 提供 `LengthFieldBasedFrameDecoder`）。
+
+   粘包与拆包到底长什么样，以及三种方案怎么切：
+
+   ```text
+   发送方连续 write 三次：  [msg1][msg2][msg3]
+
+   【粘包】接收方一次 read 拿到多帧
+     read() ──► [msg1][msg2][msg3]        一帧都不完整？其实是三帧粘一起
+
+   【拆包】接收方一次 read 只拿到半帧
+     read() ──► [msg1][ms      ]          半帧
+     read() ──► [g2][msg3     ]          另一半 + 下一帧
+
+   根本原因：TCP 只保证「字节按序到达」，不保证「write 与 read 一一对应」。
+
+   ─────────────── 三种定界方案 ───────────────
+
+   ① 定长消息（每帧固定 N 字节）
+      | AAAAAAAA | BBBBBBBB | CCCCCCCC |
+      接收方：满 N 字节就切一刀。
+      优点：实现最简单   缺点：短消息浪费空间，长消息塞不下
+
+   ② 分隔符（\n / \r\n / 自定义）
+      | hello\n | world\n | exit\n |
+      接收方：读到 \n 才算一帧（BufferedReader.readLine 就是干这个）。
+      优点：可读性好，文本协议友好   缺点：正文里出现分隔符必须转义
+
+   ③ 长度前缀（工业界主流）
+      | len=5 | hello | len=5 | world |
+      接收方：先读 4 字节拿长度 L，再阻塞读满 L 字节才算一帧。
+      优点：正文可含任意字节、无浪费   缺点：要处理「长度字段本身被拆开」的极端情况
+      Netty 对应：LengthFieldBasedFrameDecoder
+   ```
+
+   图解说明：
+
+   - 「粘包」和「拆包」是同一个问题的两面：**没有消息边界**，所以接收方只能自己定义边界。
+   - 无论哪种方案，接收方都必须能处理「一次 `read` 拿到半帧」——所以缓冲区里要保留**未消费完的残留数据**，这是最容易漏写的一步。
+   - UDP 不存在这个问题（数据报天然有边界），但代价是丢包与分片。
 
 2. **一定要设置超时。** 不设 `SO_TIMEOUT` 时 `read()` 永久阻塞，一个恶意或异常的对端就能占住线程不放（慢速攻击）。连接超时用 `socket.connect(addr, timeout)`，读超时用 `setSoTimeout`。
 

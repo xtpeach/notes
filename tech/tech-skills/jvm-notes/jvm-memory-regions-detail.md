@@ -9,6 +9,8 @@ source: OneNote 本地全文索引导出
 
 JVM虚拟机20：内存区域详解（Eden Space、Survivor Space、Old Gen、Code Cache和Perm Gen）
 
+> **一句话**：JVM 按「弱分代假说」把堆切成 Eden + 两个 Survivor + 老年代，让朝生夕死的对象在年轻代被复制算法廉价地清掉；堆外则是 Code Cache、方法区实现（Perm Gen → Metaspace）与两块线程栈。
+
 ## 一、背景与内存区域划分
 
 根据之前介绍的垃圾收集算法，主流商用虚拟机基本都采用**分代收集算法（Generational Collection）**进行垃圾回收。其核心依据是一个经验法则——**弱分代假说**：绝大多数对象都是朝生夕死的。据此，JVM 根据对象生命周期的不同将内存划分为几块，然后根据各块的特点采用最适当的收集算法：大批对象死去、少量对象存活的（年轻代），使用**复制算法**，复制成本低；对象存活率高、没有额外空间进行分配担保的（老年代），采用**标记-清除**算法或者**标记-整理**算法。
@@ -28,6 +30,36 @@ JVM虚拟机20：内存区域详解（Eden Space、Survivor Space、Old Gen、Co
 
 补充说明（与运行时数据区规范的关系）：JVM 规范中定义的「方法区」是一个逻辑概念，Perm Gen 是 HotSpot 对方法区的一种实现；JDK 1.8 起改为元空间（Metaspace），使用本地内存。此外，JDK 1.8+ 还有一块与 NIO 相关的直接内存（Direct Memory，受 `-XX:MaxDirectMemorySize` 限制），不属堆但同样受物理内存约束，排查内存问题时也要纳入视野。程序计数器（Program Counter Register）是唯一不会 OOM 的区域，也不参与 GC，本文不展开。
 
+```text
+JVM 内存区域的「堆 / 非堆」两分
+
+  ┌───────────────────────────── 堆 heap（-Xms ~ -Xmx）─────────────────────────────┐
+  │                                                                                  │
+  │  年轻代 Young（默认约 1/3 堆）                老年代 Old（默认约 2/3 堆）          │
+  │  ┌──────────────────┬─────────┬─────────┐    ┌───────────────────────────────┐  │
+  │  │  Eden（8/10）     │ From 1/10│ To 1/10│    │  熬过多轮 GC 的对象            │  │
+  │  │  新对象在此分配    │ 有存活   │ 始终空 │    │  大对象（PretenureSizeThreshold）│  │
+  │  │  TLAB 也在 Eden    │          │        │    │  晋升对象 / 担保对象           │  │
+  │  └──────────────────┴─────────┴─────────┘    └───────────────────────────────┘  │
+  │   → 复制算法，Minor GC，停顿短、频率高         → 标记-清除 / 标记-整理，Full GC    │
+  └──────────────────────────────────────────────────────────────────────────────────┘
+
+  ┌───────────────────────────── 非堆 non-heap（不受 -Xmx 约束）─────────────────────┐
+  │  Code Cache        JIT 编译后的机器码（-XX:ReservedCodeCacheSize）                │
+  │  Perm Gen / 元空间  方法区实现：类元数据、运行时常量池（JDK 8+ 迁到本地内存）       │
+  │  JVM Stack         每线程一个栈帧序列（-Xss）                                     │
+  │  Native Method Stack 本地方法栈（HotSpot 与 JVM Stack 合并）                      │
+  │  Direct Memory     NIO / Netty 堆外缓冲（-XX:MaxDirectMemorySize）                │
+  │  程序计数器          唯一不会 OOM 的区域，不参与 GC                                 │
+  └──────────────────────────────────────────────────────────────────────────────────┘
+```
+
+图解说明：
+
+- 堆是 GC 的主战场，按「对象寿命」分代；非堆各区各有独立参数，**`-Xmx` 一个都管不到**。
+- 年轻代用复制算法（存活少、复制便宜），老年代用标记-清除/整理（存活多、移动代价高）。
+- 排查内存问题时必须把非堆那几块一起纳入视野，否则会出现「堆很空但进程内存很高」的现象。
+
 ## 二、年轻代（Young Generation）
 
 ### 2.1 结构：一个 Eden + 两个 Survivor
@@ -46,6 +78,29 @@ HotSpot JVM 把年轻代分为了三部分：**1 个 Eden 区和 2 个 Survivor 
 4. Minor GC 会一直重复这样的过程，直到 To 区被填满后触发更大规模的回收/晋升——对象在 Survivor 中辗转的目的，就是用几次 GC 的时间窗口把「短命鬼」自然淘汰掉，只让真正长命的对象付出进入老年代的代价。
 
 注意两个边界情况：其一，如果某次 Minor GC 后存活对象太多，To 区装不下（或同年龄对象总大小超过 Survivor 一半，即「动态年龄判定」），对象会通过**担保机制**直接进入老年代，这也是复制算法需要老年代做「分配担保」的原因；其二，Minor GC 前老年代需要确认能装下可能晋升的对象，装不下会先触发 Full GC。
+
+```mermaid
+sequenceDiagram
+    participant E as Eden
+    participant F as Survivor From
+    participant T as Survivor To
+    participant O as 老年代
+    Note over E,T: GC 前：存活对象在 Eden + From，To 为空
+    E->>E: Eden 写满，触发 Minor GC（STW）
+    E->>T: ① Eden 存活对象复制到 To
+    F->>O: ② From 中年龄达阈值的对象晋升老年代
+    F->>T: ② 其余存活对象复制到 To，年龄 +1
+    Note over E,F: ③ Eden 与 From 整体清空
+    T->>F: ④ From ⇄ To 交换角色
+    Note over E,T: GC 后：To 重新为空，Eden 继续接收新对象
+    O-->>E: 若 To 装不下 → 存活对象直接晋升（分配担保）
+```
+
+图解说明：
+
+- 复制算法只搬**存活对象**，所以 Minor GC 的成本与存活量成正比、与垃圾量无关——这是年轻代 GC 快的原因。
+- 每一轮结束后**总有一个 Survivor 为空**，这是复制算法「需要一块空闲空间」的硬性要求。
+- 「To 装不下 → 直接晋升」这条路径是年轻代垃圾污染老年代的主通道，也是 Full GC 变频繁的常见起点。
 
 ### 2.3 有关年轻代的 JVM 参数
 
@@ -84,6 +139,31 @@ jstat -gc <pid> 1000   # 每秒打印各区容量与使用量、GC 次数与耗�
 
 heap 区即堆内存，**整个堆大小 = 年轻代大小 + 老年代大小**。堆内存的伸缩策略：默认堆初始大小为物理内存的 1/64（<1GB 物理内存时）；默认**空余堆内存小于 40% 时，JVM 就会增大堆直到 -Xmx 的最大限制**，可以通过 **MinHeapFreeRatio** 参数进行调整；默认**空余堆内存大于 70% 时，JVM 会减少堆直到 -Xms 的最小限制**，可以通过 **MaxHeapFreeRatio** 参数进行调整。生产上通常把 `-Xms` 与 `-Xmx` 设为相同，避免堆伸缩带来的额外开销与抖动。
 
+```mermaid
+flowchart TD
+    A["对象创建"] --> B{"大小超过 PretenureSizeThreshold ?"}
+    B -->|是| C["直接进入老年代"]
+    B -->|否| D["Eden / TLAB 分配"]
+    D --> E["Minor GC 后存活 → Survivor，年龄 +1"]
+    E --> F{"年龄 >= MaxTenuringThreshold ?"}
+    F -->|是| C
+    F -->|否| G{"To 区装得下 ?<br/>（动态年龄判定）"}
+    G -->|装不下| C
+    G -->|装得下| E
+    C --> H{"老年代空间不足 ?"}
+    H -->|是| I["触发 Full GC<br/>（老年代不足 / 担保失败 / System.gc() / 元空间不足）"]
+    H -->|否| J["正常运行"]
+    I --> K{"Full GC 后老年代使用率回落 ?"}
+    K -->|是| L["不是泄漏：堆太小或晋升太快"]
+    K -->|否| M["内存泄漏：堆 dump 追 GC Roots 引用链"]
+```
+
+图解说明：
+
+- 进入老年代只有**三条路**：大对象直入、年龄达标晋升、Survivor 装不下被担保晋升。
+- Full GC 的触发条件不止「老年代满」，还包括**担保失败、`System.gc()`、元空间不足**，排查时要逐一排除。
+- 「Full GC 后老年代是否回落」是区分「泄漏」与「容量不足」的唯一可靠标准。
+
 ```bash
 # 常用堆参数组合示例（JDK 8）
 java -Xms2g -Xmx2g \                # 堆初始=最大 2GB，避免伸缩
@@ -118,6 +198,34 @@ Code Cache 缓存区是**可能被充满**的，当 Code Cache 满时，后台�
 
 排查时可通过 `-XX:+PrintCodeCache`（JVM 退出时打印）或 `jcmd <pid> Compiler.codecache`、JFR 事件查看使用情况；大量动态生成类/代理（如 Groovy、反射密集框架、脚本引擎）的应用要适当调大。JDK 9 起还可启用 `-XX:+SegmentedCodeCache` 分段管理（非方法代码、分层编译各占一段），减少碎片与相互影响。
 
+```text
+字节码 → 本地机器码的三个去处（都落在 Code Cache）
+
+  字节码（.class 的 Code 属性）
+        │
+        ├─ 解释执行 ──► 模板解释器的机器码片段（不占 Code Cache 配额的主体）
+        │
+        ├─ 热点探测：方法调用计数器 + 回边计数器
+        │        │
+        │        ├─ 达到 C1 阈值 ──► C1 编译（快、优化少）
+        │        │                        │
+        │        │                        └─ 继续变热 ──► C2 编译（内联/逃逸分析/向量化）
+        │        │
+        │        └─ OSR：循环执行中途把解释栈帧换成编译栈帧
+        │
+        └─ 编译产物 ──► Code Cache（-XX:ReservedCodeCacheSize）
+                          ├─ C1 代码段
+                          ├─ C2 代码段
+                          └─ 非方法代码（stub / adapter）
+                          满 → "CodeCache is full" → 关闭 JIT → 退化为解释执行
+```
+
+图解说明：
+
+- Code Cache 里放的是**已经编译好的本地机器码**，调用时直接跳过去执行，不再经过解释器。
+- Code Cache 满不会抛堆 OOM，而是**关闭后续 JIT 编译**，应用退化为解释执行，表现为性能断崖式下降。
+- 因此 `requested ... bytes for Chunk::new` 这类报错要调 `ReservedCodeCacheSize`，调大 `-Xmx` 毫无作用。
+
 ## 五、Perm Gen（永久代）—— JDK 1.8 之后被元空间替代
 
 Perm Gen 全称是 **Permanent Generation space**，称之为永久代，其实指的就是**方法区**。不过方法区和「PermGen space」又有着本质的区别：**前者是 JVM 的规范，而后者则是 JVM 规范的一种实现**，并且只有 HotSpot 才有「PermGen space」，而对于其他类型的虚拟机，如 JRockit（Oracle）、J9（IBM）并没有「PermGen space」。这也是 HotSpot 把 Perm Gen 移除、与 JRockit 合并技术路线时改用 Metaspace 的原因之一——统一为规范中「方法区」的其他实现方式。
@@ -129,6 +237,25 @@ java.lang.OutOfMemoryError: PermGen space
 ```
 
 **JDK 1.8 起永久代被移除，改用元空间（Metaspace）**：类的元数据改存到**本地内存（Native Memory）**，不再受堆上限约束，默认只受物理内存限制，可用 `-XX:MetaspaceSize`（首次触发元空间 GC 的阈值）与 `-XX:MaxMetaspaceSize`（上限，建议显式设置以防类加载失控吃光内存）调节。替代的溢出报错为 `java.lang.OutOfMemoryError: Metaspace`。注意：JDK 8 中 `-XX:MaxPermSize` 已无效果并会给出警告，排查老文章里的 Perm Gen 调参经验时务必先确认 JDK 版本。另外，热部署类加载器泄漏（Class 被 Old Gen 的 ClassLoader 引用而无法卸载）在元空间时代同样会发生，表现为 Metaspace 缓慢增长且 Full GC 后不回落。
+
+```mermaid
+flowchart LR
+    A["方法区（规范概念）<br/>类元数据 / 方法字节码 / 运行时常量池"] --> B["HotSpot JDK 7 及更早<br/>Perm Gen 永久代（堆内）"]
+    A --> C["HotSpot JDK 8+<br/>Metaspace 元空间（本地内存）"]
+    B --> B1["-XX:PermSize / -XX:MaxPermSize<br/>大小固定，难调优"]
+    B --> B2["溢出：OutOfMemoryError: PermGen space"]
+    C --> C1["-XX:MetaspaceSize（触发 GC 阈值）<br/>-XX:MaxMetaspaceSize（硬上限，必设）"]
+    C --> C2["溢出：OutOfMemoryError: Metaspace"]
+    B -.->|"JDK 8 移除，-XX:MaxPermSize 失效并告警"| C
+    D["动态生成类 / ClassLoader 泄漏"] --> B2
+    D --> C2
+```
+
+图解说明：
+
+- 方法区是**规范**，Perm Gen 与 Metaspace 是 HotSpot 的两代实现；JRockit、J9 根本没有「永久代」这个概念。
+- 元空间搬到堆外后，容量上限变成物理内存，**不设 `MaxMetaspaceSize` 等于没有边界**，容器里会被 OOM Killer 静默杀掉。
+- 元空间 OOM 的根因通常不是「类加载得多」，而是「**类卸载不了**」——ClassLoader 被长生命周期对象持有，类元数据只增不减。
 
 ## 六、常见问题与注意事项
 

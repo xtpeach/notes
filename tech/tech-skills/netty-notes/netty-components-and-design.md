@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Netty<组件和设计>
 
+> **一句话**：Netty 把网络编程拆成五个各司其职的抽象——Channel 描述连接、EventLoop 以单线程驱动事件、ChannelHandler 承载业务、ChannelPipeline 组织编排顺序、Bootstrap 负责装配启动；理解它们的约束，就理解了 Netty 的全部「玄学」。
+
 从高层次的角度来看，Netty 解决了两个相应的关注领域，我们可将其大致标记为技术的和体系结构的。首先，它的基于 Java NIO 的异步的和事件驱动的实现，保证了高负载下应用程序性能的最大化和可伸缩性。其次，Netty 也包含了一组设计模式，将应用程序逻辑从网络层解耦，简化了开发过程，同时也最大限度地提高了可测试性、模块化以及代码的可重用性。
 
 换句话说，Netty 并不仅仅是一个「把 Java NIO 包装得好用一点」的库，它同时提供了两层价值：
@@ -25,6 +27,28 @@ Netty 的网络抽象被精简为三个核心接口：
 - **ChannelFuture**——异步通知。
 
 这三者构成了 Netty 整个运行时模型的骨架：Channel 负责「描述一个连接以及它的读写能力」，EventLoop 负责「以单线程的方式串行执行这个连接上的所有事件」，ChannelFuture 负责「把异步操作的结果通知给业务方」。
+
+```mermaid
+flowchart LR
+    subgraph G["EventLoopGroup（线程池）"]
+        E1["EventLoop A<br/>绑定 Thread-1"]
+        E2["EventLoop B<br/>绑定 Thread-2"]
+        E3["EventLoop C<br/>绑定 Thread-3"]
+    end
+    C1["Channel 1<br/>（NioSocketChannel）"] --> E1
+    C2["Channel 2"] --> E1
+    C3["Channel 3"] --> E2
+    C4["Channel 4"] --> E3
+    E1 --> F1["ChannelFuture<br/>异步结果通知"]
+    E2 --> F2["ChannelFuture"]
+    E3 --> F3["ChannelFuture"]
+```
+
+图解说明：
+
+- 一个 `EventLoop` 在生命周期内只绑定一个线程；一个 `EventLoop` 可以服务多个 `Channel`（图中的 EventLoop A 同时托管 Channel 1 和 Channel 2）。
+- 但一个 `Channel` 只属于一个 `EventLoop`，且注册后不再迁移——这就是「Handler 内不用加锁」的根源。
+- 每次 I/O 操作返回的 `ChannelFuture` 由该 `EventLoop` 线程完成并回调监听器，所以回调里同样不能阻塞。
 
 ### Channel 接口
 
@@ -76,6 +100,30 @@ EventLoop 定义了 Netty 的核心抽象，用于处理连接的生命周期中
 2. **EventLoop 的数量由 `EventLoopGroup` 决定**。默认值是 `Runtime.getRuntime().availableProcessors() * 2`，即 CPU 核数的两倍；这个默认值是为 IO 密集型场景设计的，纯计算型负载可以根据实测调小。
 3. **Channel 一旦注册到某个 EventLoop 就不会再迁移**，所以「绑定线程」是连接生命周期内不变的。
 
+EventLoop 线程内部就是一个不间断的事件循环：
+
+```text
+EventLoop 线程（单线程）
+┌──────────────────────────────────────────────────────────┐
+│  while (!shutdown) {                                      │
+│     1. select()  ──► 找出就绪的 I/O 事件（可能 0 个）        │
+│     2. processSelectedKeys() ──► 派发到对应 Channel 的      │
+│                                   Pipeline → 你的 Handler   │
+│     3. runAllTasks()  ──► 执行任务队列中的普通任务          │
+│     4. runScheduledTasks() ──► 执行到期的定时任务           │
+│  }                                                        │
+└──────────────────────────────────────────────────────────┘
+        ▲                                        │
+        │  execute() / schedule() 提交任务        │ 线程内串行
+        └──────────────  业务代码  ───────────────┘
+```
+
+图解说明：
+
+- 第 2 步是「你的代码」唯一被调用的地方——Handler 的回调全在这个线程上、串行执行。
+- 第 3、4 步是 `eventLoop.execute(...)` / `schedule(...)` 提交的任务，它们和 I/O 事件**共用同一个线程**，所以任务里同样不能长时间阻塞。
+- 一旦某一步卡住（比如第 2 步里做了同步 DB 查询），该 EventLoop 上**所有** Channel 的读写都会一起停摆——这就是「CPU 很低但 RT 很高」的典型成因。
+
 ### ChannelFuture 接口
 
 正如我们已经解释过的那样，Netty 中所有 I/O 操作都是异步的。因为一个操作可能不会立即返回，所以我们需要一种用于在之后的某个事件点确定结果的方法。为此，Netty 提供了 ChannelFuture 接口，其 `addListener()` 方法注册了一个 ChannelFutureListener，以便在某个操作完成时（无论是否成功）得到通知。
@@ -115,6 +163,30 @@ channel.writeAndFlush(msg).addListener(f -> {
 
 `ChannelFutureListener` 提供了 `fireExceptionCaught()` 等静态工具方法，在出错时把异常转发给 `exceptionCaught` 事件，是官方推荐的做法。另一个要点是：`addListener` 的回调同样在 EventLoop 线程上执行，因此回调里也不能做耗时操作。
 
+一个 Channel 从创建到销毁的生命周期，以及对应的 Handler 回调：
+
+```mermaid
+stateDiagram-v2
+    [*] --> 已创建: new NioSocketChannel()
+    已创建 --> 已注册: register() 到 EventLoop<br/>触发 channelRegistered
+    已注册 --> 连接中: connect() 返回 ChannelFuture
+    连接中 --> 活动: 连接建立<br/>触发 channelActive
+    连接中 --> 关闭: 连接失败 / 超时
+    活动 --> 活动: 读事件 → channelRead<br/>写事件 → write/flush
+    活动 --> 活动: 空闲超时 → userEventTriggered(IdleStateEvent)
+    活动 --> 非活动: 对端关闭 / close()<br/>触发 channelInactive
+    非活动 --> 已注销: deregister()<br/>触发 channelUnregistered
+    关闭 --> 已注销
+    已注销 --> [*]: 释放资源
+```
+
+图解说明：
+
+- `channelRegistered` 与 `channelActive` 不是一回事：前者表示「绑上了 EventLoop」，后者才表示「TCP 连接真正可用」。服务端子 Channel 的 `channelActive` 在 accept 完成之后触发。
+- 「活动 ↔ 非活动」之间会反复读写，任何一次异常都会走 `exceptionCaught` 分支。
+- 断连一定要走到 `channelInactive`，这是清理会话、移除 `ChannelGroup` 成员、释放业务侧资源的唯一可靠钩子。
+- 理想情况下 `channelUnregistered` 之后资源才被回收；如果泄漏检测报警，问题几乎都出在「活动」阶段有人拿走了消息引用却没有 `release()`。
+
 ## 二、ChannelHandler 接口
 
 从应用程序开发人员的角度来看，Netty 的主要组件是 ChannelHandler，它充当了所有处理入站和出站数据的应用程序逻辑的容器。这是可行的，因为 ChannelHandler 的方法是由网络事件（其中术语「事件」的使用非常广泛）触发的。事实上，ChannelHandler 可专门用于几乎任何类型的动作，例如将数据从一种格式转换为另外一种格式，或者处理转换过程中抛出的异常。
@@ -136,6 +208,61 @@ channel.writeAndFlush(msg).addListener(f -> {
 
 对应的出站方法（`ChannelOutboundHandler`）包括 `bind`、`connect`、`disconnect`、`close`、`deregister`、`write`、`flush`、`read`。
 
+```mermaid
+classDiagram
+    class ChannelHandler {
+        <<interface>>
+        +handlerAdded(ctx)
+        +handlerRemoved(ctx)
+        +exceptionCaught(ctx, cause)
+        +isSharable()
+    }
+    class ChannelInboundHandler {
+        <<interface>>
+        +channelRegistered(ctx)
+        +channelActive(ctx)
+        +channelRead(ctx, msg)
+        +channelReadComplete(ctx)
+        +channelInactive(ctx)
+        +userEventTriggered(ctx, evt)
+    }
+    class ChannelOutboundHandler {
+        <<interface>>
+        +bind(ctx, addr, promise)
+        +connect(ctx, addr, promise)
+        +write(ctx, msg, promise)
+        +flush(ctx)
+        +close(ctx, promise)
+    }
+    class ChannelDuplexHandler
+    class ChannelInboundHandlerAdapter
+    class ChannelOutboundHandlerAdapter
+    class ByteToMessageDecoder
+    class MessageToByteEncoder
+    class SimpleChannelInboundHandler~T~
+    class ChannelHandlerAdapter
+
+    ChannelHandler <|-- ChannelInboundHandler
+    ChannelHandler <|-- ChannelOutboundHandler
+    ChannelHandler <|.. ChannelHandlerAdapter
+    ChannelHandlerAdapter <|-- ChannelInboundHandlerAdapter
+    ChannelHandlerAdapter <|-- ChannelOutboundHandlerAdapter
+    ChannelInboundHandler <|.. ChannelInboundHandlerAdapter
+    ChannelOutboundHandler <|.. ChannelOutboundHandlerAdapter
+    ChannelInboundHandlerAdapter <|-- ChannelDuplexHandler
+    ChannelOutboundHandlerAdapter <|-- ChannelDuplexHandler
+    ChannelInboundHandlerAdapter <|-- ByteToMessageDecoder
+    ChannelOutboundHandlerAdapter <|-- MessageToByteEncoder
+    ChannelInboundHandlerAdapter <|-- SimpleChannelInboundHandler
+```
+
+图解说明：
+
+- 继承树只有三层：`ChannelHandler`（根）→ 入站 / 出站两个子接口 → 各自的 Adapter 抽象基类 → 你写的具体 Handler。
+- **Adapter 类的意义是「默认帮你把事件转发给下一个 Handler」**，所以你只需重写感兴趣的方法，不必实现接口的全部方法。
+- `ChannelDuplexHandler` 同时实现入站与出站，适合做需要双向拦截的逻辑（如统计、限流）；编码器/解码器则是单向的。
+- `SimpleChannelInboundHandler<T>` 比 `ChannelInboundHandlerAdapter` 多了「自动释放消息」，是业务 Handler 的默认首选。
+
 ## 三、ChannelPipeline 接口
 
 ChannelPipeline 提供了 ChannelHandler 链的容器，并定义了用于在该链上传播入站和出站事件流的 API。当 Channel 被创建时，它会被自动地分配到它专属的 ChannelPipeline。
@@ -149,6 +276,26 @@ ChannelHandler 安装到 ChannelPipeline 中的过程如下所示：
 ChannelHandler 是专门支持广泛的用途而设计的，可以将它看作是处理往来 ChannelPipeline 事件（包括数据）的任何代码的通用容器。ChannelHandler 派生出 `ChannelInboundHandler` 和 `ChannelOutboundHandler` 两个主要子接口。
 
 使得事件流经 ChannelPipeline 是 ChannelHandler 的工作，它们是在应用程序的初始化或者引导阶段被安装的。这些对象接收事件、执行它们所实现的处理逻辑，并将数据传递给链中的下一个 ChannelHandler。它们的执行顺序是由它们被添加的顺序所决定的。实际上，被我们称为 ChannelPipeline 的是这些 ChannelHandler 的编排顺序。
+
+```mermaid
+flowchart LR
+    S["Socket<br/>（网络层）"] --> H["Head"]
+    H --> D["Decoder<br/>入站：字节→对象"]
+    D --> A["Aggregator<br/>入站：半包→完整帧"]
+    A --> B["BusinessHandler<br/>入站：业务逻辑"]
+    B --> E["Encoder<br/>出站：对象→字节"]
+    E --> T["Tail"]
+    T -.->|出站事件反向流回| E
+    E -.->|write / flush| H
+    H -.-> S
+```
+
+图解说明：
+
+- 实线是**入站方向**：数据从 Socket 进入，经 Head → 各入站 Handler → Tail，一路由 `addLast()` 的添加顺序决定先后。
+- 虚线是**出站方向**：写操作从 Tail 一侧发起，逆着添加顺序穿过所有出站 Handler，最后由 Head 交给 Socket。
+- 图中 `BusinessHandler` 位于 `Encoder` 之前（靠近 Head），因此 `ctx.writeAndFlush()` 能走到 Encoder；如果业务 Handler 用 `channel.writeAndFlush()`，消息从 Tail 出发则同样能经过它——差别只在于**出发点**。
+- Head 与 Tail 是 Netty 自动加入的两个内部 Handler：Head 负责真正的 I/O 调用，Tail 负责丢弃无人处理的消息并打警告日志。
 
 ### 入站与出站数据流
 
@@ -197,6 +344,35 @@ ctx.writeAndFlush(msg);
 ```
 
 如果你的编码器被 `addLast` 在业务 Handler 之后，那么从 Channel 写是安全的；如果编码器在业务 Handler 之前，就必须用 `ctx.writeAndFlush`。记忆口诀：**从 Channel 写走全链，从 Context 写走半链**。
+
+一次完整「读入 → 处理 → 写回」在 pipeline 上的传播时序：
+
+```mermaid
+sequenceDiagram
+    participant N as Socket
+    participant H as Head
+    participant D as Decoder
+    participant B as BusinessHandler
+    participant E as Encoder
+    participant T as Tail
+    N->>H: 读就绪，拿到 ByteBuf
+    H->>D: fireChannelRead(buf)
+    D->>D: decode() 字节 → POJO
+    D->>B: fireChannelRead(pojo)
+    B->>B: 业务逻辑，构造响应对象
+    B->>E: ctx.writeAndFlush(resp) 从当前位置出发
+    E->>E: encode() POJO → 字节
+    E->>H: 继续向前的出站调用
+    H->>N: flush() 写入 Socket
+    Note over B,E: 若用 channel.writeAndFlush，则从 Tail 重新走一遍出站链
+```
+
+图解说明：
+
+- 入站阶段每一步都是**显式转发**的结果：Decoder 处理完必须 `ctx.fireChannelRead(...)`，否则事件在它那里就断了。
+- 出站阶段从业务 Handler 的 `ctx` 出发，只会经过**比它更靠近 Head 的出站 Handler**——这就是「走半链」的准确含义。
+- 全程发生在同一个 `EventLoop` 线程上，因此入站处理与出站写回之间天然串行、不需要加锁。
+- 若中途任一 Handler 抛出异常，事件会转为 `exceptionCaught` 沿入站方向传播，所以链上最好有一个兜底的 `exceptionCaught` 实现。
 
 ## 四、更加深入地了解 ChannelHandler
 
@@ -317,6 +493,36 @@ Netty 的引导类型为应用程序的网络层配置提供了容器，这涉�
 因为服务器需要两组不同的 Channel。第一组将只包含一个 ServerChannel，代表服务器自身的已绑定到某个本地端口的正在监听的套接字。而第二组将包含所有已创建的用来处理传入客户端连接（对于每个服务器已经接受的连接都有一个）的 Channel。
 
 与 ServerChannel 相关联的 EventLoopGroup 将分配一个负责为传入连接请求创建 Channel 的 EventLoop。一旦连接被接受，第二个 EventLoopGroup 就会给它的 Channel 分配一个 EventLoop。
+
+服务端从启动到处理一条消息的完整引导流程：
+
+```mermaid
+flowchart TD
+    A["new NioEventLoopGroup(1)<br/>bossGroup"] --> C
+    B["new NioEventLoopGroup()<br/>workerGroup"] --> C
+    C["new ServerBootstrap()"] --> D["group(boss, worker)"]
+    D --> E["channel(NioServerSocketChannel.class)"]
+    E --> F["option(SO_BACKLOG) 作用于监听 Channel"]
+    F --> G["childOption(SO_KEEPALIVE) 作用于子 Channel"]
+    G --> H["childHandler(ChannelInitializer)"]
+    H --> I["bind(port) 返回 ChannelFuture"]
+    I --> J["sync() 等待绑定完成"]
+    J --> K{"bossGroup 的 EventLoop<br/>select 到 OP_ACCEPT"}
+    K -->|是| L["创建子 Channel<br/>NioSocketChannel"]
+    L --> M["ChannelInitializer.initChannel()<br/>装配 pipeline"]
+    M --> N["子 Channel 注册到 workerGroup<br/>的某个 EventLoop"]
+    N --> O["触发 channelActive / channelRead<br/>业务 Handler 开始工作"]
+    K -->|否| K
+    O --> P["closeFuture().sync()<br/>主线程阻塞等待关闭"]
+    P --> Q["shutdownGracefully()<br/>释放线程与缓冲区"]
+```
+
+图解说明：
+
+- 前 7 步都是**一次性装配**，只在启动时执行；`option` 与 `childOption` 的作用域差异在第 5、6 步体现得最清楚。
+- `bind()` 之后 `bossGroup` 才开始它的 select 循环，专门处理 `OP_ACCEPT`；第 8 步之后每来一个新连接都会重复第 9～12 步。
+- `ChannelInitializer` 在 `initChannel()` 执行完**把自己从 pipeline 中移除**，所以它只是一个「一次性装配器」，不会留在链上拦截后续事件。
+- 最后两步是优雅停机的骨架：`closeFuture().sync()` 让主线程挂住，`shutdownGracefully()` 负责把线程和缓冲资源回收干净。
 
 用一张图来描述这个分工：
 

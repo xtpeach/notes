@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Maven<阿里云中央仓库>
 
+> **一句话**：`<repository>` 决定「从哪里下载」，`<mirror>` 决定「把对某个仓库的请求改道到哪里」；个人加速用 `settings.xml` 的镜像，项目私有仓库用 `pom.xml` 的仓库。
+
 > 说明：本篇由 OneNote 骨架笔记整理扩写，保留原有全部要点（修改 `conf/settings.xml` 配置 mirror、在 `pom.xml` 中配置 repository、镜像仓库的访问性说明）。
 
 ## 一、背景：仓库与镜像
@@ -38,6 +40,36 @@ Maven 依赖的构件（GAV 坐标标识的 jar/pom）存放在**仓库**（repo
 
 镜像的匹配依据是仓库的 **`id`**，不是 URL——所以自定义仓库想被镜像覆盖时，`id` 必须与 `mirrorOf` 匹配。
 
+一次依赖解析的完整查找顺序（含镜像改道）：
+
+```mermaid
+flowchart TD
+    A["mvn 构建需要构件<br/>groupId:artifactId:version"] --> B{"本地仓库<br/>~/.m2/repository 有吗?"}
+    B -->|有| C[直接使用本地缓存]
+    B -->|没有| D["确定远程仓库列表<br/>中央仓库 + pom.xml 声明的仓库"]
+    D --> E{"settings.xml 的 mirrorOf<br/>匹配到这些仓库 id 吗?"}
+    E -->|匹配| F["请求被改道到镜像地址<br/>如 alimaven"]
+    E -->|不匹配| G["按原仓库地址请求"]
+    F --> H{"镜像返回成功?"}
+    G --> H2{"原仓库返回成功?"}
+    H -->|是| I[下载并写入本地仓库]
+    H2 -->|是| I
+    H -->|404 / 未同步| J["尝试列表中下一个仓库<br/>或报无法解析"]
+    H2 -->|被 http 拦截| K["Maven 3.8.1+ 默认屏蔽<br/>外部 http 仓库"]
+    I --> C
+    J --> L["构建失败：Could not resolve<br/>检查坐标/版本/仓库同步"]
+    K --> L
+```
+
+图解说明：
+
+- 查找顺序固定：**本地仓库优先**，命中就不会联网；所以换镜像不会让已缓存的构件重新下载。
+- 镜像在「确定仓库列表之后、真正发请求之前」介入，它改的是**请求目标**，不改仓库列表本身。
+- 多个仓库按列表顺序依次尝试，一个返回 404 就试下一个；全部失败才报「无法解析」。
+- Maven 3.8.1 起默认屏蔽外部 http 仓库，表现为日志里出现 blocked 提示——这不是网络问题而是安全策略。
+
+
+
 ## 二、方式一：修改 Maven 安装目录下的 `conf/settings.xml`（推荐）
 
 原文要点：**修改 maven 根目录下的 `conf` 文件夹中的 `setting.xml` 文件**（注意实际文件名是 `settings.xml`，原文笔误）。
@@ -65,6 +97,42 @@ Maven 依赖的构件（GAV 坐标标识的 jar/pom）存放在**仓库**（repo
 | `mirrorOf` | 被镜像的仓库 id；`central` 表示替换默认的中央仓库 |
 
 > 提示：仓库地址有 http 与 https 两种形式。Maven 3.8.1 起默认屏蔽 http 仓库（出于安全考虑，外部 http 仓库被视为不安全），此时使用 http 地址会收到警告或被拒绝。因此**建议使用 https 形式的阿里云仓库地址**；具体可用地址与拦截行为以具体 Maven 版本为准。
+
+镜像生效后的实际请求过程：
+
+```mermaid
+sequenceDiagram
+    participant M as mvn 构建
+    participant L as 本地仓库 ~/.m2
+    participant S as settings.xml mirrors
+    participant A as 阿里云仓库组 public
+    participant U as 上游（Central / jcenter 等）
+    M->>L: 查找 commons-logging:1.2
+    alt 本地已有
+        L-->>M: 命中，直接使用
+    else 本地没有
+        L-->>M: 未命中
+        M->>S: 该请求属于哪个仓库 id?
+        S-->>M: id=central → 改道到 alimaven
+        M->>A: GET /nexus/content/groups/public/.../pom
+        alt 仓库组已缓存
+            A-->>M: 直接返回构件
+        else 仓库组未缓存
+            A->>U: 向上游代理拉取
+            U-->>A: 返回构件
+            A-->>M: 返回构件（并缓存）
+        end
+        M->>L: 写入本地仓库（含 .lastUpdated 元数据）
+        Note over M,L: 之后同一版本不再联网
+    end
+```
+
+图解说明：
+
+- 镜像不是「复制一份仓库」，而是**代理**：第一次请求时它向上游拉取并缓存，后续请求直接命中它的缓存。
+- 仓库组（如 `public`）的价值在于聚合多个上游，因此能拿到官方仓库拉不到的构件——这正是 `google.guava` 能顺利下载的原因。
+- 构件写入本地仓库后，后续构建不再联网；换镜像不会让已有缓存失效，也不会重新下载。
+- 下载中断会在本地仓库留下 `.lastUpdated` 文件，导致后续一直解析失败，需要手工清理或加 `-U`。
 
 ### 关于访问性的说明（原文要点）
 
@@ -131,6 +199,44 @@ Maven 依赖的构件（GAV 坐标标识的 jar/pom）存放在**仓库**（repo
 | 需要离线可复现 | 把仓库地址固定下来，并配合 `-o` 离线构建或自建私服 |
 
 镜像与仓库同时存在时的生效逻辑：Maven 先确定项目要访问的仓库列表（含中央仓库），再用 `settings.xml` 中的 `mirrorOf` 做改道。**如果 `mirrorOf` 是 `*`，它会覆盖 `pom.xml` 里声明的所有仓库**——想让某个自定义仓库不被改道，必须用 `*,!该仓库id` 显式排除。
+
+两层配置的作用范围与覆盖关系：
+
+```text
+ ┌─────────────────────────────────────────────────────────────┐
+ │ 全局层：settings.xml（${MAVEN_HOME}/conf 或 ~/.m2）          │
+ │   <mirrors>   → 对本机【所有构建】生效，与具体项目无关        │
+ │   <servers>   → 私有仓库凭据（不写进 pom.xml，避免泄露）      │
+ │   <proxies>   → HTTP 代理                                    │
+ │   <localRepository> → 本地仓库位置                           │
+ └───────────────────────────┬─────────────────────────────────┘
+                             │ 用户级 ~/.m2/settings.xml 与全局合并
+                             │ 列表取并集，重复 id 用户级优先
+                             ▼
+ ┌─────────────────────────────────────────────────────────────┐
+ │ 项目层：pom.xml（随源码进版本库，可被下游继承）              │
+ │   <repositories>          → 本项目要访问哪些仓库              │
+ │   <distributionManagement>→ 往哪里 deploy                    │
+ └─────────────────────────────────────────────────────────────┘
+
+ 生效逻辑（关键）：
+   1. 先由 pom.xml + 默认中央仓库确定「仓库列表」（每个仓库有 id）
+   2. 再用 settings.xml 的 mirrorOf 按 id 做改道
+   3. mirrorOf=*  → 列表里【所有】仓库都被改道（包含自定义仓库）
+   4. mirrorOf=*,!repo-id → 排除指定 id，该仓库保留原始地址
+   5. mirrorOf=central → 只改道默认中央仓库，自定义仓库不受影响
+
+ 常见错配：自定义仓库 <id>company</id>，而 mirrorOf 写的是
+          central → 公司仓库不会被镜像（这是对的）
+          但若 mirrorOf 写成 * → 公司仓库也被改道到公共镜像（这是坑）
+```
+
+图解说明：
+
+- 两层是**合并**而非覆盖：`mirrors`、`servers` 都会被合并，重复 `id` 时用户级优先。
+- `mirrorOf` 的匹配依据是仓库 `id` 而非 URL，所以改 URL 不会影响是否被改道。
+- `mirrorOf=*` 最危险：它会把项目里声明的私有仓库也一并改道到公共镜像，需要保留时用 `*,!repo-id` 排除。
+- 凭据只能放 `settings.xml`：写进 `pom.xml` 会随源码进版本库，等于把密码公开。
 
 ## 四、典型示例
 
@@ -261,6 +367,35 @@ mvn -U clean package        # -U: 强制更新 SNAPSHOT 与元数据
 
 无论哪种方式，`deploy` 需要的认证信息都应放在 `settings.xml` 的 `<servers>` 中，**不要写进 `pom.xml`**。
 
+两种配置方式对应的请求走向：
+
+```mermaid
+flowchart LR
+    subgraph A["方式 A：mirrorOf=* 指向私服（推荐）"]
+        direction LR
+        A1[构建] --> A2["settings.xml<br/>mirrorOf=* → 私服"]
+        A2 --> A3[私服 Nexus<br/>代理 central / 阿里云]
+        A3 --> A4[上游仓库]
+        A5["pom.xml 不需要写 repositories"] -.无.-> A1
+    end
+    subgraph B["方式 B：pom 声明仓库"]
+        direction LR
+        B1[构建] --> B2["pom.xml / parent POM<br/>repositories → 私服"]
+        B2 --> B3[私服 Nexus]
+        B3 --> B4[上游仓库]
+        B5["settings.xml 只配 servers 认证"] -.凭据.-> B2
+    end
+```
+
+图解说明：
+
+- 方式 A 把「去哪下载」集中在一台机器的 `settings.xml` 里，项目代码完全干净，是团队默认推荐。
+- 方式 B 的仓库声明随源码走，跨机器一致，但每个项目都要维护，且容易与 `mirrorOf=*` 冲突。
+- 两种方式都需要 `<servers>` 提供凭据，且 `<server>` 的 `id` 必须与仓库 `id` 完全一致。
+- 私服的核心价值是**统一出口 + 缓存**：上游删包或网络异常时，历史构建仍然可复现。
+
+
+
 ### 6.3 部署内部构件
 
 ```xml
@@ -287,6 +422,32 @@ mvn -DaltDeploymentRepository=... deploy   # 临时指定仓库（参数名以�
 
 注意：`SNAPSHOT` 版本只能部署到快照仓库，`RELEASE` 版本不能重复部署到同一仓库（Nexus 默认禁止覆盖已发布的 release），这是版本管理中常见的「deploy 失败」原因。
 
+发布路径与版本类型的关系：
+
+```mermaid
+flowchart TD
+    A["mvn clean deploy"] --> B{"版本号带 -SNAPSHOT?"}
+    B -->|是| C["snapshotRepository<br/>company-snapshots"]
+    C --> C1["允许覆盖，每次 deploy 生成带时间戳的版本<br/>如 1.0.1-20240101.120000-3"]
+    B -->|否| D["repository<br/>company-releases"]
+    D --> E{"该版本是否已存在?"}
+    E -->|已存在| F["部署被拒绝<br/>release 不可覆盖"]
+    E -->|不存在| G["发布成功，版本号永久固定"]
+    F --> H["改版本号重新发布<br/>或由管理员删除旧构件"]
+    G --> I["下游用固定版本引用<br/>保证可复现"]
+    C1 --> J["下游按 updatePolicy 拉取<br/>always / daily / interval"]
+    J --> K["风险：同一 pom 在不同时间<br/>可能拿到不同快照内容"]
+```
+
+图解说明：
+
+- `SNAPSHOT` 与 `RELEASE` 走的是**两个不同仓库**，配错仓库 id 会直接部署失败。
+- `RELEASE` 一旦发布不可覆盖，这是「可复现构建」的基础，也是重复部署报错的根因。
+- `SNAPSHOT` 每次 deploy 都会生成带时间戳的版本，下游何时刷新取决于 `updatePolicy`，因此**不适合作为生产依赖**。
+- 部署凭据必须放 `settings.xml` 的 `<servers>`，且 `<server>` 的 `id` 要与 `distributionManagement` 里的仓库 `id` 完全一致。
+
+
+
 ### 6.4 仓库配置的安全底线
 
 - 仓库地址优先使用 **https**，避免中间人篡改构件；
@@ -307,6 +468,36 @@ mvn -DaltDeploymentRepository=... deploy   # 临时指定仓库（参数名以�
 7. **确认上游同步**：极新版本可能尚未被仓库组同步，可换仓库或稍后重试。
 
 仓库地址、拦截策略与上游同步状态都会随时间变化，**以官方文档与当前实际行为为准**。
+
+同一份清单画成决策树，按「越靠前越便宜」的顺序排查：
+
+```mermaid
+flowchart TD
+    A[依赖下不来 / 下了错版本 / 构建变慢] --> B{报什么?}
+    B -->|Could not resolve| C{日志里 Downloading from 的 id<br/>是预期的镜像吗?}
+    C -->|不是| C1["mirrorOf 与仓库 id 不匹配<br/>→ mvn help:effective-settings 核对"]
+    C -->|是| D{地址可达吗?<br/>curl -I}
+    D -->|http 被 blocked| D1["Maven 3.8.1+ 屏蔽外部 http<br/>→ 改用 https 地址"]
+    D -->|不通| D2["代理 / 防火墙 / 公司策略<br/>检查 proxies 与网络出口"]
+    D -->|通| E{是 SNAPSHOT 吗?}
+    E -->|是| E1["对应仓库需 snapshots.enabled=true"]
+    E -->|否| F{本地有 .lastUpdated 坏缓存?}
+    F -->|有| F1["删除 *.lastUpdated 或整目录<br/>必要时加 -U"]
+    F -->|没有| G{上游是否已同步该版本?}
+    G -->|没有| G1["极新版本仓库组可能延迟<br/>换仓库或稍后重试"]
+    G -->|有| H[检查坐标与版本是否写错]
+    B -->|下了错版本| I["看 dependency:tree<br/>区分 mirror 与依赖仲裁问题"]
+    B -->|构建突然变慢| J["updatePolicy=always 每次联网查元数据<br/>+ checksumPolicy=fail 网络抖动即失败"]
+```
+
+图解说明：
+
+- 第一步永远看**下载日志里的 `Downloading from <id>`**，它能立刻区分「镜像没生效」和「仓库不可达」两类问题。
+- 「被 blocked」不是网络故障而是安全策略，改 https 即可，不要用自定义 mirror 去绕过。
+- `.lastUpdated` 是最容易忽略的一类：一次下载中断就会让后续所有构建持续失败，且报错信息完全一样。
+- 变慢往往不是网络变差，而是 `updatePolicy=always` 每次都联网查元数据；`daily` 默认值通常更合适。
+
+
 
 ## 八、小结
 

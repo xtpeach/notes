@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Java<开发规范/开发指南>
 
+> **一句话**：规范的价值不在于「哪一版」，而在于**统一**——把命名、异常、并发这些无争议的决策提前定死，把人的精力留给真正需要讨论的设计。
+
 ## 零、背景：为什么需要开发规范
 
 代码被阅读的次数远多于被编写的次数。一个团队里，命名风格、缩进风格、异常处理方式的差异，会让每次 Code Review 变成格式之争，也会让「读懂别人代码」的成本成倍上升。开发规范的作用就是**把无争议的决策提前定下来**，把人的精力留给真正需要讨论的设计问题。
@@ -182,6 +184,37 @@ mindmap
 
 说明：JDK8 中接口允许有默认实现，那么这个 `default` 方法，是对所有实现类都有价值的默认实现。
 
+命名风格决策树（遇到「这个该叫什么」时按此走）：
+
+```mermaid
+flowchart TD
+    A[要起名字] --> B{是什么?}
+    B -->|类 / 接口 / 枚举| C[UpperCamelCase]
+    B -->|方法 / 变量 / 参数| D[lowerCamelCase]
+    B -->|常量 static final| E[全大写 + 下划线 MAX_COUNT]
+    B -->|包名| F[全小写 点分隔 不用下划线]
+    C --> C1{是实现类?}
+    C1 -->|是| C2[接口名 + Impl]
+    C1 -->|否| C3{是能力型接口?}
+    C3 -->|是| C4[形容词 -able / -ible]
+    C3 -->|否| C5{是枚举?}
+    C5 -->|是| C6[业务名 + Enum<br/>成员全大写下划线]
+    C5 -->|否| C7[普通名词]
+    D --> D1{是布尔语义?}
+    D1 -->|是| D2[不加 is 前缀<br/>字段名 isDeleted → getter isDeleted]
+    D1 -->|否| D3{属于某层对象?}
+    D3 -->|是| D4[业务名 + DO/DTO/BO/VO]
+    D3 -->|否| D5[动宾结构<br/>get / list / count / save / update / remove]
+    E --> E1[禁止魔法值<br/>按功能拆常量类]
+```
+
+图解说明：
+
+- 三套风格各管一类标识符：**类用大驼峰、方法变量用小驼峰、常量用全大写下划线**，包名全小写。
+- 布尔字段是历史坑最多的地方：字段名不要带 `is`，否则序列化框架与 ORM 会解析出 `deleted` 而不是 `isDeleted`。
+- 方法名前缀直接反映返回形态：`get` 单个、`list` 多个、`count` 计数，看名字就知道返回类型。
+- 「不加 `is` 前缀」和「常量禁止魔法值」是命名类里最容易违反、也最容易被工具检查出来的两条。
+
 ### 2.2 接口和实现类的命名
 
 （14）接口和实现类的命名有两套规则：
@@ -219,6 +252,31 @@ mindmap
 - POJO 是 DO/DTO/BO/VO 的统称，**禁止命名成 `xxxPOJO`**。
 
 > 说明：与方法名规约配套。统一前缀后，看方法名就能判断返回形态（单个 / 列表 / 计数），看类名后缀就能判断对象所属层次，能显著降低沟通成本。
+
+分层职责与对象归属图：
+
+```mermaid
+flowchart LR
+    U[前端 / 客户端] -->|JSON| C[Controller 层<br/>参数校验 / 协议转换]
+    C -->|xxxVO ⇄ xxxDTO| S[Service 层<br/>业务逻辑 / 事务边界]
+    S -->|xxxBO| S
+    S -->|xxxDTO| D[DAO / Mapper 层<br/>只做持久化]
+    D -->|xxxDO| DB[(数据库表)]
+    DB -->|xxxDO| D
+    D --> S
+    S --> C
+    C -->|xxxVO| U
+    X[第三方 RPC / 外部接口] -->|xxxDTO| S
+```
+
+图解说明：
+
+- 后缀就是「数据在哪一层」的路标：`VO` 在展示边界、`DTO` 在传输边界、`BO` 在业务内部、`DO` 只在持久化边界。
+- **不要跨层直传**：把 `DO` 直接返回给前端，等于把表结构暴露成 API 契约，改字段就会破坏兼容性。
+- `Service` 层是事务与业务规则的唯一归属，`Controller` 只做校验和转换，`DAO` 不写业务判断。
+- 同一个对象在不同层之间转换时，用显式的转换方法（`toDTO()` / `convert()`），避免 `BeanUtils.copyProperties` 悄悄丢字段。
+
+
 
 ---
 
@@ -269,6 +327,33 @@ public static final String YES = "y";
 5）类内共享常量：直接在类内部 `private static final` 定义。
 
 > 原则：**常量的可见范围应当尽可能小**。一个只在本类使用的常量，没必要提升到应用级，否则会造成不必要的耦合，也让「谁能改这个值」的边界变得模糊。
+
+五层复用范围的金字塔（越往上越难改、影响面越大）：
+
+```text
+          ┌──────────────────────────────┐
+          │ ① 跨应用共享常量             │  client.jar / constant 包
+          │   影响所有接入方，改动要评审  │  例：公共错误码、公共枚举
+          ├──────────────────────────────┤
+          │ ② 应用内共享常量             │  一方库 constant 包
+          │   影响整个应用               │  例：CacheConsts / ConfigConsts
+          ├──────────────────────────────┤
+          │ ③ 子工程内共享常量           │  当前子模块 constant 包
+          ├──────────────────────────────┤
+          │ ④ 包内共享常量               │  当前包 constant 包
+          ├──────────────────────────────┤
+          │ ⑤ 类内共享常量               │  private static final
+          │   只影响一个类，随便改        │  ← 默认从这里开始
+          └──────────────────────────────┘
+             ↑ 常量应该「下沉」而不是「上浮」
+```
+
+图解说明：
+
+- 判断标准只有一条：**这个值有几个人会用到**。只有一个类用就留在类里，别一上来就丢进 `Consts` 大杂烩。
+- 上浮的代价是隐性的：两个类各自定义 `YES = "yes"` / `"y"`，`equals` 永远为 false，这类 bug 只在跨模块交互时暴露。
+- 大而全的常量类的问题是「找不到、改不动、没人敢删」，按功能拆成 `CacheConsts` / `ConfigConsts` 才能定位。
+- 取值集合固定且带业务含义的，直接用 `enum` 而不是 `int` 常量：编译期就能拦住非法值，还能挂属性和方法。
 
 （5）【推荐】如果变量值仅在一个固定范围内变化用 enum 类型来定义。
 
@@ -685,6 +770,41 @@ for (String item : list) {
 
 > 解释：foreach 本质是 Iterator 遍历。删除元素时 `modCount` 变化而 `expectedModCount` 没变，下一次 `next()` 会抛 ConcurrentModificationException。若删除的恰好是倒数第二个元素，循环会因 `hasNext()` 判断为 false 而提前结束——于是「1」被删掉且不报错，「2」则报错，这就是「出乎意料」的来源。
 
+集合里几个「看着一样其实不一样」的结构：
+
+```text
+① subList 是视图，不是副本
+   list = [A, B, C, D, E]
+   sub  = list.subList(1, 3)   →  [B, C]   （内部类 SubList，持有 list 引用）
+   sub.add("X")                →  list 变成 [A, B, X, C, D, E]
+   list.add("Z")               →  sub 立刻抛 ConcurrentModificationException
+   → 需要独立副本时：new ArrayList<>(list.subList(1, 3))
+
+② Arrays.asList 是适配器，底层还是数组
+   String[] arr = {"you", "wu"};
+   List list = Arrays.asList(arr);
+   list.add("x")               →  UnsupportedOperationException
+   arr[0] = "gujin"            →  list.get(0) 也变成 gujin
+   → 要可增删：new ArrayList<>(Arrays.asList(arr))
+
+③ foreach 删除为什么时灵时不灵
+   Iterator 内部维护 expectedModCount
+   ┌──────────────────────────────────────────────┐
+   │ next() 前检查：modCount == expectedModCount ? │
+   │   不相等 → ConcurrentModificationException    │
+   └──────────────────────────────────────────────┘
+   list.remove(item) 只改 modCount，不改 expectedModCount
+   删倒数第二个：hasNext() 直接返回 false，循环结束，不报错 → 漏删
+   → 正确做法：iterator.remove()（它会同步 expectedModCount）
+```
+
+图解说明：
+
+- `subList` / `asList` 返回的都是**视图或适配器**，不是新集合：改一边，另一边跟着变；原集合结构变化，视图立刻失效。
+- `foreach` 里直接 `list.remove()` 触发的是「fail-fast 机制」，它不能保证一定报错（所以才会「时灵时不灵」），只是尽最大努力抛异常。
+- 安全删除只有两条路：`iterator.remove()`，或先收集要删的元素再 `removeAll` / `removeIf`。
+- 集合类的问题大多源于「我以为拿到的是副本」，记住：只有 `new ArrayList<>(...)` 这类构造才是真正的拷贝。
+
 ### 6.6 Comparator 与容量
 
 （8）【强制】在 JDK7 版本及以上，Comparator 要满足如下三个条件，不然 Arrays.sort，Collections.sort 会报 IllegalArgumentException 异常。
@@ -801,6 +921,29 @@ private static final ThreadLocal<DateFormat> df = new ThreadLocal<DateFormat>() 
 （7）【强制】对多个资源、数据库表、对象同时加锁时，需要保持一致的加锁顺序，否则可能会造成死锁。
 
 说明：线程一需要对表 A、B、C 依次全部加锁后才可以进行更新操作，那么线程二的加锁顺序也必须是 A、B、C，否则可能出现死锁。
+
+加锁顺序不一致为什么必死锁：
+
+```mermaid
+sequenceDiagram
+    participant T1 as 线程一（顺序 A→B）
+    participant A as 锁 A
+    participant B as 锁 B
+    participant T2 as 线程二（顺序 B→A）
+    T1->>A: lock(A) 成功
+    T2->>B: lock(B) 成功
+    T1->>B: lock(B) 阻塞，等待 T2 释放
+    T2->>A: lock(A) 阻塞，等待 T1 释放
+    Note over T1,T2: 互相等待，谁也不释放 → 死锁
+    Note over A,B: 破局：统一加锁顺序（A→B），或用 tryLock + 超时
+```
+
+图解说明：
+
+- 死锁的四个必要条件里，「循环等待」是唯一能靠编码规范消除的——**约定全局统一的加锁顺序**即可。
+- 业务里常见的隐藏死锁：转账场景先锁「付款方」再锁「收款方」，A→B 与 B→A 两个请求撞在一起就锁死。
+- 规避手段按优先级：统一顺序 > 一次性申请全部锁 > `tryLock` 带超时 > 数据库层乐观锁（version）。
+- 锁粒度同样重要：能锁区块不锁方法，能用对象锁不用类锁，锁里不要做 RPC 调用，否则等待时间会被放大成雪崩。
 
 （8）【强制】并发修改同一记录时，避免更新丢失，需要加锁。要么在应用层加锁，要么在缓存加锁，要么在数据库层使用乐观锁，使用 version 作为更新依据。
 
@@ -997,6 +1140,35 @@ put(elephant, fridge);
 
 ## 10. 异常处理
 
+异常处理的决策树（先判断能不能不抛，再判断抛给谁）：
+
+```mermaid
+flowchart TD
+    A[代码可能出错] --> B{能预检查规避吗?<br/>null / 越界 / 参数非法}
+    B -->|能| C[写 if 判空 / 参数校验<br/>不要用 try-catch 兜]
+    B -->|不能| D{属于业务预期内的失败?}
+    D -->|是| E[用返回值 / Result 表达<br/>不要抛异常做流程控制]
+    D -->|否| F{当前方法能真正处理吗?}
+    F -->|能| G[分类 catch 具体异常类型<br/>记录现场 + 堆栈]
+    F -->|不能| H[包装成有业务含义的自定义异常后上抛<br/>保留 cause]
+    G --> I{涉及事务?}
+    H --> I
+    I -->|是| J[catch 后手动回滚 或 让异常穿出事务边界]
+    I -->|否| K[finally / try-with-resources 关闭资源<br/>finally 里禁止 return]
+    J --> L[最外层统一转成用户可读信息<br/>对外接口给错误码]
+    K --> L
+    C --> L
+    E --> L
+```
+
+图解说明：
+
+- 第一原则是**尽量不抛**：能判空就判空，异常的开销（栈展开）远高于一次条件判断。
+- 第二原则是**不空吞**：catch 之后要么处理、要么上抛，空 catch 块等于把 bug 藏起来。
+- `finally` 里 `return` 是最隐蔽的坑：它会让 `try` 里的异常凭空消失，调用方以为一切正常。
+- 上抛时用自定义业务异常并保留 `cause`，不要 `new RuntimeException()` 裸抛，也不要抛 `Exception`/`Throwable`。
+- 跨应用边界（对外 HTTP / RPC）用错误码或 `Result` 包装，异常只在应用内部流转。
+
 （1）【强制】Java 类库中定义的可以通过预检查方式规避的 RuntimeException 异常不应该通过 catch 的方式来处理，比如：NullPointerException，IndexOutOfBoundsException 等等。
 
 说明：无法通过预检查的异常除外，比如，在解析字符串形式的数字时，不得不通过 catch NumberFormatException 来实现。
@@ -1144,6 +1316,39 @@ logger.debug("Processing trade with id: {} and symbol : {} ", id, symbol);
 
 正例：`<logger name="com.taobao.dubbo.config" additivity="false">`
 
+日志链路与「重复打印」是怎么产生的：
+
+```text
+应用代码
+  │  只依赖门面（SLF4J API）
+  ▼
+SLF4J 门面  ──  运行时绑定一个实现  ──▶  Logback / Log4j2
+                                          │
+                    ┌─────────────────────┼─────────────────────┐
+                    ▼                     ▼                     ▼
+              root logger           com.example 包          com.example.dao 包
+              (level=INFO)          (level=DEBUG)           (level=WARN)
+                    │                     │                     │
+                    └──────────┬──────────┴──────────┬──────────┘
+                               ▼                     ▼
+                        console appender      file appender
+                        （root 继承）
+
+  additivity=true（默认）：一条日志会沿 logger 链一路向上冒泡
+     dao 的 WARN → com.example 的 DEBUG 判定 → root 的 console 也打一遍
+     → 同一条日志出现两次（甚至多次），磁盘与排查成本翻倍
+
+  additivity=false：dao 的日志到本 logger 为止，不再向父级冒泡
+     → 每个包只由自己的 appender 负责，分类清晰、不重复
+```
+
+图解说明：
+
+- **门面模式的价值是换实现不改代码**：业务代码只写 `LoggerFactory.getLogger()`，底层是 Logback 还是 Log4j2 由依赖决定。
+- 日志重复的根因是 logger 的父子继承（默认 `additivity=true`），不是 appender 配重了。
+- 字符串拼接 vs 占位符的差别在「日志级别没开时」：拼接仍然会执行 `toString()`，占位符 `{}` 则完全跳过。
+- `error` 必须带异常对象（`logger.error(msg, e)`），只打 `e.getMessage()` 会丢掉整条调用栈，事后基本无法定位。
+
 （6）【强制】异常信息应该包括两类信息：案发现场信息和异常堆栈信息。如果不处理，那么通过关键字 throws 往上抛出。
 
 正例：`logger.error(各类参数或者对象toString + "_" + e.getMessage(), e);`
@@ -1159,6 +1364,60 @@ logger.debug("Processing trade with id: {} and symbol : {} ", id, symbol);
 ---
 
 ## 12. 常见问题与注意事项汇总
+
+Code Review 时的检查要点脑图（按「看不看得出问题」排序）：
+
+```mermaid
+mindmap
+  root((Code Review 要点))
+    必查正确性
+      覆写方法有 @Override
+      equals 与 hashCode 成对
+      包装类比较用 equals
+      finally 里无 return
+      foreach 中无增删
+      集合初始化容量
+    必查并发
+      线程池是否 ThreadPoolExecutor 显式创建
+      线程是否命名
+      共享可变状态是否加锁
+      加锁顺序是否一致
+      锁内是否有 RPC 调用
+      SimpleDateFormat 是否 static
+    必查边界
+      判空与 Optional
+      数组越界
+      金额用 BigDecimal
+      除数是否为 0
+      远程调用失败兜底
+    异常与日志
+      无空 catch
+      不吞异常
+      自定义业务异常
+      error 带堆栈
+      占位符而非拼接
+      无敏感信息入日志
+    可维护性
+      无魔法值
+      方法长度与圈复杂度
+      命名自解释
+      注释说明为什么
+      TODO 带人带时间
+      重复代码抽取
+    架构边界
+      DO 不出 DAO 层
+      Service 不依赖 Controller
+      无循环依赖
+      三方库版本收敛
+      配置不硬编码
+```
+
+图解说明：
+
+- 前三支（正确性 / 并发 / 边界）是**能出线上事故**的，Review 必须逐条看；后三支是质量与可维护性，可以抽样。
+- 命名、格式、常量这类问题应该交给 Checkstyle / Spotless / P3C 在 CI 里拦，人工只审工具查不出的部分。
+- 「DO 不出 DAO 层」「无循环依赖」这类架构约束靠人看很吃力，建议用 ArchUnit 写成自动化测试。
+- Review 的输出标准是「读懂这段代码的意图」，看不懂就先问意图，再谈写法。
 
 1. **规范落地靠工具而不是靠自觉**。命名、格式类规则应当交给 Checkstyle、Spotless、阿里巴巴 P3C 插件等自动检查；并发、集合类规则可以通过 ArchUnit、静态扫描或单元测试验证。把规范写进 CI 流水线，比写在文档里有效得多。
 2. **不要为了遵守规范而牺牲可读性**。规范条目之间偶尔会冲突（如同名方法相邻 vs. 公有方法在前），此时按「更利于阅读」的原则取舍，并在 Code Review 中说明。

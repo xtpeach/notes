@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Nginx<配置>
 
+> **一句话**：Nginx 的行为几乎全由配置文件决定，而配置最大的三个坑是「层级作用域」「匹配顺序不是书写顺序」「指令随版本演进」。
+
 Nginx<配置>
 
 ## 〇、背景：Nginx 的配置为什么值得单独一讲
@@ -93,6 +95,72 @@ main（全局，user/worker_processes/error_log/pid）
 - `location` 只能写在 `server`（或嵌套的 `location`）里；
 - 块指令后面跟 `{ }`，简单指令以 `;` 结尾，**漏掉分号是最常见的语法错误**。
 
+### 配置文件结构树
+
+```text
+nginx.conf（main 全局上下文，无花括号）
+├── user / worker_processes / error_log / pid / worker_rlimit_nofile
+│
+├── events { … }              ← 必须有且只能有一个
+│   ├── use epoll
+│   ├── worker_connections
+│   └── multi_accept
+│
+├── http { … }                ← 可多个 server；可 include 拆分成多文件
+│   ├── include mime.types
+│   ├── log_format / access_log / sendfile / gzip_* / client_max_body_size
+│   │
+│   ├── upstream backend { … }   ← 后端池，与 server 同级
+│   │   └── server 127.0.0.1:8080 weight=3;
+│   │
+│   └── server { … }             ← 一个虚拟主机
+│       ├── listen / server_name / root / index / error_page / access_log
+│       │
+│       ├── location / { … }             ← URI 匹配规则（可多个、可嵌套）
+│       ├── location ^~ /static/ { … }
+│       ├── location ~ \.php$ { … }
+│       └── location @backend { … }      ← 命名 location（try_files/error_page 兜底）
+│
+├── stream { … }              ← 四层 TCP/UDP 代理（可选）
+└── mail { … }                ← 邮件代理（可选，需编译启用）
+```
+
+图解说明：
+
+- 树越往左越「全局」，越往右越「具体」；一条指令写在哪个层级决定了它影响哪些请求。
+- `upstream` 与 `server` 是**兄弟**关系（都在 `http` 里），不能把 `upstream` 写进 `server` 内部。
+- `location` 只能出现在 `server`（或嵌套的 `location`）里，是最内层的匹配单元。
+- `events` 块必须存在且唯一，这是新手最容易漏掉导致启动失败的一项。
+
+### 一次请求穿过配置的路径
+
+```mermaid
+sequenceDiagram
+    participant C as 客户端
+    participant N as Nginx
+    participant U as upstream 后端
+    C->>N: GET http://www.example.com/api/list?page=2
+    N->>N: ① 按 listen 端口 + Host 选 server<br/>(server_name 匹配规则)
+    N->>N: ② 按 URI 选 location<br/>(= → 最长前缀/^~ → 正则顺序 → 普通前缀)
+    N->>N: ③ 执行 server/location 里的 rewrite / return
+    alt 静态资源（root 命中文件）
+        N->>N: ④ root 拼路径 + try_files，sendfile 输出
+    else 反向代理
+        N->>U: ④ proxy_pass 转发（upstream 选节点）
+        U-->>N: 响应
+        N->>N: ⑤ 过滤器链：gzip / expires / add_header
+    end
+    N-->>C: 200 + 响应体
+    N->>N: ⑥ 写 access_log（$request_time / $upstream_response_time）
+```
+
+图解说明：
+
+- 「选 server」和「选 location」是两次独立的匹配，各有各的优先级规则，写错一处就会命中意料之外的块。
+- 动态请求与静态请求在这里分叉：静态走 `root`/`sendfile`，动态走 `proxy_pass`/`fastcgi_pass`。
+- 响应返回前会经过过滤器链（gzip、expires、add_header），**响应头是在这一层才加上的**。
+- 最后写日志：把 `$request_time` 与 `$upstream_response_time` 同时记下来，才能判断慢在接入层还是后端。
+
 ---
 
 ## 二、指令语法与通用规则
@@ -131,6 +199,52 @@ http {
 1. **数组型指令是「追加」而不是「覆盖」**：`add_header`、`proxy_set_header`、`access_log`、`listen` 等在内层出现时，会与外层的同名指令**并存**（除非内层使用了特殊参数）。例如在 `server` 里写 `add_header X-A 1;` 并不会覆盖 `http` 里的 `add_header X-B 2;`，两者都会生效；但如果在 `location` 里写了 `add_header X-C 3;`，该 location 下**所有**外层 `add_header` 都会失效（这是 Nginx 的历史行为，容易踩坑）。
 2. **只能用在一个上下文的指令**：例如 `worker_processes` 只能在 `main`，`worker_connections` 只能在 `events`，`server_name` 只能在 `server`。放错位置会直接报 `directive is not allowed here`。
 3. **有些指令的继承规则特殊**：如 `root` 在 `location` 里写了就完全替换外层；`proxy_pass` 不继承。
+
+### 指令作用域与继承
+
+```mermaid
+flowchart TD
+    M[main 全局<br/>user / worker_processes / error_log] --> E[events<br/>worker_connections]
+    M --> H[http<br/>sendfile / gzip / client_max_body_size / log_format]
+    H --> S[server<br/>listen / server_name / root / index / error_page]
+    H --> UP[upstream<br/>server 节点 / 负载策略]
+    S --> L[location<br/>proxy_pass / try_files / expires / add_header]
+    L --> L2[嵌套 location]
+
+    H -.->|内层没写 → 继承外层值| S
+    S -.->|内层写了 → 覆盖外层| L
+    H -.->|数组型指令 add_header/access_log/listen → 并存| L
+```
+
+图解说明：
+
+- 实线是「包含关系」，虚线是「值的流动方向」：默认值从外层流向内层，内层写了就挡住。
+- **覆盖型**（如 `client_max_body_size`、`root`）：内层写了就完全替换外层，外层值在该内层失效。
+- **并存型**（如 `add_header`、`access_log`、`listen`）：内层写了会与外层同时生效；但 `add_header` 是个例外陷阱——location 里一旦写了 `add_header`，外层所有 `add_header` 在该 location 下全部失效。
+- 排查「配置明明写了却不生效」，第一步永远是确认「实际生效的是哪一层」，用 `nginx -T` 展开 include 后再看。
+
+```text
+覆盖 vs 并存（同一个请求看到的最终结果）
+
+  http   { client_max_body_size 8m;  add_header X-B 2; }
+    server {
+             add_header X-A 1;                 ← 与外层 X-B 并存
+             location /upload/ {
+                 client_max_body_size 200m;    ← 覆盖外层的 8m
+                 add_header X-C 3;             ← ⚠ 外层 X-A、X-B 在此 location 全部失效
+             }
+    }
+
+  结果：
+    location /other/   →  body 上限 8m，响应头 X-A + X-B
+    location /upload/  →  body 上限 200m，响应头只有 X-C
+```
+
+图解说明：
+
+- 覆盖型指令的规则简单：「最近的那一层说了算」，写在内层只为局部例外。
+- 并存型指令最容易误判：以为内层会覆盖，实际是追加，所以 `add_header` 的失效行为才显得「神秘」。
+- 应对办法：在内层 location 里把需要保留的外层响应头**重新写一遍**，或干脆把公共头只写在最外层、内层不写。
 
 ### 2.3 变量
 
@@ -327,6 +441,27 @@ server {
 
 命名捕获组 `(?<name>...)` 捕获到的值可以在后面用 `$name` 引用。
 
+```mermaid
+flowchart TD
+    A[请求到达 携带 Host: mail.a.example.com] --> B{有精确匹配的 server_name?}
+    B -->|是| C[命中该 server]
+    B -->|否| D{有通配符匹配?<br/>*.example.com / mail.*}
+    D -->|是| E[取最长通配符的那个]
+    D -->|否| F{有正则 server_name 匹配?}
+    F -->|是| G[取书写顺序上第一个匹配的正则]
+    F -->|否| H[落到 default_server<br/>或该端口第一个 server]
+    E --> C
+    G --> C
+    H --> I[建议 server_name _ + return 444 兜底]
+```
+
+图解说明：
+
+- 四级优先级从高到低：精确 > 最长通配 > 首个正则 > 默认虚拟主机，注意它与书写顺序**只在正则之间**有关。
+- 通配符是「选最长的」：同时有 `*.example.com` 与 `mail.*` 时，谁匹配的部分更长谁赢。
+- 正则是「先写先赢」：多个正则都能匹配时，写在前面的胜出，调整顺序就能改变结果。
+- 兜底 server 非常重要：没有它时，非法 Host 会落到该端口的第一个 server，可能把内部站点内容暴露出去。
+
 ### 6.3 root 与 index
 
 - `root /data/www/example;` 决定请求 URI 映射到文件系统的哪个目录：访问 `/a/b.html` 对应 `/data/www/example/a/b.html`；
@@ -364,6 +499,46 @@ Nginx 的处理顺序是：
 - `location /` 是兜底项，任何请求最终都能匹配到它；
 - `=` 精确匹配因为跳过其余流程，开销最小，适合高频的固定路径（如 `location = /health`）。
 
+```mermaid
+flowchart TD
+    A[请求 URI: /static/js/app.js] --> B{存在 location = 精确匹配?}
+    B -->|命中| Z1[立即使用 流程结束]
+    B -->|未命中| C[在所有前缀 location 中<br/>找出匹配最长的那个]
+    C --> D{这个最长前缀带 ^~ ?}
+    D -->|是| Z2[使用它 跳过所有正则]
+    D -->|否| E[按书写顺序逐个尝试<br/>正则 location ~ / ~*]
+    E --> F{有正则匹配?}
+    F -->|是 第一个| Z3[使用该正则 location]
+    F -->|否| Z4[回到第 2 步找到的<br/>最长前缀 location]
+```
+
+图解说明：
+
+- 决策只有三层：**精确 `=` → 最长前缀（带 `^~` 则止步）→ 正则按书写顺序 → 回退到最长前缀**。
+- 「最长前缀」决定的是候选者，`^~` 只是给候选者加一个「别再往下看正则」的开关。
+- 正则之间**不看长短只看顺序**：把宽泛的正则写在前面会截走本该由前缀处理的请求。
+- `location /` 永远存在（作为兜底），任何请求最终都能匹配到它，所以它里面的规则会影响全站。
+
+```text
+举例：请求 /static/js/app.js
+
+  location =  /health            → 精确匹配？ 否（跳过）
+  location ^~ /static/           → 前缀匹配 ✓，长度 8
+  location ~  \.php$             → 正则，未匹配
+  location ~* \.(js|css)$        → 正则，匹配 ✓
+  location /                     → 前缀匹配，长度 1
+
+  第 2 步取最长前缀 → ^~ /static/（长度 8 > 1）
+  它带 ^~ → 直接使用，**不再检查 ~* \.(js|css)$**
+  ⇒ 命中 location ^~ /static/   （如果去掉 ^~，则会被正则截走）
+```
+
+图解说明：
+
+- 这个例子说明了 `^~` 的真正用途：**保护一段前缀路径不被某个宽泛的正则抢走**。
+- 如果同时存在 `location /static/`（不带 `^~`）与 `location ~* \.(js|css)$`，静态资源会被正则截走，导致 expires、root 等配置失效。
+- 实践口诀：静态目录一律用 `^~ /static/`，PHP 用 `~ \.php$`，健康检查用 `= /health`，其余交给 `location /` 兜底。
+
 ### 7.3 root 与 alias
 
 ```nginx
@@ -383,6 +558,26 @@ location /img/ {
 - `alias` 后面**建议带斜杠**，且 location 也带斜杠，两边保持一致，否则容易路径错乱；
 - 在 `alias` 内部使用 `try_files` 时要格外小心（历史上存在过路径拼接的坑），**尽量用 `root` 替代**；
 - `alias` 只能用于前缀 location，在正则 location 里用 alias 需要捕获组。
+
+```text
+root —— 把 URI 整段「追加」到 root 后面
+
+  location /img/ {  root /data;  }
+  请求 /img/a.png   →  /data  +  /img/a.png   = /data/img/a.png
+                       └── root 路径 ──┘└──── URI 原样保留 ────┘
+
+alias —— 用 alias 的值「替换掉」location 匹配到的那段前缀
+
+  location /img/ {  alias /data/images/;  }
+  请求 /img/a.png   →  /data/images/  +  a.png   = /data/images/a.png
+                       └── 替换掉 /img/ ──┘└─ 剩余部分 ─┘
+```
+
+图解说明：
+
+- 一句话记法：`root` 是「URI 前面加前缀」，`alias` 是「把匹配到的前缀换成别的目录」。
+- `alias` 要求 location 与 alias 的斜杠配对（都带或都不带），否则会拼出 `/data/imagesa.png` 这类错路径。
+- `root` 可写在 `http`/`server`/`location` 三层并被继承，`alias` 只能写在 location 里；**能用 `root` 就别用 `alias`**，尤其避免在 alias 里配合 `try_files`。
 
 ### 7.4 try_files
 
@@ -476,6 +671,53 @@ location /api/ {
 - 超时三个要分开看：建连、发送、读取；`proxy_read_timeout` 常被误解为「后端处理超时」，它实际是「两次读之间的最长间隔」。
 - `X-Forwarded-For` 用 `$proxy_add_x_forwarded_for` 而非 `$remote_addr`，这样才能在多级代理下保留完整的客户端 IP 链。
 - WebSocket 需要 `proxy_http_version 1.1` + `proxy_set_header Upgrade $http_upgrade;` + `proxy_set_header Connection "upgrade";`。
+
+```text
+proxy_pass 末尾带不带斜杠 —— 转发给后端的 URI 不同
+
+  location /api/ {
+      proxy_pass http://backend;      ← 无 URI
+  }
+  请求 /api/user?id=1  →  后端收到 /api/user?id=1     （原样转发）
+
+  location /api/ {
+      proxy_pass http://backend/;     ← 有 URI（只有一个 /）
+  }
+  请求 /api/user?id=1  →  后端收到 /user?id=1         （/api/ 被替换成 /）
+
+  典型错误：后端路由其实是 /api/user，配置却写成带斜杠 → 全部 404
+```
+
+图解说明：
+
+- 判断依据是 `proxy_pass` 后面**有没有跟 URI 部分**（哪怕只是一个 `/`），而不是域名后有没有路径。
+- 无 URI 时 Nginx 原样透传原始 URI，最不容易出错，也是推荐写法。
+- 有 URI 时会把 location 匹配到的前缀替换掉；**在正则 location 里不允许写带 URI 的 proxy_pass**，会直接报配置错误。
+- 排查 404 时先 `curl` 后端确认它期望的路径，再对照这一条判断斜杠写错没有。
+
+```text
+三个超时分别卡在哪一段（Nginx → 后端）
+
+  Nginx ──①connect──▶ 后端
+         │  proxy_connect_timeout   建连失败/超时 → 换节点（error）
+         │
+  Nginx ──②send──▶ 后端
+         │  proxy_send_timeout      两次写之间没进展 → timeout
+         │
+  Nginx ◀──③read─── 后端
+            proxy_read_timeout      两次读之间没进展 → timeout
+                                    ⚠ 不是「响应总时长上限」
+
+  失败后按 proxy_next_upstream 决定是否换下一个节点重试
+  受 proxy_next_upstream_tries / proxy_next_upstream_timeout 收敛
+```
+
+图解说明：
+
+- `proxy_read_timeout` 最常被误解：它是**两次读操作之间的间隔上限**，后端只要持续吐数据就不算超时；把它设成 1 秒会误杀慢接口。
+- `proxy_next_upstream` 定义「什么算失败」，默认值 `error timeout`；加上 `http_502 http_503 http_504` 才会对上游返回的 5xx 换节点。
+- 重试必须考虑幂等性：POST 下单、支付回调被重试会造成重复数据，非幂等请求默认不会被重试。
+- `proxy_next_upstream_tries` / `proxy_next_upstream_timeout` 是防「重试风暴」的闸门，后端整体变慢时尤其重要。
 
 ---
 
@@ -644,6 +886,34 @@ nginx -s stop       # 立即停止
 4. **看 access_log**：加上 `$request_time`、`$upstream_response_time`、`$upstream_addr`、`$upstream_status`，一次请求的「谁处理的、慢在哪」一目了然。
 5. **确认文件权限**：`user` 指定的账号要对站点目录有 `x`（穿越）与 `r`（读取）权限，对日志与缓存目录有写权限。
 6. **确认模块可用**：`nginx -V` 里没有 `--with-http_ssl_module` 就配不了 HTTPS，reload 会直接失败。
+
+```mermaid
+flowchart TD
+    A[改完配置 行为不符合预期] --> B[nginx -t]
+    B -->|报错| C[按文件+行号修<br/>漏分号 / 括号 / 指令放错上下文]
+    B -->|通过| D[nginx -s reload]
+    C --> B
+    D --> E[nginx -T 打印展开 include 后的完整配置]
+    E --> F{问题类型?}
+    F -->|不生效| G[确认是否被后加载的 include 覆盖<br/>或数组型指令并存]
+    F -->|404| H[查 root/alias 路径<br/>proxy_pass 斜杠 / 文件权限]
+    F -->|403| I[user 对站点目录缺 x/r 权限]
+    F -->|413| J[调大 client_max_body_size<br/>注意内层覆盖]
+    F -->|502/504| K[看 error_log<br/>后端存活 / 超时设置]
+    G --> L[看 error_log 临时调 info/warn]
+    H --> L
+    I --> L
+    J --> L
+    K --> L
+    L --> M[access_log 加 $request_time<br/>$upstream_response_time 复现定位]
+```
+
+图解说明：
+
+- `nginx -t` 是第一道闸门，任何改动都必须先过它再 reload，避免把线上配置改坏。
+- `nginx -T` 解决「我以为生效的配置」与「实际生效的配置」不一致的问题，尤其是多文件 include 的场景。
+- 状态码是分类器：404 查路径、403 查权限、413 查大小限制、502/504 查后端与超时。
+- 最后一步永远是日志：`$request_time` 与 `$upstream_response_time` 的差值能直接回答「慢在 Nginx 还是慢在后端」。
 
 ---
 

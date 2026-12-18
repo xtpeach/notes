@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Java<Java编程思想>
 
+> **一句话**：《Java 编程思想》真正想传达的不是 API 清单，而是一条主线——**用对象与类型建模问题域，用访问控制与多态隔离变化，用异常与泛型保证正确性，用容器与并发应对规模**。
+
 《Java 编程思想》（Thinking in Java，Bruce Eckel 著）是 Java 领域最具影响力的入门与进阶读物之一。本篇笔记按原书章节顺序，记录每一章的核心命题与作者想要传达的思想，作为通读全书时的索引与复盘提纲。后面各章的详细笔记会另开篇章。
 
 > 说明：原书有多个版本（第二版基于 JDK 1.4 之前、第四版基于 Java 5/6，英文第五版（On Java 8）基于 Java 8）。涉及具体语法特性（如泛型、注解、枚举、Lambda）时，**以具体版本为准**。
@@ -21,6 +23,62 @@ source: OneNote 本地全文索引导出
 4. **高级主题**（第 21～22 章）：并发、图形化用户界面。
 
 贯穿全书的有一条主线：**用对象、类型、接口来组织代码，用访问控制与多态来控制变化，用异常与泛型来保证正确性，用容器与并发来应对规模**。
+
+```mermaid
+mindmap
+  root((Thinking in Java))
+    语言基础 1-7
+      1 对象导论
+      2 一切都是对象
+      3 操作符
+      4 控制执行流程
+      5 初始化与清理
+      6 访问权限控制
+      7 复用类
+    面向对象核心 8-10
+      8 多态
+      9 接口
+      10 内部类
+    语言设施与类库 11-20
+      11 持有对象
+      12 异常处理
+      13 字符串
+      14 类型信息
+      15 泛型
+      16 数组
+      17 容器深入研究
+      18 Java I/O 系统
+      19 枚举类型
+      20 注解
+    高级主题 21-22
+      21 并发
+      22 图形化用户界面
+```
+
+图解说明：
+
+- 四个层次是**递进**而非并列：前 7 章建立对象思维，8～10 章给出隔离变化的手段，11～20 章是工程设施，最后两章处理规模与界面。
+- 每一层都在回答同一个问题的不同侧面：「怎么把会变的部分和不变的部分分开」。
+- 遇到具体问题时可以按图索骥：语法层面查 3～5 章，设计层面查 6～10 章，类库层面查 11～20 章。
+
+```mermaid
+flowchart TD
+    A[读第 1 章 对象导论<br/>建立 OOP 直觉] --> B[第 2~5 章<br/>对象 / 操作符 / 流程 / 初始化]
+    B --> C[第 6~7 章<br/>访问控制 + 复用类]
+    C --> D[第 8~10 章<br/>多态 / 接口 / 内部类]
+    D --> E[第 11~13 章<br/>容器 / 异常 / 字符串]
+    E --> F[第 14~15 章<br/>类型信息 + 泛型]
+    F --> G[第 16~20 章<br/>数组 / 容器深入 / I/O / 枚举 / 注解]
+    G --> H[第 21~22 章<br/>并发 / GUI]
+    D -.->|急用可先跳| E
+    F -.->|可与 17 章对照读| G
+```
+
+图解说明：
+
+- 推荐顺序就是原书顺序：先有对象模型（1～2 章），再学语法（3～5 章），最后才谈设计与复用（6～10 章）。
+- 有实际项目经验的人可以从第 6 章切入，直接读访问控制、多态与接口，再回头补 3～5 章的语法细节。
+- 第 15 章泛型与第 17 章容器深入建议对照读：泛型解释「容器为什么安全」，容器深入解释「容器怎么实现」。
 
 ---
 
@@ -173,6 +231,43 @@ C++ 引入了构造器（constructor）的概念，这是一个在创建对象�
 
 ---
 
+```mermaid
+classDiagram
+    class Shape {
+        <<abstract>>
+        +area() double
+    }
+    class Circle {
+        -double r
+        +area() double
+    }
+    class Rect {
+        -double w
+        -double h
+        +area() double
+    }
+    class Drawable {
+        <<interface>>
+        +draw() void
+    }
+    class Canvas {
+        -List~Drawable~ items
+        +add(Drawable d) void
+    }
+    Shape <|-- Circle
+    Shape <|-- Rect
+    Drawable <|.. Circle
+    Drawable <|.. Rect
+    Canvas o-- Drawable : 组合（has-a）
+    note for Canvas "调用方只依赖 Drawable 接口<br/>新增图形无需改 Canvas —— 这就是可扩展"
+```
+
+图解说明：
+
+- 这张图把第 6～10 章串成一体：访问控制决定字段对谁可见，继承与接口决定类型关系，组合决定对象之间怎么协作。
+- **多态**体现在 `Canvas` 只持有 `Drawable`：运行时实际调用哪个 `draw()` 由对象真实类型决定，调用方代码不需要改。
+- **组合优于继承**体现在 `Canvas` 用「有一个」而非「是一个」：想复用绘制能力不需要继承 `Drawable` 的实现，耦合更弱。
+
 ## 第十一章 持有对象
 
 通常，程序只有在运行时才知道要创建新对象。在此之前，不会知道所需要对象的数量，甚至不知道确切的类型。为解决这个普遍的编程问题，需要在任意时刻和任意位置创建任意数量的对象。所以，就不能依靠创建命名的引用来持有一个对象，因为你不知道实际上会需要多少这样的引用。
@@ -190,6 +285,53 @@ C++ 引入了构造器（constructor）的概念，这是一个在创建对象�
 
 ---
 
+```mermaid
+classDiagram
+    class Iterable~T~ {
+        <<interface>>
+        +iterator() Iterator~T~
+    }
+    class Collection~T~ {
+        <<interface>>
+    }
+    class List~T~ {
+        <<interface>>
+    }
+    class Set~T~ {
+        <<interface>>
+    }
+    class Queue~T~ {
+        <<interface>>
+    }
+    class Map~K,V~ {
+        <<interface>>
+    }
+    class ArrayList~T~
+    class LinkedList~T~
+    class HashSet~T~
+    class TreeSet~T~
+    class HashMap~K,V~
+    class TreeMap~K,V~
+    Iterable~T~ <|-- Collection~T~
+    Collection~T~ <|-- List~T~
+    Collection~T~ <|-- Set~T~
+    Collection~T~ <|-- Queue~T~
+    List~T~ <|.. ArrayList~T~
+    List~T~ <|.. LinkedList~T~
+    Set~T~ <|.. HashSet~T~
+    Set~T~ <|.. TreeSet~T~
+    Queue~T~ <|.. LinkedList~T~
+    Map~K,V~ <|.. HashMap~K,V~
+    Map~K,V~ <|.. TreeMap~K,V~
+    note for Map~K,V~ "Map 不属于 Collection<br/>是独立的键值对体系"
+```
+
+图解说明：
+
+- 容器框架的分层很清晰：`Iterable` → `Collection` → `List`/`Set`/`Queue` 三支，`Map` 因为不提供「集合语义」而独立在体系之外。
+- 选型只需问三个问题：要顺序吗（`List`）、要唯一吗（`Set`）、要按键取值吗（`Map`），再叠加排序/插入顺序/并发等需求。
+- 泛型参数贯穿整张图（`List<T>`），它把类型错误从运行期提前到编译期，是第 15 章泛型的直接应用场景。
+
 ## 第十二章 通过异常处理错误
 
 发现错误的理想时机是在编译阶段，也就是在你试图运行程序之前。然而，编译期间并不能找出所有的错误，余下的问题必须在运行期间解决。这就需要错误源能通过某种方式，把适当的信息传递给某个接收者——该接收者将知道如何正确处理这个问题。
@@ -204,6 +346,29 @@ C++ 引入了构造器（constructor）的概念，这是一个在创建对象�
 - Java 7 起支持多重 catch（`catch (A | B e)`）与 try-with-resources 自动关闭；`finally` 中的 `return` 会吞掉异常，应避免。
 
 ---
+
+```text
+异常体系与「要不要 catch」的判断
+
+                    Throwable
+                    /       \
+              Error            Exception
+         (JVM 级严重错误)      /        \
+         OutOfMemoryError   受检异常    RuntimeException（非受检）
+         StackOverflowError  IOException   ├─ NullPointerException
+                             SQLException  ├─ IndexOutOfBoundsException
+                             (必须 catch   ├─ ClassCastException
+                              或 throws)   └─ IllegalArgumentException
+
+  编译期强制处理？   ✗ 不强制          ✓ 强制            ✗ 不强制
+  典型处理方式      不捕获，直接崩     catch 或 throws   修代码，而不是 catch
+```
+
+图解说明：
+
+- 判断「该不该 catch」先看分支：**Error 不捕获**（通常无恢复手段），**受检异常必须处理**（调用方有恢复能力），**非受检异常应修代码**。
+- 吞异常（`catch (Exception e) {}`）会让根因丢失，必须处理时至少保留异常链（`initCause` 或带 cause 的构造器）。
+- `finally` 中写 `return` 会吞掉 try 块里抛出的异常，是常见但极隐蔽的坑；资源关闭应交给 try-with-resources。
 
 ## 第十三章 字符串
 
@@ -339,6 +504,39 @@ Java 类库的设计者通过创建大量的类来解决输入/输出（I/O）�
 - 并发的核心难点是**原子性与可见性**以及**死锁**；应尽量减少共享可变状态（不可变对象、线程封闭）。
 
 ---
+
+```mermaid
+flowchart LR
+    subgraph T["线程基本操作"]
+        A1[Thread / Runnable]
+        A2[守护线程 daemon]
+        A3[join / ThreadLocal]
+    end
+    subgraph S["共享资源安全"]
+        B1[synchronized 内置锁]
+        B2[volatile 可见性]
+        B3[Lock / ReentrantLock]
+        B4[AtomicXxx 原子类]
+    end
+    subgraph C["线程协作"]
+        C1[wait / notify]
+        C2[Condition]
+        C3[CountDownLatch / CyclicBarrier / Semaphore]
+    end
+    subgraph P["规模化"]
+        D1[Executor 线程池]
+        D2[Future / CompletableFuture]
+        D3[并发容器 ConcurrentHashMap / BlockingQueue]
+    end
+    T --> S --> C --> P
+    P -.->|优先用高层抽象| T
+```
+
+图解说明：
+
+- 学习顺序是自底向上的：先会创建线程，再解决竞争，再处理协作，最后才用线程池把前两层的复杂度封装掉。
+- 生产环境的推荐做法是**直接用 `Executor` 与并发容器**，手写 `wait/notify` 与「容器 + synchronized」已不划算。
+- 三个核心难点始终是原子性、可见性与死锁；减少共享可变状态（不可变对象、线程封闭）比加锁更有效。
 
 ## 第二十二章 图形化用户界面
 

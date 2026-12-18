@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Jenkins<安装>
 
+> **一句话**：Jenkins 是一个 Java Web 应用，装它只要「拿到 WAR 或软件包 → 启动 → 用 `initialAdminPassword` 解锁 → 装插件建管理员」四步，真正要长期关心的是 `JENKINS_HOME` 这个唯一数据目录。
+
 ## 1. 背景与前置条件
 
 Jenkins 是目前最主流的开源持续集成／持续交付（CI/CD）服务器，源自 Hudson 项目，以「插件生态」著称。理解它的安装方式，本质上是理解三件事：
@@ -21,6 +23,28 @@ Jenkins 是目前最主流的开源持续集成／持续交付（CI/CD）服务�
 - 已安装与所用 Jenkins 版本匹配的 JDK。Jenkins 对 JDK 版本要求随发行版变化，较新的 LTS 版本要求 Java 17 或 21。**以具体版本的官方说明为准**，不要凭经验装 JDK 8。
 - 具备管理员权限（安装系统服务、开放端口时需要）。
 - 网络可访问 Jenkins Update Center（否则插件安装会失败，详见第 6 节）。
+
+```mermaid
+flowchart TD
+    J[Jenkins 本体<br/>几乎不含功能] --> W[jenkins.war]
+    J --> P[系统软件包<br/>apt / yum / rpm / msi]
+    J --> D[容器镜像]
+    W --> W1[丢进 Tomcat webapps]
+    W --> W2[java -jar 直接启动]
+    P --> P1[自动建 jenkins 用户<br/>注册 systemd 服务]
+    D --> D1[挂载 JENKINS_HOME 持久化]
+    W1 --> H[JENKINS_HOME<br/>~/.jenkins]
+    W2 --> H
+    P1 --> H2[JENKINS_HOME<br/>/var/lib/jenkins]
+    D1 --> H
+    H --> PL[插件中心 Update Center<br/>Git / Pipeline / 凭据 / 通知]
+```
+
+图解说明：
+
+- 三种交付形态（WAR / 软件包 / 镜像）**只是启动方式不同**，底下跑的是同一份 Jenkins，配置与数据都落在 `JENKINS_HOME`。
+- 换启动方式不会自动迁移数据：Tomcat 部署时数据仍在 `~/.jenkins`，删掉 `webapps/jenkins/` 不会清空 Jenkins。
+- 插件是功能来源，所以「插件能否下载」直接决定装完之后能不能用，比安装本身更容易卡住。
 
 ## 2. 下载 jenkins.war 包
 
@@ -84,6 +108,32 @@ sudo systemctl status jenkins
 sudo journalctl -u jenkins -f
 ```
 
+```mermaid
+flowchart TD
+    A[下载 jenkins.war LTS] --> B{怎么启动?}
+    B -->|Tomcat| C[cp 到 webapps<br/>startup.sh]
+    B -->|直接运行| D[java -jar jenkins.war --httpPort=8080]
+    B -->|软件包| E[systemd 托管]
+    C --> F[首次启动慢<br/>解压 WAR + 拉 Update Center 索引]
+    D --> F
+    E --> F
+    F --> G[访问 /jenkins/ 出现 Unlock Jenkins]
+    G --> H[cat secrets/initialAdminPassword]
+    H --> I{插件能下载吗?}
+    I -->|能| J[Install suggested plugins]
+    I -->|不能| K[Skip Plugin Installations<br/>之后离线上传 .hpi]
+    J --> L[创建第一个管理员用户]
+    K --> L
+    L --> M[配置实例 URL]
+    M --> N[Start using Jenkins]
+```
+
+图解说明：
+
+- 分叉点只有两个：**启动方式**（决定端口和访问路径）与**插件是否可下载**（决定走在线还是离线安装）。
+- 「首次启动很慢」是正常现象，卡在解压 WAR 与拉取 Update Center 索引，不是死机。
+- 跳过插件安装只是权宜之计：进入系统后仍需在 Manage Plugins 里补装，否则新建 Pipeline 任务会因依赖缺失而报错。
+
 ## 3. 初始化配置
 
 登入 `http://localhost:8080/jenkins`，进入 Jenkins 初始化页面。**第一次启动时间可能有点长，耐心等待**——Jenkins 需要解压 WAR、初始化插件目录、加载 Update Center 索引，机器较慢时可能耗时数分钟。
@@ -101,6 +151,29 @@ type $env:USERPROFILE\.jenkins\secrets\initialAdminPassword
 ```
 
 该文件在首次启动时自动生成，内容是一段 32 位十六进制字符串。用 root 以外的用户运行时，路径中的 `root` 要换成对应用户名；若设置了 `JENKINS_HOME`，路径前缀随之变化。**注意这个文件权限通常为 600，只有属主可读**，用普通用户 `cat` 报 Permission denied 时需要 `sudo`。
+
+```text
+初始密码藏在哪儿（路径由 JENKINS_HOME 决定）
+
+  未设置环境变量            设置了 JENKINS_HOME=/data/jenkins_home
+  ─────────────────         ────────────────────────────────
+  ~/.jenkins/               /data/jenkins_home/
+    └── secrets/              └── secrets/
+          └── initialAdminPassword     └── initialAdminPassword
+
+  Linux  : cat ~/.jenkins/secrets/initialAdminPassword
+  root   : cat /root/.jenkins/secrets/initialAdminPassword
+  Windows: type %USERPROFILE%\.jenkins\secrets\initialAdminPassword
+
+  权限 600 → 普通用户 cat 报 Permission denied，需要 sudo
+  Tomcat 部署不会改变这个位置（不是 webapps/jenkins/）
+```
+
+图解说明：
+
+- 密码文件永远在 `JENKINS_HOME/secrets/` 下，换启动方式、换 Tomcat 都不影响它的位置。
+- 页面提示的路径与 `JENKINS_HOME` 一致；如果找不到文件，先确认自己是不是用错了用户（root 与普通用户的家目录不同）。
+- 该文件权限通常为 600，属主之外不可读；用错用户时不是「文件不存在」而是 Permission denied。
 
 ## 4. 安装插件
 
@@ -150,6 +223,29 @@ type $env:USERPROFILE\.jenkins\secrets\initialAdminPassword
 4. **离线安装插件**：在可联网机器上从插件页面下载 `.hpi` 文件（注意还要下载其依赖插件），然后在 Manage Plugins → Advanced 中通过「Deploy Plugin」（上传插件）功能上传。**依赖关系需要自行补齐**，否则插件会启动失败。
 5. **完全跳过向导**：启动参数加 `-Djenkins.install.runSetupWizard=false` 可以跳过初始化向导直接进入系统。该参数名与行为随版本变化，**以具体版本为准**，生产环境慎用。
 
+```mermaid
+flowchart TD
+    A[插件下载失败 / 列表一直转圈] --> B{curl -I https://updates.jenkins.io/<br/>update-center.json 通吗?}
+    B -->|不通| C[网络或 DNS 问题<br/>先解决出站访问]
+    B -->|通| D{是否需要代理?}
+    C --> D
+    D -->|是| E[Manage Plugins → Advanced<br/>配置 HTTP Proxy]
+    D -->|否| F{默认 Update Center 慢或被拦?}
+    E --> F
+    F -->|是| G[改 Update Site 为镜像地址<br/>Submit → Check now]
+    F -->|否| H[看具体报错<br/>Connection refused / Read timed out / SSL]
+    G --> I{刷新后插件列表出来了吗?}
+    H --> I
+    I -->|是| J[正常安装]
+    I -->|否| K[内网离线：下载 .hpi 及依赖<br/>Advanced → Deploy Plugin]
+```
+
+图解说明：
+
+- 排查顺序是「先网络、再代理、再换源、最后离线」，不要一上来就改镜像地址。
+- 换 Update Site 后必须点「Submit」再点「Check now」，只保存不刷新索引，列表依然是旧的。
+- 离线上传 `.hpi` 时**依赖插件要自己补齐**，漏依赖会导致插件安装成功但启动失败。
+
 ### 6.2 端口与防火墙
 
 - Tomcat 部署时端口在 `server.xml`；WAR 直启时用 `--httpPort`。
@@ -198,6 +294,59 @@ type $env:USERPROFILE\.jenkins\secrets\initialAdminPassword
 2. **更稳妥的方式**：用 Jenkins 自带的「备份插件」或 `thinBackup` 之类的插件做增量备份，避免备份到一半时数据不一致。插件名与用法随版本变化，**以实际可用的插件版本为准**。
 3. **迁移到新机器**：在新机器上安装同版本 Jenkins → 停服务 → 用旧 `JENKINS_HOME` 覆盖 → 启动。**跨大版本迁移前先在测试环境验证插件兼容性**，必要时先在旧环境升级到中间版本。
 4. **清理空间**：删除 `jobs/<任务名>/builds/` 下过期构建，或在任务配置里设置「丢弃旧的构建」，可显著释放磁盘。
+
+## 7.1 补充：CI 流水线与 Jenkins 概念的对应关系
+
+装完 Jenkins 之后，真正干活的是流水线。把 CI 的各个阶段与 Jenkins 的概念对上号，能快速理解前面每一处配置到底为谁服务：
+
+```mermaid
+flowchart LR
+    subgraph CI["CI 流水线阶段"]
+        S1[代码提交] --> S2[检出] --> S3[编译] --> S4[单元测试] --> S5[打包] --> S6[归档制品] --> S7[部署]
+    end
+    subgraph JK["Jenkins 侧概念"]
+        N1[Webhook / 定时触发器]
+        N2[任务 workspace<br/>+ SCM 配置]
+        N3[Tools 里的 JDK / Maven]
+        N4[构建步骤 sh mvn test]
+        N5[构建步骤 sh mvn package]
+        N6[归档制品 / 制品库]
+        N7[凭据 + 节点 Agent]
+    end
+    S1 -.-> N1
+    S2 -.-> N2
+    S3 -.-> N3
+    S4 -.-> N4
+    S5 -.-> N5
+    S6 -.-> N6
+    S7 -.-> N7
+```
+
+图解说明：
+
+- 流水线每个阶段都对应一类 Jenkins 配置：**触发器**（何时跑）、**Tools**（用什么工具链）、**构建步骤**（跑什么命令）、**凭据**（用什么身份部署）。
+- 因此「新建任务报找不到 `java`／`mvn`」几乎总是 Tools 没配，而不是系统 `PATH` 的问题——Jenkins 建议显式指定安装路径。
+- 阶段跑在**节点（Agent）**上；多实例共存或跨机器构建时，节点与 `JENKINS_HOME` 的归属决定了产物与凭据放在哪。
+
+```mermaid
+stateDiagram-v2
+    [*] --> 空闲
+    空闲 --> 排队: 触发（webhook / 定时 / 手动）
+    排队 --> 执行中: 拿到节点 executor
+    执行中 --> 成功: 所有 stage 通过
+    执行中 --> 失败: 某 step 非零退出 / 测试失败
+    执行中 --> 中止: 人工 abort / 超时
+    失败 --> 空闲: 修复后重新触发
+    成功 --> 空闲
+    中止 --> 空闲
+    空闲 --> [*]
+```
+
+图解说明：
+
+- 一次构建的生命周期是「排队 → 执行 → 成功/失败/中止」，`jobs/<任务>/builds/` 里保存的就是每一次的状态与日志。
+- 「排队」阶段变长通常意味着 executor 不足或节点离线，而不是任务本身慢。
+- 磁盘持续增长的元凶是 `builds/` 下的历史记录与产物，应在任务配置里设置「丢弃旧的构建」保留策略。
 
 ## 8. 安装完成验证清单
 

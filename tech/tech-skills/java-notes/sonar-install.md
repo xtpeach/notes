@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Sonar<安装>
 
+> **一句话**：SonarQube = 服务端 + 外部数据库 + 扫描器 + 插件四件套；装完服务端只是第一步，跑通一次扫描并接上质量门才算部署完成。
+
 Sonar<安装>
 
 ## 一、背景：Sonar 是什么、为什么要装
@@ -23,6 +25,45 @@ Sonar（通常指 **SonarQube**，旧称 Sonar）是一套开源的代码质量�
 | **插件** | 提供语言解析器与规则集（Java、C#、C++、JS、Python 等） |
 
 本篇笔记记录的是**在 Windows 本地环境把 SonarQube 5.3 跑起来**的完整过程（使用 MySQL 作为外部数据库）。文末会说明新版本的差异。
+
+四件套之间的关系画出来是这样的：
+
+```mermaid
+flowchart LR
+    subgraph CLIENT["扫描侧（CI 节点 / 本地）"]
+        direction TB
+        SRC["项目源码<br/>src/main/java"] --> SC["Scanner<br/>sonar-scanner / mvn sonar:sonar"]
+        SC --> PL["语言解析器插件<br/>Java / JS / C# / Python ..."]
+        SC --> COV["覆盖率报告<br/>JaCoCo xml"]
+    end
+    subgraph SERVER["SonarQube Server"]
+        direction TB
+        WEB["Web 服务<br/>:9000 控制台"]
+        CE["Compute Engine<br/>异步处理报告"]
+        ES["搜索引擎<br/>ES 索引"]
+        RULE["规则库<br/>Quality Profile"]
+    end
+    DB[("外部数据库<br/>MySQL / PostgreSQL<br/>规则、问题、快照、度量")]
+    SC -->|上传分析报告| CE
+    CE --> DB
+    CE --> ES
+    CE --> RULE
+    WEB --> DB
+    WEB --> ES
+    WEB --> RULE
+    WEB --> QG["质量门判定<br/>Quality Gate"]
+    QG -->|通过/不通过| CI["CI 流水线<br/>waitForQualityGate"]
+    QG --> DASH["项目仪表盘<br/>问题 / 重复率 / 覆盖率 / 复杂度"]
+```
+
+图解说明：
+
+- 扫描器**只负责分析并上传报告**，真正的规则判定与入库在服务端的计算引擎里异步完成。
+- 数据库是唯一的「事实来源」：规则、问题、快照、度量全在库里，备份只需要备份数据库。
+- Web 与 CE 是两类角色：多实例部署时 Web 可以水平扩展，但只能有一个节点承担 CE。
+- 质量门是连接 SonarQube 与 CI 的关键部件——它把「代码质量」翻译成流水线可以判断的通过/失败。
+
+
 
 ## 二、下载
 
@@ -135,6 +176,35 @@ cd D:\sonar\sonarqube-5.3\sonarqube-5.3\bin\windows-x86-64
 StartSonar.bat
 ```
 
+启动过程可以拆成几个必须依次通过的关卡，任何一关失败都会在控制台给出明确原因：
+
+```mermaid
+flowchart TD
+    A[运行 StartSonar.bat / sonar.sh start] --> B{Wrapper 找到 JVM?<br/>JDK 版本是否符合要求}
+    B -->|否| B1["失败：类加载/反射错误<br/>5.x 需 JDK 8，检查 JAVA_HOME"]
+    B -->|是| C{读取 conf/sonar.properties<br/>JDBC 配置}
+    C --> D{能连上数据库?}
+    D -->|认证失败| D1["账号密码或权限不足<br/>检查 GRANT 与 bind-address"]
+    D -->|库不存在| D2["CREATE DATABASE sonar"]
+    D -->|字符集/引擎不符| D3["必须是 utf8 + utf8_bin + InnoDB"]
+    D -->|连接超时| D4["网络/防火墙/3306 未放行"]
+    D -->|是| E{首次启动 DB Migration}
+    E -->|进行中| E1["自动建几十张表，耗时数分钟<br/>切勿中断"]
+    E -->|完成| F{插件加载}
+    F -->|异常| F1["看 sonar.log<br/>插件与版本不兼容"]
+    F -->|正常| G{9000 端口可用?}
+    G -->|被占用| G1["改 sonar.web.port"]
+    G -->|可用| H[Web 服务就绪<br/>http://localhost:9000]
+    H --> I[首次登录 admin/admin → 立即改密<br/>生成分析 Token]
+```
+
+图解说明：
+
+- 启动是一条**串行校验链**：JVM → 配置 → 数据库连接 → 迁移 → 插件 → 端口，任何一步不过都会中断并给出原因。
+- 数据库这一关失败原因最杂（认证、库不存在、字符集、引擎、网络），但报错信息通常足够定位。
+- 首次启动的 DB Migration 耗时数分钟属正常，**中途关窗口会留下半成品数据库状态**。
+- 登录后的三件事（改密、确认数据库类型不是 H2、生成 Token）是把演示环境变成可用环境的关键。
+
 **启动过程观察要点：**
 
 1. 控制台会先打印 SonarQube 版本与环境信息，随后通过 Wrapper 启动 JVM。
@@ -153,6 +223,40 @@ StartSonar.bat
 ## 五、典型使用流程：跑通第一次分析
 
 服务装好后，验证「扫描 → 入库 → 看报告」这条链路是否通畅。以 Java 项目为例：
+
+这条链路的完整时序（注意报告是**异步**入库的）：
+
+```mermaid
+sequenceDiagram
+    participant D as 开发者 / CI
+    participant S as Scanner
+    participant W as SonarQube Web :9000
+    participant C as Compute Engine
+    participant DB as 数据库
+    D->>S: 执行 sonar-scanner（或 mvn sonar:sonar）
+    S->>W: 认证（Token）并拉取项目配置与 Quality Profile
+    W-->>S: 返回规则集与项目 key 校验结果
+    S->>S: 解析源码 → 匹配规则 → 计算度量
+    S->>W: 上传分析报告（ANALYSIS SUCCESSFUL）
+    W->>C: 报告进入 CE 队列
+    Note over C: 异步处理，大项目需等待
+    C->>DB: 写入 issues / snapshots / measures
+    C->>C: 执行质量门判定
+    C-->>W: 任务完成
+    W-->>D: 仪表盘可查看；CI 侧 waitForQualityGate 拿到结果
+    alt 质量门未通过
+        W-->>D: 流水线中断（abortPipeline）
+    end
+```
+
+图解说明：
+
+- 扫描器先向服务端**拉取规则集**（Quality Profile）再分析，所以服务端没起来或还在启动时，扫描会卡在 `Load project quality profiles`。
+- 上传成功（`ANALYSIS SUCCESSFUL`）不等于结果立即可见——CE 是异步处理队列，界面要等任务完成。
+- 质量门判定发生在 CE 阶段，CI 里的 `waitForQualityGate` 必须阻塞等待，否则会拿到「还没算完」的空结果。
+- 这条链路上任一环断开都有明确报错：401 是 Token，缺 projectKey 是参数，乱码是编码，卡在 Load profiles 是服务端未就绪。
+
+
 
 ```bash
 # 1. 下载并解压 sonar-scanner，配置 conf/sonar-scanner.properties 指向服务端
@@ -191,6 +295,29 @@ INFO: ANALYSIS SUCCESSFUL, you can browse http://localhost:9000/dashboard/index/
 | 覆盖率为空 | 未接入覆盖率报告（Java 需 JaCoCo 报告，由构建插件注入 `sonar.coverage.jacoco.xmlReportPaths`） |
 | 扫描卡在 `Load project quality profiles` | 服务端仍在启动或 CE 队列阻塞 |
 
+扫描报错时的定位路径：
+
+```mermaid
+flowchart TD
+    A[sonar-scanner 执行失败或结果异常] --> B{报什么?}
+    B -->|Not authorized / 401| C[Token 无效或未传<br/>确认 sonar.login 用的是 Token]
+    B -->|Project key is missing| D[未传 -Dsonar.projectKey<br/>或未写 sonar-project.properties]
+    B -->|卡在 Load project quality profiles| E{服务端状态?}
+    E -->|还在启动| E1[等 Web 就绪再扫]
+    E -->|CE 队列阻塞| E2[看 ce.log，等任务处理完]
+    B -->|中文乱码| F[sonar.sourceEncoding=UTF-8<br/>且数据库字符集为 utf8]
+    B -->|覆盖率为空| G[未接入 JaCoCo 报告<br/>配 sonar.coverage.jacoco.xmlReportPaths]
+    B -->|协议不兼容| H[Scanner 与 Server 主版本差距过大<br/>保持主版本一致]
+    B -->|扫描成功但问题数突变| I[New Code 基线变化<br/>检查分支、目录与 projectKey]
+```
+
+图解说明：
+
+- 报错信息本身就能定位八成问题：`401` 是凭据，`Project key is missing` 是参数，两者都与服务端状态无关。
+- 「卡住」类问题要分清是服务端未就绪还是 CE 队列积压，前者等启动，后者看 `ce.log`。
+- 覆盖率为空不是 SonarQube 的缺陷：Java 项目必须由构建插件先产出 JaCoCo 报告，再告诉 SonarQube 去哪读。
+- 结果突然变化多半是基线问题而不是代码问题，先确认 New Code Period 与 `projectKey` 再去查规则。
+
 ## 六、常见问题与注意事项
 
 1. **内置 H2 数据库只适合演示**。不配外部数据库时 SonarQube 会用内嵌 H2，升级与多实例都会受限，生产必须外接数据库。
@@ -223,6 +350,45 @@ INFO: ANALYSIS SUCCESSFUL, you can browse http://localhost:9000/dashboard/index/
 | `logs/` | 运行日志：`sonar.log`（主日志）、`web.log`、`ce.log`、`es.log`、`access.log` |
 
 排错时的第一站是 `logs/sonar.log`：启动失败、数据库校验不通过、插件加载异常都会在其中留下明确堆栈。
+
+目录树与「出问题看哪个日志」的对应关系：
+
+```text
+D:\sonar\sonarqube-5.3\sonarqube-5.3\
+├── bin\
+│   ├── windows-x86-64\StartSonar.bat   ← Windows 64 位启动
+│   ├── windows-x86-32\StartSonar.bat
+│   ├── linux-x86-64\sonar.sh           ← start / stop / status / restart
+│   └── macosx-universal-64\
+├── conf\
+│   ├── sonar.properties                ← 服务端主配置（数据库、端口、CE 参数）
+│   └── wrapper.conf                    ← JVM 与进程守护配置（别在这里改数据库参数）
+├── data\
+│   ├── es\                             ← 搜索索引（可重建）
+│   └── ce\                             ← 计算引擎临时文件
+├── extensions\
+│   ├── plugins\                        ← 放语言/规则插件 jar
+│   └── jdbc\                           ← 放数据库驱动
+├── lib\                                ← 服务端核心 jar
+└── logs\
+    ├── sonar.log    ← 启动、数据库校验、插件加载   ★ 第一站
+    ├── web.log      ← 页面、认证、接口
+    ├── ce.log       ← 分析报告处理、质量门
+    ├── es.log       ← 搜索索引
+    └── access.log   ← 访问记录
+
+  排错口诀：启动失败看 sonar.log，页面/登录看 web.log，
+            扫描完没结果看 ce.log，搜索异常看 es.log。
+```
+
+图解说明：
+
+- 改配置只改 `conf/sonar.properties`；`wrapper.conf` 管的是 JVM 与守护进程，改数据库参数要改 `sonar.properties`。
+- 插件放 `extensions/plugins/`，驱动放 `extensions/jdbc/`，放错位置不会被加载。
+- `data/` 里的 ES 索引可以由 SonarQube 自行重建，所以备份只需备份数据库。
+- 日志分工明确：**启动与数据库问题看 `sonar.log`**，页面与认证看 `web.log`，分析结果处理看 `ce.log`。
+
+
 
 ### 7.2 安装插件
 
@@ -271,6 +437,38 @@ stage('Quality Gate') {
 ```
 
 **质量门（Quality Gate）** 是一组阈值条件，例如「新代码重复率 ≤ 3%」「新代码覆盖率 ≥ 80%」「新代码无阻断级问题」。只有满足条件才算通过，因此质量门是把「代码质量」变成「可执行流程约束」的关键部件，建议按团队实际水平逐步收紧，而不是一上来就设置过严阈值导致流水线全部失败。
+
+规则、问题、新代码与质量门之间的关系：
+
+```mermaid
+flowchart TD
+    R["规则库 Rules<br/>每条规则对应一种缺陷/异味/漏洞"] --> QP["质量配置文件<br/>Quality Profile<br/>决定启用哪些规则、严重级别"]
+    QP --> SCAN["扫描时按 Profile 匹配源码"]
+    SCAN --> ISS["产生问题 Issues<br/>Bug / Code Smell / Vulnerability"]
+    SCAN --> MET["产生度量 Measures<br/>重复率 / 复杂度 / 覆盖率 / 行数"]
+    ISS --> NEW{"属于新增代码?<br/>New Code 基准"}
+    MET --> NEW
+    NEW -->|是| NC["进入新代码指标"]
+    NEW -->|否| OLD["计入历史债务<br/>不阻断流水线"]
+    NC --> QG["质量门 Quality Gate<br/>一组阈值条件"]
+    QG --> C1["新代码重复率 ≤ 阈值"]
+    QG --> C2["新代码覆盖率 ≥ 阈值"]
+    QG --> C3["新代码无阻断级问题"]
+    QG --> C4["安全热点已审查 / 无高危漏洞"]
+    C1 --> J{全部满足?}
+    C2 --> J
+    C3 --> J
+    C4 --> J
+    J -->|是| P[通过 → 流水线放行]
+    J -->|否| F[不通过 → 流水线中断]
+```
+
+图解说明：
+
+- 规则本身不直接作用于代码，必须先被**质量配置文件（Quality Profile）**启用，扫描器才会用它去匹配。
+- 质量门通常只对**新增代码**设阈值，这是为了让历史债务不阻塞新提交，团队可以边写新代码边还旧债。
+- 「换分支或改目录导致基线变化」会表现为突然冒出大量「新增问题」——先检查 New Code Period 与 `projectKey`。
+- 阈值应逐步收紧：一上来设过严会让流水线全红，反而导致团队想办法绕过门禁。
 
 ### 7.4 备份与运维
 
