@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Python 发送钉钉消息
 
+> **一句话**：钉钉自定义机器人就是一个「往里 POST 一段 JSON」的入站 Webhook，Python 侧只要 `requests` 几十行就能跑通；真正的坑不在代码，而在**安全设置（关键词/加签/IP 白名单）**、**请求体结构（内容必须放 `text.content`）**和**必须校验 `errcode` 而不是 HTTP 状态码**这三处。
+
 ## 一、背景与适用场景
 
 在日常运维、CI/CD 流水线、定时任务、监控告警等场景中，经常需要把「某个事件发生了」这件事主动推送给相关人员。常见方案有邮件、短信、企业微信、飞书、钉钉机器人等，其中**钉钉自定义机器人（Custom Robot）**是成本最低、接入最快的一种：只要在群里创建一个机器人，拿到一个 Webhook 地址，任何能发 HTTP 请求的程序都可以往群里发消息。
@@ -41,6 +43,36 @@ https://oapi.dingtalk.com/robot/send?access_token=<你的机器人 access_token>
 - 机器人是**群维度**的，一个机器人只能往它所在的那个群发消息；想发到别的群需要另外创建机器人。
 - 机器人只能「发消息」，不能读取群里的历史消息，这是它与「企业内部应用」最大的区别。
 
+#### 一次发送的完整调用链路
+
+```mermaid
+sequenceDiagram
+    participant U as 触发源<br/>(定时任务/监控/CLI)
+    participant P as Python 脚本
+    participant D as 钉钉服务端<br/>oapi.dingtalk.com
+    participant G as 钉钉群
+    U->>P: 事件发生（任务结束/指标越界）
+    P->>P: 拼接消息体<br/>msgtype + text.content
+    P->>P: 按需计算 sign<br/>拼 timestamp 与 sign 到 URL
+    P->>D: HTTPS POST JSON
+    D->>D: 校验 access_token
+    D->>D: 校验安全设置<br/>关键词 / 签名 / IP 白名单
+    D->>D: 校验频率限制
+    alt 全部通过
+        D->>G: 投递消息到群
+        D-->>P: 200 {"errcode":0,"errmsg":"ok"}
+    else 任一不通过
+        D-->>P: 200 {"errcode":310000,...}
+    end
+    P->>P: 解析 JSON 判断 errcode
+```
+
+图解说明：
+
+- 注意最后两个分支：**HTTP 层几乎总是 200**，真正的成败写在响应体的 `errcode` 里。只看状态码的代码会把失败当成功，这是本篇最大的坑。
+- 钉钉服务端依次做四道校验（token → 安全设置 → 频率限制 → 群状态），任何一道不过都会返回非 0 的 `errcode`，消息不会进群。
+- 整条链路是「单向推送」：脚本只负责发，钉钉不会把群里的消息回推给脚本，因此它做不了「收到某条消息后自动回复」这类交互。
+
 ### 2.2 消息类型（msgtype）
 
 请求体是一个 JSON 对象，其中 `msgtype` 字段决定消息的渲染形态。常用的有：
@@ -65,6 +97,30 @@ https://oapi.dingtalk.com/robot/send?access_token=<你的机器人 access_token>
 3. **IP 地址（段）白名单**：只有来自指定公网出口 IP 的请求才被放行，适合有固定出口 IP 的服务器。
 
 三种方式可以叠加使用，任一不满足都会被拒绝。
+
+```mermaid
+flowchart TD
+    A[POST 请求到达钉钉] --> B{access_token 有效?}
+    B -->|否| E1[errcode 300001<br/>token 无效或失效]
+    B -->|是| C{配了自定义关键词?}
+    C -->|是且内容不含关键词| E2[errcode 310000]
+    C -->|否或不检查| D{配了加签?}
+    D -->|是且 sign 校验失败<br/>或时间戳超窗| E2
+    D -->|否或通过| F{配了 IP 白名单?}
+    F -->|是且来源 IP 不在名单| E2
+    F -->|否或通过| G{触发频率限制?}
+    G -->|是| E3[errcode 130101<br/>被限流丢弃]
+    G -->|否| H[投递到群<br/>errcode 0]
+    E1 --> Z[消息不进群]
+    E2 --> Z
+    E3 --> Z
+```
+
+图解说明：
+
+- 这张图就是排查 `310000` 的顺序图：**三道安全闸门是「与」关系**，先全部关掉确认链路通不通，再逐个打开定位是哪一道拦的。
+- 关键词校验最容易被人忽略——原文那句 `"ithmp:" + sys.argv[1]` 的固定前缀，正是为了让所有消息都带上关键词从而稳定过闸。
+- 加签失败最常见的原因不是算法写错，而是**服务器时钟漂移**（时间戳超出允许窗口）或用了秒级而非毫秒级时间戳。
 
 ### 2.4 调用频率限制
 
@@ -117,6 +173,60 @@ except Exception as e :
 4. **没有超时、没有状态判断**。`requests.post` 默认不设超时，网络异常时可能长时间挂起；`print(result.text)` 也不区分成功与失败。
 5. **token 硬编码**，见前面的安全提示。
 6. **`sys.argv[1]` 没有做长度校验**，参数缺失时会直接抛 `IndexError`。
+
+把上面第 1 点（请求体结构）画成对照图，一眼就能看出差别：
+
+```text
+原文结构（钉钉不认，返回参数错误）
+{
+  "msgtype": "text",
+  "content": "ithmp:xxx"      ← 内容放在了顶层，钉钉找不到
+  "text": { }                 ← 真正该放内容的地方是空的
+}
+        │
+        │  钉钉按 msgtype=text 去找 text.content
+        ▼
+     找不到 → 参数错误 → 消息不进群
+
+正确结构
+{
+  "msgtype": "text",
+  "text": {
+    "content": "ithmp:xxx"    ← 内容必须嵌在 text 下面
+  },
+  "at": { ... }               ← at 与 text 同级，不能嵌进 text
+}
+```
+
+图解说明：
+
+- 钉钉按 `msgtype` 决定去哪个**子对象**里取内容：`msgtype=text` 就读 `text.content`，`msgtype=markdown` 就读 `markdown.text`。顶层放 `content` 永远不会被读取。
+- 那个空的 `"text": {}` 是 OneNote 导出丢失缩进留下的碎片，它恰好说明了作者原本想写的位置——只是缩进错了。
+- `at` 字段必须与 `text` **同级**；把它塞进 `text` 内部同样是「结构对了但位置错了」的典型错误。
+
+`try/except` 的顺序问题同样可以画出来：
+
+```text
+错误（Python 直接语法错误，模块无法导入）
+    try :
+        print(e)          ← e 还没定义；且 try 与 except 被打断
+    except Exception as e :
+        if __name__ == '__main__':
+
+正确
+    try:
+        ...业务代码...
+    except Exception as e:
+        print(e)
+    finally:              ← 可选
+        ...
+```
+
+图解说明：
+
+- Python 要求 `try:` 后面必须紧跟 `except` 或 `finally`，中间插入语句属于语法错误，**模块在导入阶段就会失败**，根本不会执行到发消息那一步。
+- `print(e)` 写在 `try` 之前时，`e` 尚未绑定，运行时也会抛 `NameError`。
+- 正确的分层是：入口做参数校验 → `try` 包住网络调用 → `except` 兜住超时与连接异常 → 用 `errcode` 判断业务成败。
 
 ## 四、详细用法
 
@@ -235,6 +345,39 @@ def build_signed_url(webhook: str, secret: str) -> str:
 
 钉钉服务端会校验时间戳与服务器时间的偏差，超出窗口（通常为 1 小时量级，**以官方为准**）会直接拒绝。因此**服务器时钟必须与 NTP 同步**；用 `ntpdate` 或 `systemd-timesyncd` 校准即可。
 
+```mermaid
+flowchart LR
+    A[取毫秒时间戳<br/>timestamp] --> B[拼接待签串<br/>timestamp + 换行 + secret]
+    S[secret<br/>SEC 开头] --> B
+    B --> C[HMAC-SHA256<br/>key=secret]
+    C --> D[二进制摘要 .digest]
+    D --> E[Base64 编码]
+    E --> F[URL 编码<br/>quote_plus]
+    F --> G[拼到 Webhook 后面<br/>&timestamp=..&sign=..]
+    A --> G
+```
+
+图解说明：
+
+- 顺序不能乱：**先 HMAC 再 Base64 再 URL 编码**。Base64 结果里含 `+`、`/`、`=`，不编码会破坏 URL 结构，这是加签失败的高频原因之一。
+- 签名用的是 `secret` 作 key、待签串作 message，两者不要写反；`secret` 与 `access_token` 是两个完全不同的东西，混用必失败。
+- 时间戳必须是**毫秒**（`time.time() * 1000`），用秒会被判为超窗直接拒绝。
+
+URL 最终形态：
+
+```text
+https://oapi.dingtalk.com/robot/send
+        ?access_token=<token>          ← 机器人身份
+        &timestamp=<毫秒时间戳>         ← 防重放，钉钉会校验时间窗
+        &sign=<URL 编码后的签名>        ← 证明持有 secret
+```
+
+图解说明：
+
+- 三个参数各管一件事：`access_token` 认机器人、`timestamp` 防重放、`sign` 证明调用方确实持有密钥。
+- 未加签的机器人 URL 只有 `access_token` 一个参数，拿到 URL 就等于拿到发送权——这也是为什么 token 泄露比密码泄露更麻烦。
+- 拼接时注意原 URL 是否已带 `?`，加签是在其后追加 `&timestamp=...&sign=...`，不要重复写问号。
+
 ### 4.6 响应解析与错误处理
 
 钉钉的响应是一个 JSON：
@@ -264,6 +407,32 @@ if body.get("errcode") != 0:
 | `400013` | 群已被解散或机器人已被移出群 |
 
 网络层面的异常（`requests.exceptions.Timeout`、`ConnectionError`）则要单独兜住，建议重试 2～3 次并带退避间隔，避免瞬时抖动导致告警丢失。
+
+```mermaid
+flowchart TD
+    A[requests.post 带 timeout] --> B{抛异常?}
+    B -->|Timeout / ConnectionError| C[网络层问题<br/>退避重试 2~3 次]
+    C --> C1{重试成功?}
+    C1 -->|是| D
+    C1 -->|否| X[记录失败并告警到备用渠道]
+    B -->|否| D{HTTP 状态码 4xx/5xx?}
+    D -->|是| Y[raise_for_status<br/>协议层错误]
+    D -->|否| E[resp.json 解析响应体]
+    E --> F{errcode == 0?}
+    F -->|是| G[成功：消息已进群]
+    F -->|否| H{errcode 属于哪类?}
+    H -->|310000| H1[安全校验：查关键词/签名/IP]
+    H -->|300001| H2[token 失效：重建机器人]
+    H -->|130101| H3[限流：聚合告警 + 降频]
+    H -->|400013| H4[群解散/机器人被移出]
+    H -->|其他| H5[打印完整响应体排查]
+```
+
+图解说明：
+
+- 这棵树的三个层次对应三层失败：**网络层（异常）→ 协议层（状态码）→ 业务层（errcode）**，逐层收窄才能定位到真因。
+- 只有第三层走到 `errcode == 0` 才算真正发送成功；前面两层全绿也可能消息没进群。
+- 限流（`130101`）不该靠重试解决——重试只会加重限流，正确做法是**在源头聚合告警**。
 
 ## 五、典型示例
 
@@ -411,6 +580,35 @@ python ding_signed.py "订单同步失败，请及时处理"
 预期输出：`{'errcode': 0, 'errmsg': 'ok'}`；群里会收到带 @ 提醒的消息。Windows PowerShell 下用 `$env:DINGTALK_WEBHOOK='...'` 的形式设置环境变量。
 
 ## 六、常见问题与注意事项
+
+```mermaid
+mindmap
+  root((钉钉机器人<br/>十类坑))
+    结构类
+      内容没放 text.content
+      at 嵌进了 text 内部
+      try/except 顺序颠倒
+    校验类
+      只看 HTTP 200 不看 errcode
+      关键词没配或没带
+      加签算错/时钟漂移
+    环境类
+      内网出不了公网
+      token 硬编码进仓库
+      sys.argv[1] 未做长度校验
+    运营类
+      循环逐条发触发限流
+      isAtAll 强打扰
+      把机器人当日志管道
+```
+
+图解说明：
+
+- 四类问题对应四种根因：**结构错（钉钉解析不到）**、**校验漏（消息被静默丢弃）**、**环境缺（根本发不出去）**、**用法错（发出去了但不该这么发）**。
+- 排查顺序建议按「结构 → 校验 → 环境 → 运营」推进，因为越靠前的问题越容易用一条命令或打印一行响应体定位。
+- 最后一类最容易被忽视：机器人面向的是「人」而不是日志系统，把它当高频日志管道用，既触发限流也污染群。
+
+
 
 1. **消息没出现在群里，但 HTTP 返回 200**。这是最典型的问题，原因是只看状态码不校验 `errcode`。请打印并检查完整响应体。
 2. **`errcode: 310000`**。多半是安全校验未通过：关键词没配或没带、加签算错、服务器 IP 不在白名单。排查顺序：先关掉所有安全设置确认链路通不通，再逐项打开。

@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Php<zend>
 
+> **一句话**：「Zend」有两个互不相干的含义——**Zend Engine** 是 PHP 的虚拟机，负责把源码编译成 opcode 并执行；**Zend Framework** 是同名公司做的企业级 PHP 框架（现已改名 Laminas）。前者决定性能（OPcache/JIT），后者决定项目结构（MVC/ServiceManager/事件驱动）。
+
 ## 一、背景：什么是 Zend
 
 "Zend" 在 PHP 世界里通常指两件密切相关的事：
@@ -43,12 +45,79 @@ Opcode（操作码指令序列）
 - PHP 是**解释型语言**，但并非逐行解释，而是先编译成 Zend 引擎定义的中间指令（opcode），再由 Zend 虚拟机执行，这与 Java 字节码的思路类似。
 - **opcache**（PHP 5.5 起内置，基于 Zend Optimizer+ 演化而来）把编译好的 opcode 缓存在共享内存中，下一次请求直接执行缓存的 opcode，跳过词法/语法/编译过程，是 PHP 生产环境的标准优化手段。
 
+开不开 OPcache，代价差别就体现在前三级：
+
+```mermaid
+flowchart TD
+    subgraph 未开启 OPcache
+        U1[第 1 次请求] --> U2[词法分析 Lexer]
+        U2 --> U3[语法分析 Parser → AST]
+        U3 --> U4[编译 → Opcode]
+        U4 --> U5[虚拟机执行]
+        U5 --> U6[输出结果]
+        U7[第 2 次请求] --> U8[词法分析 Lexer]
+        U8 --> U9[语法分析 → AST]
+        U9 --> U10[编译 → Opcode]
+        U10 --> U11[虚拟机执行]
+        U11 --> U12[输出结果]
+    end
+    subgraph 开启 OPcache
+        C1[第 1 次请求] --> C2[词法/语法/编译]
+        C2 --> C3[Opcode 写入共享内存]
+        C3 --> C4[虚拟机执行]
+        C4 --> C5[输出结果]
+        C6[第 2 次请求] --> C7[校验文件是否变更<br/>命中共享内存]
+        C7 --> C8[直接执行缓存的 Opcode]
+        C8 --> C9[输出结果]
+    end
+```
+
+图解说明：
+
+- 上半部分每个请求都要重走「词法 → 语法 → 编译」，这部分开销与代码量成正比；下半部分只有第一次付出代价，之后直接跳过前三步。
+- OPcache 缓存在**共享内存**里，所以 php-fpm 的多个 worker 进程共享同一份缓存，这也是它比「每进程各存一份」高效得多的原因。
+- 缓存是按**文件是否变更**判定的，因此开发环境频繁改代码时会出现「改了没生效」，需要 `opcache.validate_timestamps` 或手动 reset，生产环境则应关掉时间戳校验换取更高性能。
+
 ### 2.2 与 Zend Engine 相关的常见概念
 
 - **PHP 扩展（Extension）**：大量 PHP 内置函数（如字符串、数组函数）和第三方扩展（如 redis、swoole）本质上是用 C 写的，注册到 Zend Engine 中供 PHP 层调用。
 - **Zend OPcache**：前述 opcode 缓存，常见配置项包括 `opcache.enable`、`opcache.memory_consumption` 等，具体以所用 PHP 版本为准。
 - **Xdebug 等调试工具**：作为 Zend 扩展（`zend_extension`）加载，用于断点调试、性能剖析。`php.ini` 中区分普通扩展（`extension=xxx.so`）与 Zend 扩展（`zend_extension=xxx.so`）。
 - **引用计数与内存管理**：Zend Engine 负责变量的内存分配与回收（PHP 5 使用简单引用计数 + 周期检测，PHP 7 起改为 zval 结构优化 + 引用计数），这也是 PHP 7 性能大幅提升的重要原因之一。
+
+两类扩展加载的层级差别：
+
+```text
+php.ini
+  │
+  ├── extension=redis.so        普通扩展（Zend API 层）
+  │       │
+  │       ▼
+  │   在 Zend 引擎「之上」注册函数/类
+  │   只能调用引擎暴露的 API
+  │   例：redis、curl、mysqli、gd、mbstring
+  │   作用：给 PHP 代码提供新能力
+  │
+  └── zend_extension=opcache.so  Zend 扩展（引擎核心层）
+          │
+          ▼
+      直接挂接/替换引擎的编译、执行、调试钩子
+      可以改动 opcode 的生成与执行方式
+      例：opcache、xdebug、ionCube Loader
+      作用：改变引擎行为（缓存、调试、加密）
+
+写错指令的后果
+  把 opcache 写成 extension=opcache.so   → 加载失败或不生效
+  把 redis 写成 zend_extension=redis.so → 加载失败
+  排查「装了但没生效」时，先核对 phpinfo() 里
+  是在 "Zend Modules" 段还是普通扩展段
+```
+
+图解说明：
+
+- 差别本质是**层级**：普通扩展站在引擎之上用 API 加能力，Zend 扩展钻进引擎内部改行为。因此只有后者能实现 opcode 缓存、断点调试、代码加密这类「改变执行过程」的功能。
+- 判断一个扩展是否真的加载了，最可靠的办法是看 `phpinfo()`：Zend 扩展会出现在专门的 Zend Modules 区域，普通扩展在普通模块列表里。
+- 生产环境常见组合是「普通扩展一堆 + Zend 扩展只有 opcache」，如果看到 xdebug 也在线上，多半是开发配置误上线了——它会显著拖慢性能。
 
 ### 2.3 版本脉络（以具体版本为准）
 

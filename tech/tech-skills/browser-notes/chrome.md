@@ -7,6 +7,34 @@ source: OneNote 本地全文索引导出
 
 # Chrome
 
+> **一句话**：Chrome = Blink（渲染）+ V8（脚本）+ 多进程与站点隔离（安全），DevTools 是它对外暴露的「仪表盘」。
+
+## 0. 全景图
+
+```mermaid
+flowchart TD
+    A[输入 URL] --> B[浏览器进程<br/>UI / 地址栏 / 标签页]
+    B --> C[网络服务进程<br/>DNS / TLS / HTTP / 缓存 / Cookie]
+    C --> D[渲染进程<br/>Blink 解析 + V8 执行]
+    D --> D1[HTML 解析 → DOM 树]
+    D --> D2[CSS 解析 → CSSOM]
+    D1 --> E[样式计算 Computed Style]
+    D2 --> E
+    E --> F[布局 Layout<br/>算出几何位置]
+    F --> G[绘制 Paint<br/>生成绘制指令]
+    G --> H[合成 Compositing<br/>分层 / 提交 GPU 进程]
+    H --> I[GPU 进程<br/>光栅化并上屏]
+    D -.->|JS 读写 DOM/CSSOM| E
+    D -.->|重排/重绘触发| F
+```
+
+图解说明：
+
+- 一条 URL 背后至少牵动 4 类进程：浏览器进程管 UI，网络进程管字节，渲染进程管解析与执行，GPU 进程管上屏。
+- 渲染流水线是 **DOM + CSSOM → 样式 → 布局 → 绘制 → 合成** 的单向链条，JS 只能通过改 DOM/CSSOM 从中间「插队」，改完必然触发后续环节重跑。
+- 改几何属性（宽高/位置）会触发 **重排 Layout**，只改颜色等外观属性只需 **重绘 Paint**，改 `transform/opacity` 只动合成层——这就是性能优化的全部抓手。
+- 多进程与站点隔离的代价是内存：每个站点一个渲染进程，Chrome 内存占用高是架构选择的结果而非单纯泄漏。
+
 ## 1. 背景与定位
 
 Google Chrome 是 Google 于 2008 年 9 月推出的一款跨平台网页浏览器，首个正式版面向 Windows 发布，随后扩展到 macOS 与 Linux，如今同时覆盖 Android、iOS 以及 ChromeOS。它在发布后很短的时间内就改变了浏览器市场的格局，把「多进程隔离」「沙箱」「独立标签页」「极简界面」「V8 高速 JavaScript 执行」等设计带入了主流。
@@ -49,6 +77,31 @@ Chrome 是最早把「每标签页一个进程」做成默认行为的浏览器�
 
 打开任务管理器（`Ctrl + Shift + Esc`）可以直观看到每个标签页、扩展、GPU 占用的进程及其内存、CPU 指标，这是排查「Chrome 内存占用过高」的第一站。
 
+```text
+                    ┌──────────────────────────────────────┐
+                    │        浏览器进程 (Browser)          │
+                    │  窗口 / 标签页 / 地址栏 / 书签 / 调度 │
+                    └───┬────────┬──────────┬─────────┬───┘
+                        │IPC     │IPC       │IPC      │IPC
+        ┌───────────────▼──┐ ┌───▼────────┐ ┌▼────────┐ ┌▼───────────┐
+        │ 渲染进程 A       │ │ 渲染进程 B │ │GPU 进程 │ │网络服务进程│
+        │ 站点 a.com       │ │ 站点 b.com │ │光栅化/合成│ │HTTP/缓存/  │
+        │  Blink + V8      │ │ Blink + V8 │ │图形指令 │ │Cookie      │
+        │ ┌──────────────┐ │ │ ┌────────┐ │ └─────────┘ └────────────┘
+        │ │ 沙箱 Sandbox │ │ │ │ 沙箱   │ │
+        │ └──────────────┘ │ │ └────────┘ │ ┌──────────┐ ┌──────────┐
+        └──────────────────┘ └────────────┘ │扩展进程  │ │实用程序  │
+        ▲ 站点隔离：不同站点 = 不同进程 = 内存不互通  │背景页    │ │音频/文件 │
+        └────────────────────────────────────────┴──────────┴──────────┘
+```
+
+图解说明：
+
+- 浏览器进程是「总指挥」，其余进程都通过 IPC 与它通信；任何渲染进程崩溃只会损失一个标签页，浏览器主进程与地址栏仍然可用，这就是「喔唷，崩溃了」不至于全局挂掉的原因。
+- **站点隔离**把 `a.com` 与 `b.com` 放进两个渲染进程，两边内存物理不互通，一个站点被 XSS 攻破也读不到另一站点的 Cookie/令牌（同时也是 Spectre 类侧信道攻击的缓解手段）。
+- 渲染进程跑在**沙箱**里：没有直接读写磁盘、访问任意网络端口的能力，必须经由浏览器进程代理，恶意网页因此难以直接落地为系统级破坏。
+- 进程数多 = 隔离好但内存高；GPU 进程一旦异常（驱动问题），表现是「页面花屏/白屏但标签页没崩」，可用 `chrome://gpu` 与 `--disable-gpu` 验证。
+
 ## 3. 开发者工具（DevTools）总览
 
 按 `F12` 或 `Ctrl + Shift + I`（macOS 为 `Cmd + Opt + I`）打开 DevTools。常用快捷键如下（**不同版本可能略有调整，以具体版本为准**）：
@@ -78,6 +131,34 @@ Chrome 是最早把「每标签页一个进程」做成默认行为的浏览器�
 - **Security（安全）**：查看证书链、TLS 版本、混合内容问题。
 - **Lighthouse**：对页面做性能、无障碍、最佳实践、SEO 的自动化审计并给出改进建议。
 
+```mermaid
+mindmap
+  root((Chrome DevTools))
+    看结构
+      Elements 元素与样式
+      Application 存储与 SW
+      Security 证书与混合内容
+    看行为
+      Console 日志与报错
+      Sources 断点调试
+      Network 请求瀑布
+    看性能
+      Performance 火焰图
+      Memory 堆快照
+      Lighthouse 自动审计
+    看环境
+      设备模拟 Device Mode
+      传感器 Sensors
+      远程调试 chrome inspect
+```
+
+图解说明：
+
+- 按「问题类型」选面板，比背快捷键重要：**长得不对 → Elements**，**跑得不对 → Sources/Console**，**加载不对 → Network**，**卡 → Performance/Memory**。
+- 五个高频面板（Network、Sources、Performance、Memory、Application）覆盖了绝大多数前端排障场景，其余面板属于特定场景的补充。
+- 面板之间不是孤立的：Elements 里选中元素后 Console 的 `$0` 可直接引用它，Network 里右键可「复制为 cURL」把请求搬到终端复现。
+- 面板名称、位置与快捷键随版本调整，遇到找不到的入口先用 `Ctrl + Shift + P` 命令菜单搜关键词（**以具体版本为准**）。
+
 ## 4. 调试技巧
 
 ### 4.1 元素与样式
@@ -105,6 +186,30 @@ Network 面板常用的几个开关：
 - **右键请求**：可以复制为 cURL / fetch / Node.js 代码，便于脱离浏览器复现请求。
 - **Block request URL / Block request domain**：屏蔽某个资源，用于验证「去掉这个脚本/图片」后的表现。
 - **导出 HAR**：把整个会话的请求导出成 HAR 文件，用于与同事交换分析。
+
+```mermaid
+flowchart TD
+    A[「改了代码页面没变」] --> B[Network 面板勾选 Disable cache]
+    B --> C[Ctrl+Shift+R 强制刷新]
+    C --> D{关键资源状态?}
+    D -->|disk cache / memory cache| E[仍是本地缓存<br/>检查是否强刷成功]
+    D -->|304| F[协商缓存<br/>看 ETag / Last-Modified 是否随新版更新]
+    D -->|200| G[已拉到新资源]
+    E --> H[清缓存或勾 Disable cache 后重试]
+    F --> I[服务端缓存头没随发布更新]
+    G --> J{页面行为还是旧的?}
+    J -->|是| K[查 Service Worker<br/>Application → Unregister]
+    J -->|是| L[无痕模式复现<br/>排除扩展脚本缓存]
+    K --> M[修复：更新 SW 版本号 / skipWaiting]
+    L --> N[定位到具体扩展后禁用]
+```
+
+图解说明：
+
+- 判断顺序是「**先看资源状态码，再怀疑页面逻辑**」：`(memory cache)`/`(disk cache)` 说明根本没发请求，`304` 说明请求发了但服务端认为没变，`200` 才是真拿到了新文件。
+- 三层缓存分别对应三层责任：**浏览器本地缓存**（前端/用户侧）、**协商缓存**（服务端 ETag/Last-Modified 策略）、**Service Worker / 扩展**（应用层拦截）。
+- Service Worker 是最常见的「资源明明 200 了但页面还是旧的」元凶，因为它可以在 fetch 事件里自己返回旧响应。
+- 用无痕模式（默认不载扩展）做一次对照，能快速把「扩展注入脚本导致行为陈旧」和「站点自身问题」分开。
 
 ### 4.4 性能与内存
 
@@ -206,6 +311,32 @@ curl http://127.0.0.1:9222/json/list
 
 拿到 `webSocketDebuggerUrl` 后即可用 Puppeteer、Playwright 或任意 WebSocket 客户端接入，通过 Chrome DevTools Protocol 控制页面、截图、采集性能数据。
 
+```mermaid
+sequenceDiagram
+    participant S as 启动参数
+    participant C as Chrome(headless)
+    participant T as 自动化客户端
+    Note over S,C: chrome --headless=new --remote-debugging-port=9222
+    C->>C: 监听 127.0.0.1:9222
+    T->>C: GET /json/version
+    C-->>T: webSocketDebuggerUrl
+    T->>C: WebSocket 握手
+    C-->>T: 连接建立
+    T->>C: Target.createTarget {url}
+    C-->>T: targetId
+    T->>C: Page.navigate / Runtime.evaluate
+    C-->>T: 结果事件
+    T->>C: Page.captureScreenshot
+    C-->>T: base64 图片
+```
+
+图解说明：
+
+- `--remote-debugging-port` 只是把 Chrome 变成一个「可被程序驱动的服务」，真正的控制协议是 CDP（Chrome DevTools Protocol），传输载体是 WebSocket。
+- 端口默认只监听本机回环地址，**不要暴露到公网**：任何人都能通过该端口读取页面内容、执行脚本，等同于把浏览器交出去。
+- `--user-data-dir` 必须指定独立目录，否则自动化会话会污染日常配置（书签、登录态、扩展），也可能因「另一个 Chrome 实例正在使用该配置」而启动失败。
+- 同一套 CDP 也是 Puppeteer / Playwright 的底层，所以 DevTools 里能做的事（断点、Network 拦截、性能录制）自动化里几乎都能做。
+
 ## 8. 常见问题与注意事项
 
 - **内存占用高**：先看任务管理器（`Ctrl + Shift + Esc`）里是哪个标签页或扩展占用；长期不关的标签页、内存泄漏的 SPA、大量图片视频是常见原因。排查内存泄漏用 Memory 面板的堆快照对比。
@@ -243,6 +374,34 @@ Chrome、Edge、Opera 共享 Blink 内核，渲染与脚本行为高度一致；
 - **只有某一个内核出错**：大概率是特性支持差异（如某条 CSS 属性尚未实现）、边界行为差异（如日期解析、滚动惯性、字体渲染）或使用了厂商私有前缀。
 
 跨浏览器兼容性的最佳实践是**特性检测（feature detection）**而不是**浏览器嗅探（user agent sniffing）**：用 `if (window.fetch)`、`CSS.supports()`、`'serviceWorker' in navigator` 这类判断决定分支，只有在确实无法特性检测时才退而使用 UA 判断。
+
+| 浏览器 | 渲染引擎 | JS 引擎 | 进程模型 | 调试工具 | 差异化定位 |
+| --- | --- | --- | --- | --- | --- |
+| Chrome / Edge / Opera | Blink | V8 | 多进程 + 站点隔离 | DevTools（CDP） | 生态与标准推动者，扩展与自动化工具链最全 |
+| Firefox | Gecko | SpiderMonkey | 多进程（Quantum/e10s） | Firefox DevTools（WebDriver BiDi / Marionette） | 独立内核，隐私优先，兼容性测试的参照系 |
+| Safari | WebKit | JavaScriptCore | 多进程（WebKit2） | Web Inspector（Mac 远程调试 iOS） | 苹果生态默认，iOS 上唯一内核 |
+| IE（已停止支持） | Trident | JScript / Chakra | 单进程多线程 | F12 工具 | 遗留内网兼容，Edge IE mode 承接 |
+
+```mermaid
+flowchart TD
+    A[页面出问题] --> B{在哪些浏览器上出错?}
+    B -->|所有浏览器都错| C[代码逻辑 / 数据 / 服务端问题<br/>不是浏览器问题]
+    B -->|只有某一个内核错| D{哪个内核?}
+    D -->|Blink 系<br/>Chrome/Edge/Opera| E[查特性支持度与 Blink 实现差异<br/>Blink 系内部差异多为扩展/策略]
+    D -->|Gecko<br/>Firefox| F[查 -moz- / -webkit- 前缀与日期解析差异]
+    D -->|WebKit<br/>Safari/iOS| G[查 -webkit- 前缀、100vh、ITP、日期解析]
+    C --> H[Network 面板看响应 + Console 看报错]
+    E --> I[用特性检测替代 UA 嗅探]
+    F --> I
+    G --> I
+```
+
+图解说明：
+
+- **「所有内核都错」几乎总是服务端或数据问题**，只有单一内核错才是兼容性差异——这一条能挡掉大部分无谓的浏览器排查。
+- Blink 系（Chrome/Edge/Opera）渲染与脚本行为高度一致，差异通常来自厂商定制层（扩展、策略、省流/拦截功能）而非内核。
+- Gecko 与 WebKit 是两个独立内核，与 Blink 的差异会逐年累积；查某个特性是否支持时以 MDN 兼容性表 / caniuse 为准，不要凭「Chrome 能跑」推断。
+- 结论落到写法上就是**特性检测优先**：`CSS.supports()`、`'x' in navigator`、try-catch 包裹新 API，比判断 UA 字符串更抗版本变化。
 
 ## 11. 小结
 

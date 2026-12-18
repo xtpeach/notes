@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Kubernetes 部署应用到集群中
 
+> **一句话**：部署应用 = 写一份 YAML 声明「我要几个副本」→ `kubectl apply` 提交 → 控制器、调度器、kubelet 各司其职把 Pod 拉起来，出问题就顺着这条链路往回找。
+
 ## 一、背景与整体流程
 
 在 Kubernetes 里，"部署一个应用"并不是把 jar 包拷到机器上跑起来，而是**声明式**地告诉集群"我想要什么状态"，由集群自己想办法达成并保持这个状态。原始笔记的第一句话点明了核心：**Deployment 通过 label 关联起来 Pods**——Deployment 描述"我要几个副本、镜像是什么"，它用标签选择器找到并管理对应的 Pod，Pod 被删了会被自动补回来。
@@ -20,6 +22,42 @@ source: OneNote 本地全文索引导出
 5. 节点上的 kubelet 拉镜像、启动容器；
 6. 配合 Service 提供稳定访问入口。
 
+把上面 6 步展开成一次请求实际走的时序：
+
+```mermaid
+sequenceDiagram
+    participant U as 你(kubectl)
+    participant A as kube-apiserver
+    participant E as etcd
+    participant D as deployment-controller
+    participant RS as replicaset-controller
+    participant S as kube-scheduler
+    participant K as kubelet(目标节点)
+    participant RT as 容器运行时
+    U->>A: kubectl apply -f app.yaml
+    A->>A: 认证 → 授权 → 准入控制 → 字段校验
+    A->>E: 写入 Deployment 对象
+    D-->>A: watch 到新 Deployment
+    D->>A: 创建 ReplicaSet（沿用 selector/template）
+    RS-->>A: watch 到新 ReplicaSet
+    RS->>A: 按 replicas 创建 Pod（此时 nodeName 为空）
+    S-->>A: watch 到未调度 Pod
+    S->>S: Filter 过滤节点 → Score 打分
+    S->>A: Bind：写回 spec.nodeName
+    K-->>A: watch 到"归我管的 Pod"
+    K->>RT: CRI：拉镜像 → 创建容器 → 启动
+    K->>K: CNI 配 IP、CSI 挂卷、执行探针
+    K->>A: 上报 Pod Running / Ready
+    A->>E: 持久化最新状态
+```
+
+图解说明：
+
+- 全程**没有任何两个组件直接对话**，一切动作都是「写回 apiserver」或「watch apiserver 后写回」，这是 Kubernetes 的一致性设计。
+- 排障可以按这条链分段切：**etcd 里有没有对象**（apiserver 层）→ **Pod 有没有 nodeName**（调度层）→ **kubelet 有没有拉起容器**（节点层）。
+- 常见的三种"卡住"正好对应三段：YAML 写错卡在第一段（apiserver 直接报错），资源不足卡在调度（Pending），镜像/网络问题卡在 kubelet（ImagePullBackOff / CrashLoopBackOff）。
+- 最后一步上报 Ready 之后，Service 的 Endpoints 才会把 Pod 加进去——没有就绪探针的话，容器一启动就会被认为可用。
+
 ## 二、核心概念
 
 ### 2.1 Pod 与 Deployment 的关系
@@ -30,6 +68,30 @@ source: OneNote 本地全文索引导出
 
 Deployment 通过 `spec.selector.matchLabels` 找到 Pod，`spec.template.metadata.labels` 是给新建 Pod 打的标签，**两者必须完全一致**（所有标签都匹配才行），否则创建时会被校验拒绝。
 
+```text
+Deployment  test-k8s   (replicas: 2, strategy: RollingUpdate)
+  │  selector.matchLabels: app=test-k8s
+  │  template.metadata.labels: app=test-k8s   ← 必须与上面一致
+  │
+  ├─ ownerReferences ─► ReplicaSet  test-k8s-5f6b7c8d9   (rev 3, 副本 2)
+  │                        │
+  │                        ├─► Pod test-k8s-5f6b7c8d9-aaaaa   10.244.1.5   node1
+  │                        └─► Pod test-k8s-5f6b7c8d9-bbbbb   10.244.2.7   node2
+  │
+  └─ ownerReferences ─► ReplicaSet  test-k8s-64d5f6b7c   (rev 2, 副本 0)  ← 历史版本，留作回滚
+
+Service  test-k8s   (ClusterIP 10.96.10.20, port 8080 → targetPort 8080)
+  │  selector: app=test-k8s     ← 只靠标签找 Pod，不持有任何 Pod
+  └─► Endpoints: 10.244.1.5:8080, 10.244.2.7:8080
+```
+
+图解说明：
+
+- **纵向是「拥有」**（`ownerReferences`）：删 Deployment 会级联删掉 ReplicaSet 和 Pod；删 Pod 会被 ReplicaSet 自动补回来。
+- **横向是「引用」**：Service 与 Pod 之间没有隶属关系，只是标签匹配，所以 Service 可以指向别人建出来的 Pod。
+- 副本数是 0 的老 ReplicaSet 依然保留（受 `revisionHistoryLimit` 控制，默认 10），`kubectl rollout undo` 回滚时就是把它重新扩起来。
+- 最常见的错误是 selector 与 template labels 不一致：apiserver 会直接拒绝创建，或者选中了不该管的 Pod。
+
 ### 2.2 声明式与命令式
 
 Kubernetes 支持两种操作方式：
@@ -38,6 +100,45 @@ Kubernetes 支持两种操作方式：
 - **声明式**：提交 YAML，集群自动把实际状态调谐（reconcile）到期望状态，如 `kubectl apply -f app.yaml`。适合正式环境，因为 YAML 可以进版本库、可复现、可审计。
 
 **最佳实践是生产环境一律用 YAML + `kubectl apply`**。
+
+```text
+命令式 —— 你指挥每一步，每一步都要你盯着
+  你 ──► kubectl run          ──► 造出一个 Pod
+  你 ──► kubectl scale 5      ──► 副本改成 5（YAML 里还是 2，两边不一致）
+  你 ──► kubectl set image v2 ──► 镜像改成 v2（YAML 里还是 v1）
+  ⚠ 现场 = 一堆改不回去的临时状态；换个人接手无法复现
+
+声明式 —— 你只描述结果，控制器负责达成
+  你 ──► app.yaml (replicas: 5, image: v2) ──► kubectl apply
+                                                  │
+                                                  ▼
+                        apiserver 存下"期望状态" + last-applied 注解
+                                                  │
+                                                  ▼
+                        控制器调谐：实际 ≠ 期望 → 自动改
+  ✓ 集群状态 = YAML 内容，可复现、可评审、可回滚
+```
+
+图解说明：
+
+- 命令式的问题不是"不能用"，而是**它改的是集群状态，不改 YAML**，很快 YAML 和集群就分叉了，没人知道线上到底跑的是什么。
+- 声明式靠 `kubectl.kubernetes.io/last-applied-configuration` 注解记住上一次 apply 的内容，所以能正确删除你从 YAML 里移除的字段。
+- 临时验证用命令式（`run` / `expose`）没问题，一旦要保留就补一份 YAML 进版本库。
+
+### 2.3 apply / create / replace 三种写法的区别
+
+| 写法 | 行为 | 适用 |
+| --- | --- | --- |
+| `kubectl create -f` | 只创建，对象已存在直接报错 | 一次性资源、想确保"不存在才建" |
+| `kubectl apply -f` | 创建或更新，按差异合并，能删除 YAML 里删掉的字段 | **生产默认写法** |
+| `kubectl replace -f` | 整体替换对象，YAML 里没写的字段会被清掉 | 需要严格以文件为准时 |
+| `kubectl edit` | 打开编辑器改线上对象 | 临时救急，改完记得同步回 YAML |
+
+图解说明：
+
+- `replace` 最危险：它是「整个对象换掉」，YAML 里省略的字段（比如 env、volume）会直接消失。
+- `apply` 的语义是「三方合并」，所以同一份文件反复执行结果稳定（幂等）。
+- 任何 `edit` 之后的线上改动，都要手工回填到 YAML，否则下一次 `apply` 会把它覆盖掉。
 
 ## 三、部署应用：常用命令（原始笔记命令整理）
 
@@ -241,6 +342,28 @@ spec:
 - **DaemonSet** 保证"每个节点恰好一个副本"，新节点加入集群时会自动补一个，因此常用于节点级基础设施：监控采集、日志收集、网络插件、存储插件。
 - **Job** 负责"跑完就结束"的任务（`completions` 指定要成功几次，`parallelism` 指定并发度），**CronJob** 在此基础上按 cron 表达式定时创建 Job，用于备份、报表、对账等。
 
+```mermaid
+flowchart TD
+    A[要托管的负载] --> B{需要稳定网络标识<br/>或独立持久卷?}
+    B -->|是| C[StatefulSet]
+    C --> C1[Pod 名固定: mysql-0/1/2<br/>配合 Headless Service 得到固定域名<br/>volumeClaimTemplates 每副本独占 PVC]
+    B -->|否| D{是否每台节点都要有一份?}
+    D -->|是| E[DaemonSet]
+    E --> E1[新节点加入自动补一个<br/>副本数由节点决定, scale 无效]
+    D -->|否| F{会自己跑完退出吗?}
+    F -->|跑一次| G[Job<br/>completions/parallelism]
+    F -->|定时| H[CronJob<br/>cron 表达式]
+    F -->|长期服务| I[Deployment<br/>无状态, 副本等价可互换]
+    I --> I1[滚动更新 + 回滚 + HPA]
+```
+
+图解说明：
+
+- 四种工作负载的差别本质是**「副本之间是否等价」**：Deployment 的副本可以任意互换，StatefulSet 的不行（各有各的名和盘）。
+- DaemonSet 不是「副本数固定」，而是「跟着节点走」，所以它天生适合做日志采集、监控代理、网络插件这类节点级基础设施。
+- Job 的 Pod 结束后状态是 `Completed`，不配 `ttlSecondsAfterFinished` 就会一直堆在列表里。
+- 选错控制器的典型后果：用 Deployment 跑数据库，重建后主机名和数据全变；用 StatefulSet 跑无状态服务，白白增加复杂度。
+
 ## 六、典型示例：一次完整的发布与回滚
 
 ```bash
@@ -306,6 +429,48 @@ Deployment 的 `selector.matchLabels` 是**所有标签都匹配才算**（AND �
 
 因此，`kubectl rollout history` 看到的每个 revision，本质上就是一个 ReplicaSet。
 
+```mermaid
+sequenceDiagram
+    participant U as 你
+    participant D as Deployment 控制器
+    participant OLD as 旧 RS (v1, 3 副本)
+    participant NEW as 新 RS (v2, 0 副本)
+    participant SVC as Service/Endpoints
+    U->>D: set image / apply 新模板
+    D->>NEW: 创建新 ReplicaSet（副本 0）
+    Note over D: maxSurge=1 maxUnavailable=0
+    D->>NEW: 扩容到 1 → 新 Pod 启动
+    NEW-->>SVC: readinessProbe 通过 → 加入 Endpoints
+    D->>OLD: 缩容到 2 → 老 Pod 优雅退出
+    Note over SVC: 流量始终 ≥ 3 个可用副本
+    D->>NEW: 扩容到 2 → Ready
+    D->>OLD: 缩容到 1
+    D->>NEW: 扩容到 3 → Ready
+    D->>OLD: 缩容到 0（对象保留，供回滚）
+```
+
+图解说明：
+
+- 关键是**先起后停**：新 Pod 必须先通过就绪探针进入 Endpoints，才允许停老 Pod，这样可用副本数不会掉到 0。
+- `maxSurge` 决定"最多能多出来几个"，`maxUnavailable` 决定"最少能少几个"，`maxUnavailable: 0` + `maxSurge: 1` 就是零停机发布的经典组合，代价是需要额外资源余量。
+- 老 ReplicaSet 缩到 0 但**对象不删**，这是回滚能力的物理基础；`revisionHistoryLimit`（默认 10）控制留几个。
+- 如果没有就绪探针，"启动"就等于"可用"，流量会在应用还没初始化完时打进来，表现为发布期间大量 502。
+
+回滚（`kubectl rollout undo`）走的是同一条路的反方向：
+
+```text
+当前:  RS(v2)=3   RS(v1)=0     ← revision 2
+undo:  期望回到 revision 1
+       ↓ 控制器把 RS(v1) 逐步扩到 3，RS(v2) 逐步缩到 0
+结果:  RS(v1)=3   RS(v2)=0     ← v2 对象仍在，还能再 undo 回来
+```
+
+图解说明：
+
+- 回滚不是"删掉新版本再装老版本"，而是**换主 ReplicaSet**，所以速度快、过程与正常发布完全一致（同样受 maxSurge/maxUnavailable 控制）。
+- `--to-revision=N` 可以跳到任意保留着的版本，而不只是上一个。
+- 如果 `revisionHistoryLimit: 0`，老 ReplicaSet 会被立刻删除，**回滚能力随之消失**。
+
 ### 7.3 apply 与 create 的区别
 
 ```bash
@@ -331,6 +496,52 @@ Deployment 只负责"有几个 Pod"，但"这个 Pod 算不算可用"由探针�
 | `livenessProbe` | 是否还活着 | 重启容器 |
 
 **就绪探针是零停机发布的关键**：没有它，滚动更新时新 Pod 一启动就被判定可用，流量立刻打进去，而应用可能还在初始化，导致大量 502。
+
+```mermaid
+stateDiagram-v2
+    [*] --> ContainerCreating: kubelet 拉镜像建容器
+    ContainerCreating --> Waiting: 容器已启动
+    Waiting --> Starting: startupProbe 探测中
+    Starting --> Running: startupProbe 通过
+    Starting --> CrashLoop: startupProbe 一直失败 → 重启
+    Running --> Ready: readinessProbe 通过 → 进 Endpoints 接流量
+    Ready --> NotReady: readinessProbe 失败 → 摘出 Endpoints（不重启）
+    NotReady --> Ready: 探测恢复
+    Running --> Restarting: livenessProbe 失败 → 杀掉容器重启
+    Restarting --> Running: 新容器启动
+    Running --> Terminating: 删除/驱逐
+    Terminating --> [*]: SIGTERM → 宽限期 → SIGKILL
+```
+
+图解说明：
+
+- 三个探针**管的不是同一件事**：startup 管「等它起来」，readiness 管「能不能接流量」，liveness 管「要不要重启」。
+- readiness 失败**不会重启容器**，只是从 Service 的 Endpoints 里摘出去，所以 `READY 0/1` 时 Pod 还在、进程还在，只是没流量。
+- liveness 失败会直接重启容器，配置太敏感（阈值太低、间隔太短）会导致服务被误杀、陷入 CrashLoopBackOff。
+- startupProbe 存在的意义是给启动慢的应用（JVM、大模型加载）留时间，避免 liveness 在它还没起来时就把它杀掉。
+
+```text
+一次滚动更新中「流量视图」的变化（有就绪探针 vs 没有）
+
+有 readinessProbe：
+  时间 ──────────────────────────────────────────────►
+  老Pod  ████████████  ██████  ████                    （先减）
+  新Pod  ░░░░░░░░░░░░░░░  ████████████████████████████
+                 ↑ 探测通过才接流量
+  可用副本数   3   3   3   3   3   3   （始终 ≥ 3）  ✅
+
+没有 readinessProbe：
+  老Pod  ████████████  ██████  ████
+  新Pod  ██████  ████████████████████████████
+               ↑ 容器一启动就被当成可用，但应用还在初始化
+  结果：新 Pod 返回 502 / 连接被拒                       ❌
+```
+
+图解说明：
+
+- 上面一行的关键在 `░` 那段：新 Pod 已经创建但**还没进 Endpoints**，此时没有流量打进去，所以服务一直完整。
+- 下面一行的 `░` 被换成了 `█`：容器启动 = 可用，流量立刻进来，应用没准备好就报错。
+- 这也是为什么「部署成功但用户报 502」的排查第一步是看 Pod 的 `READY` 列与 `kubectl describe` 里的探针事件。
 
 ### 7.5 配置与密钥注入
 

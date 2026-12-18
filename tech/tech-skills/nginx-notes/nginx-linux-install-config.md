@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Nginx<Linux安装配置>
 
+> **一句话**：源码安装 Nginx = 装依赖（工具链 + PCRE + zlib + OpenSSL）→ `configure` 定模块与路径 → `make && make install` → 建低权限用户 → 写配置 → `nginx -t` → 启动；日常口诀是「改配置 → `-t` → `-s reload`」。
+
 Nginx<Linux安装配置>
 
 Nginx（"engine x"）是一款由俄罗斯的程序设计师 Igor Sysoev 所开发高性能的 Web 和 反向代理 服务器，也是一个 IMAP/POP3/SMTP 代理服务器。在高连接并发的情况下，Nginx 是 Apache 服务器不错的替代品。
@@ -19,6 +21,40 @@ Nginx（"engine x"）是一款由俄罗斯的程序设计师 Igor Sysoev 所开�
 | --- | --- | --- | --- |
 | 包管理器 | `yum`/`dnf`/`apt` 直接安装 | 快、升级省心、自带 systemd 单元 | 模块由发行版决定，版本通常偏旧 |
 | 源码编译 | 下载源码 `./configure && make && make install` | 模块与参数完全可控，可按需裁剪 | 步骤多，依赖要自己装，升级需重编译 |
+
+两条路线与依赖对应关系：
+
+```mermaid
+flowchart TD
+    A[在 Linux 上装 Nginx] --> B{选哪条路?}
+    B -->|包管理器| C[yum / dnf / apt install nginx]
+    C --> C1[快、自带 systemd 单元、依赖自动解决]
+    C --> C2[模块与版本由发行版决定，通常偏旧]
+    B -->|源码编译| D[准备依赖]
+    D --> D1[编译工具链<br/>gcc / make / libtool]
+    D --> D2[PCRE<br/>提供 rewrite 正则]
+    D --> D3[zlib<br/>提供 gzip 压缩]
+    D --> D4[OpenSSL<br/>提供 HTTPS]
+    D1 --> E[./configure --prefix=... --with-xxx]
+    D2 --> E
+    D3 --> E
+    D4 --> E
+    E --> F[make]
+    F --> G[make install]
+    G --> H[建 www 用户/组]
+    H --> I[写 nginx.conf]
+    I --> J[nginx -t 语法检查]
+    J -->|syntax is ok| K[启动 nginx]
+    J -->|报错| I
+    K --> L[ps / curl -I / ss -lntp 验证]
+```
+
+图解说明：
+
+- 两条路线的差别只在「谁决定模块与版本」：包管理器由发行版决定，源码编译由你的 `configure` 参数决定。
+- 三个依赖各管一项能力：没有 PCRE 就没有 `rewrite`，没有 zlib 就没有 gzip，没有 OpenSSL 就无法配 HTTPS（会报 `the "ssl" parameter requires ngx_http_ssl_module`）。
+- `configure` 是唯一一个「决定一切」的步骤：安装路径、启用模块、依赖位置都在这一步定死，之后用 `nginx -V` 回看。
+- `nginx -t` 是启动前的最后一道闸：它只做检查不启动服务，通过了再启动才安全。
 
 本篇笔记记录的是**源码编译安装**的完整过程，这是最贴近底层理解的一条路：它能让你看清 Nginx 到底依赖了什么、开启了哪些模块、配置文件装在哪里。原文使用的版本（PCRE 8.35、Nginx 1.6.2）是当时的版本，**实际使用时请换成当前稳定版本**，具体行为与可选项以对应版本为准。
 
@@ -136,6 +172,37 @@ yum -y install make zlib zlib-devel gcc-c++ libtool  openssl openssl-devel
 - `--with-http_stub_status_module`：启用状态统计模块，配置 `stub_status on;` 后可以通过一个 URL 查看连接数、请求数等指标（运维监控常用）。
 - `--with-http_ssl_module`：启用 SSL/TLS 模块，没有它就无法配置 HTTPS（会报 `the "ssl" parameter requires ngx_http_ssl_module`）。
 - `--with-pcre=/home/pcre-8.35`：指向 **PCRE 源码目录**（注意是源码目录，不是安装目录）。如果 PCRE 已通过系统包安装，这项通常可以省略。
+
+```text
+--prefix=/usr/local/nginx 决定的安装目录树
+
+  /usr/local/nginx/                     ← --prefix（安装根）
+  ├── conf/                             ← 配置文件
+  │   ├── nginx.conf                    ← 主配置（user / events / http）
+  │   ├── mime.types                    ← 扩展名 → Content-Type 映射
+  │   ├── fastcgi.conf                  ← fastcgi_param 定义
+  │   ├── fastcgi_params
+  │   └── (include 进来的其他 .conf)
+  ├── sbin/
+  │   └── nginx                         ← 二进制（启动 / -t / -V / -s 都在这）
+  ├── logs/
+  │   ├── access.log                    ← 访问日志
+  │   ├── error.log                     ← 错误日志（级别由 error_log 决定）
+  │   └── nginx.pid                    ← 主进程 PID（kill / systemd 用）
+  └── html/
+      ├── index.html                    ← 默认首页
+      └── 50x.html                      ← 默认错误页
+
+  注意：正文配置里写的是 /usr/local/webserver/nginx（另一份资料的路径），
+        与 --prefix 的 /usr/local/nginx 不一致 —— 实际部署时必须统一为一个前缀。
+```
+
+图解说明：
+
+- `--prefix` 决定整棵目录树的位置，日志、PID、站点目录全都挂在它下面，所以前缀写错会导致「配置指向不存在的目录」。
+- `conf/` 是唯一需要日常修改的地方；`sbin/nginx` 是所有命令行操作的入口。
+- `logs/nginx.pid` 是 `kill -HUP $(cat nginx.pid)` 这类操作的前提，路径必须与 `pid` 指令一致。
+- 原文里 `--prefix` 与配置文件路径不一致（`/usr/local/nginx` vs `/usr/local/webserver/nginx`），是拼接资料留下的痕迹，部署时务必统一。
 
 configure 结束后会打印一份摘要（路径、日志位置、启用的模块），留意其中是否出现错误或「not found」，有问题应先解决再 `make`。`make` 结束后可以检查 `objs/nginx` 是否生成；`make install` 会创建 `--prefix` 指定的目录树。
 
@@ -272,6 +339,60 @@ http
 }
 ```
 
+```text
+上面这份 nginx.conf 的层级结构（指令从外到内逐层继承）
+
+  全局（main 上下文）
+  │  user www www;              ← worker 运行身份
+  │  worker_processes 2;        ← worker 数（≈ CPU 核心数）
+  │  error_log ... crit;        ← 错误日志路径 + 级别
+  │  pid .../nginx.pid;         ← 主进程 PID 文件
+  │  worker_rlimit_nofile 65535;← 单 worker 文件描述符上限（配合 ulimit -n）
+  │
+  ├── events {                  ← 事件模型与连接上限
+  │      use epoll;             ← Linux 2.6+ 用 epoll，BSD 用 kqueue
+  │      worker_connections 65535;
+  │    }
+  │
+  └── http {                    ← 所有 HTTP 相关配置
+       │  include mime.types;   ← 扩展名 → Content-Type
+       │  default_type ...;
+       │  log_format main ...;  ← 定义访问日志格式
+       │  sendfile / tcp_nopush / tcp_nodelay / keepalive_timeout
+       │  client_*_buffer_size / client_max_body_size   ← 请求头与请求体上限
+       │  fastcgi_*            ← 与 PHP-FPM 协作的超时与缓冲
+       │  gzip_*               ← 压缩开关、级别、类型
+       │
+       └── server {             ← 一个虚拟主机
+            │  listen 80;
+            │  server_name localhost;
+            │  root .../html;   ← 站点根目录
+            │  index ...;       ← 默认首页
+            │  access_log off;
+            │
+            ├── location ~ .*\.(php|php5)?$ {   ← 正则：PHP 交给 FastCGI
+            │      fastcgi_pass 127.0.0.1:9000;
+            │      include fastcgi.conf;
+            │    }
+            ├── location ~ .*\.(gif|jpg|...)$ {  ← 正则：图片缓存 30d
+            │      expires 30d;
+            │    }
+            └── location ~ .*\.(js|css)?$ {     ← 正则：JS/CSS 缓存 15d
+                   expires 15d;
+                 }
+  }
+
+  并发上限估算: worker_processes × worker_connections
+              = 2 × 65535 ≈ 13 万（理论值，实际受 fd 上限与内存限制）
+```
+
+图解说明：
+
+- 层级是 `全局 → events / http → server → location`，内层没写的指令继承外层的值，所以排查时要问「实际生效的是哪一层」。
+- `events` 块管的是**单个 worker 怎么接连接**，`http` 块管的是**请求怎么处理**，两者是并列关系而非嵌套。
+- `location` 用正则按扩展名分流：PHP 交给 FastCGI，静态资源直接由 Nginx 返回并加 `expires`，这就是最简单的动静分离。
+- `worker_connections` 是「每 worker」的连接数，不是整机总数；理论并发上限要乘以 `worker_processes`，且必须与系统 `ulimit -n` 对齐。
+
 逐块解读：
 
 **全局块**
@@ -371,6 +492,35 @@ ss -lntp | grep 80        # 或 netstat -lntp | grep 80
 - `reopen`：重新打开日志文件（不是「重启」）。它常用于日志轮转：`mv access.log access.log.1 && nginx -s reopen` 之后 Nginx 会写新文件，旧文件句柄被释放。
 - `stop`：立即停止，不等待存量请求完成，属于「快停」。
 
+```mermaid
+sequenceDiagram
+    participant U as 运维
+    participant M as master 进程
+    participant W1 as 旧 worker
+    participant W2 as 新 worker
+    Note over U,W2: 改完配置后的标准动作
+    U->>M: nginx -t （只检查，不启动）
+    M-->>U: syntax is ok / test is successful
+    U->>M: nginx -s reload （= kill -HUP pid）
+    M->>M: 校验新配置
+    M->>W2: fork 一批新 worker
+    M->>W1: 通知优雅退出
+    W1-->>M: 处理完手头请求后退出
+    Note over W1,W2: 期间新旧 worker 并存，客户端连接不中断
+    Note over U,W2: 其他信号
+    U->>M: nginx -s reopen （= USR1）
+    M->>M: 重新打开日志文件（配合 mv 做日志轮转）
+    U->>M: nginx -s quit （= SIGQUIT 优雅停止）
+    U->>M: nginx -s stop （= SIGTERM 立即停止）
+```
+
+图解说明：
+
+- `reload` 的本质是「新旧 worker 并存过渡」：新配置由新 worker 承载，旧 worker 把手头的请求做完再退出，所以客户端无感。
+- `reload` 不会重新读取启动时一次性确定的东西（`pid` 路径、`user`、监听端口绑定），改这些必须完整重启。
+- `reopen` 不是「重启」，而是重新打开日志文件句柄——`mv access.log access.log.1 && nginx -s reopen` 是标准的日志轮转做法。
+- `quit`（优雅）与 `stop`（立即）的区别就是「等不等存量请求」；停机应优先用 `quit`。
+
 另外两个常用信号：
 
 ```bash
@@ -397,6 +547,32 @@ nginx -s reload   # 等价于 kill -HUP <master_pid>
 ---
 
 ## 七、常见问题与注意事项
+
+报错与症状归类速查：
+
+```mermaid
+flowchart TD
+    A[启动 / 访问异常] --> B{发生在哪个阶段?}
+    B -->|启动时报 emerg| C{报错关键词?}
+    C -->|getpwnam www failed| C1[user 指令指向的账号不存在<br/>groupadd / useradd 或改 user]
+    C -->|could not build server_names_hash| C2[域名太多或太长<br/>调大 server_names_hash_bucket_size]
+    C -->|bind to 0.0.0.0:80 failed<br/>Address already in use| C3[端口被占<br/>ss -lntp 找到占用进程并停掉]
+    B -->|启动正常，访问报错| D{HTTP 状态码?}
+    D -->|403 Forbidden| D1[目录/文件对 www 无 r/x 权限<br/>或缺 index 且未开 autoindex]
+    D -->|502 Bad Gateway| D2[上游没起来<br/>PHP-FPM 状态 / 端口 socket 不一致 / 权限]
+    D -->|413 Request Entity Too Large| D3[超过 client_max_body_size<br/>注意 http/server/location 三层取最内层]
+    D -->|414 / 400| D4[请求头或 URI 过长<br/>调 client_header_buffer_size / large_client_header_buffers]
+    B -->|配置改了不生效| E[忘了 reload / 被 include 覆盖 / 浏览器缓存]
+    E --> E1[nginx -T 看最终生效的完整配置]
+    D2 --> F[看 error.log 里的 connect failed 具体信息]
+```
+
+图解说明：
+
+- 先按「启动阶段 / 运行阶段」分流：启动期的 `emerg` 报错都是配置或环境问题，运行期才看 HTTP 状态码。
+- 三个启动期报错各有唯一原因，修法都很确定，不需要反复试。
+- `403` 在 Nginx 场景下**九成是权限而非配置**，因为 worker 跑在 `www` 用户下，用 `ls -ld` 逐级检查父目录的 `x` 权限。
+- 「改了不生效」最有效的手段是 `nginx -T`：它会打印 include 展开后的完整配置，直接看实际生效的是哪一份。
 
 1. **`nginx: [emerg] getpwnam("www") failed`**
    配置里的 `user www www;` 对应的系统用户不存在。执行第 4 步的 `groupadd`/`useradd`，或把 `user` 改成已有用户。

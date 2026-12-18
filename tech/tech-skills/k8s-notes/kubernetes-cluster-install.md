@@ -7,9 +7,51 @@ source: OneNote 本地全文索引导出
 
 # Kubernetes 集群安装
 
+> **一句话**：裸机搭 K8s 就是「**装组件 → 统 cgroup → 主节点 init → 工作节点 join → 装网络 → 看 Ready**」，三个最常见的坑是 cgroup driver 不一致、swap 没关、忘记装网络插件。
+
 ## 一、背景与总体思路
 
 Kubernetes 集群由两类节点组成：**主节点（master / control plane）** 负责决策与管理，**工作节点（worker / node）** 负责真正运行业务 Pod。裸机搭建（Bare Metal）时，需要自己在每台机器上装好容器运行时和 Kubernetes 组件，再由 `kubeadm` 把它们组织成一个集群。
+
+```text
+                         ┌──────────── 集群拓扑（三节点示例）────────────┐
+                         │                                              │
+  ┌──────────────────────▼───────────────────────┐                      │
+  │ master  172.16.0.4      （控制平面 + 也能跑 Pod）│                      │
+  │                                              │                      │
+  │  ┌─ 静态 Pod（由本机 kubelet 直接读清单拉起）─┐  │                      │
+  │  │  kube-apiserver      :6443  ← 唯一入口   │  │                      │
+  │  │  etcd                :2379/2380         │  │                      │
+  │  │  kube-scheduler                        │  │                      │
+  │  │  kube-controller-manager               │  │                      │
+  │  └──────────────────────────────────────────┘  │                      │
+  │  kubelet（常驻）  containerd  kubectl          │                      │
+  │  /etc/kubernetes/{pki,manifests,*.conf}       │                      │
+  └──────────┬───────────────────────┬───────────┘                      │
+             │  kubeadm join         │  kubeadm join                     │
+  ┌──────────▼──────────┐  ┌─────────▼───────────┐                      │
+  │ node1  172.16.32.2  │  │ node2  172.16.32.6  │                      │
+  │  kubelet            │  │  kubelet            │                      │
+  │  kube-proxy(DaemonSet)│ │  kube-proxy(DaemonSet)│                    │
+  │  containerd         │  │  containerd         │                      │
+  │  ┌────────────────┐ │  │  ┌────────────────┐ │                      │
+  │  │ Pod Pod Pod    │ │  │  │ Pod Pod Pod    │ │                      │
+  │  └────────────────┘ │  │  └────────────────┘ │                      │
+  └──────────┬──────────┘  └─────────┬───────────┘                      │
+             └───────────┬───────────┘                                  │
+                         ▼                                              │
+              CNI 网络插件（Flannel / Calico / Cilium）                    │
+              负责 Pod 跨节点互通 + Pod IP 分配                           │
+              ⚠ 不装 → Node 永远 NotReady                                │
+                         └──────────────────────────────────────────────┘
+```
+
+图解说明：
+
+- 控制面四个组件是**静态 Pod**，由本机 kubelet 读 `/etc/kubernetes/manifests/` 拉起，不由 apiserver 调度——所以 apiserver 挂了它还能自举。
+- `kubeadm join` 是节点入群的唯一动作，方向是**从节点指向 master 的 6443**，所以工作节点必须能解析并访问 master 主机名/IP。
+- 最底下那条是**最容易忘的一步**：不装 CNI，kubelet 上报 `NetworkUnavailable=true`，Node 永远 NotReady，Pod 永远 Pending。
+- 生产环境 master 要 3 节点高可用并放在负载均衡器后面，单 master 只是学习够用。
 
 原始笔记把组件清单列得很清楚：
 
@@ -39,7 +81,68 @@ Kubernetes 集群由两类节点组成：**主节点（master / control plane）
 
 > 版本注意：kubelet、kubeadm、kubectl 三者版本必须保持一致（或相差不超过一个次版本）；容器运行时方面，新版 Kubernetes 已不再推荐 dockershim，官方推荐使用 **containerd**（或 CRI-O），但 `docker-ce` 在很多教程中仍被沿用。**具体支持情况以具体版本官方文档为准。**
 
+```text
+三个二进制，三个完全不同的生命周期
+
+  kubeadm  —— 「施工队」，装完就闲
+    init   → 生成证书/kubeconfig/静态 Pod 清单，拉起控制面
+    join   → 让工作节点入群
+    reset  → 拆掉本机集群状态（注意：不清 CNI 网卡与 iptables）
+    upgrade/ certs renew → 升级与证书续期
+    ※ 装完集群后平时几乎不再用
+
+  kubelet  —— 「常驻管家」，必须 systemctl enable
+    开机自启 → 向 apiserver 注册节点
+    watch Pod → 驱动 containerd 拉起容器
+    读 /etc/kubernetes/manifests → 拉起控制面静态 Pod
+    上报状态 → 执行探针 → 节点压力时驱逐 Pod
+    ※ init 之前它会不断重启报「未初始化」，这是正常现象
+
+  kubectl  —— 「遥控器」，装哪都行
+    只发 HTTPS 请求到 apiserver:6443
+    集群里的任何一台机器装上它 + 有 kubeconfig 就能操作集群
+    ※ 它不是集群组件，装了它不等于这机器是节点
+```
+
+图解说明：
+
+- 最常见的误解是「装了 kubectl 就等于装了 K8s」——kubectl 只是个客户端，跟集群运行毫无关系。
+- kubelet 是**唯一必须常驻**的节点进程，它不通过 apiserver 启动控制面，而是直接读本地清单目录，这也是集群能自举的原因。
+- kubeadm 是**一次性工具**，但 `kubeadm certs renew` 和 `kubeadm upgrade` 在后续运维中还会用到，别卸载掉。
+- 三个二进制**版本要一致**，版本错配是升级后各种诡异报错的常见来源。
+
 ## 二、安装前准备（所有节点）
+
+先看全流程，再逐步做：
+
+```mermaid
+flowchart TD
+    A[开始] --> B["① 准备所有节点<br/>主机名 / hosts / 关 SELinux / 关防火墙<br/>关 swap / 时间同步 / 内核参数"]
+    B --> B1{检查}
+    B1 -->|swap 没关| B2[kubelet 直接拒绝启动 ❌]
+    B1 -->|时间不同步| B3[证书校验失败 ❌]
+    B1 -->|br_netfilter 未开| B4[Pod 网络不通 ❌]
+    B1 -->|OK| C
+    C["② 配置 yum 源<br/>k8s 源 + 容器运行时源"] --> D["③ 所有节点装组件<br/>kubelet kubeadm kubectl 容器运行时"]
+    D --> E["④ 改容器运行时配置<br/>cgroup driver = systemd"]
+    E --> E1{和 kubelet 一致?}
+    E1 -->|不一致| E2[kubelet 启动失败 ❌]
+    E1 -->|一致| F
+    F["⑤ 主节点 kubeadm init<br/>指定 --image-repository / --pod-network-cidr"] --> G["⑥ 保存 join 命令<br/>cp admin.conf 到 ~/.kube/config"]
+    G --> H["⑦ 工作节点 kubeadm join"]
+    H --> I["⑧ 主节点装 CNI 网络插件<br/>Flannel / Calico / Cilium"]
+    I --> J{kubectl get nodes}
+    J -->|全部 Ready| K[✅ 完成]
+    J -->|NotReady| L[查 CNI Pod / kubelet 日志 / 主机名解析]
+    L --> I
+```
+
+图解说明：
+
+- 整个流程只有 **⑧ 之后才能看到 Ready**：前七步做完节点依然是 NotReady（网络未就绪），这是设计如此，不是装错了。
+- 三个「❌」是最高频的失败点：swap 未关、时间不同步、cgroup driver 不一致，每一个都会让 kubelet 起不来。
+- `kubeadm init` 的 `--pod-network-cidr` 必须与后面装的 CNI 插件默认网段一致，**装完基本不能改**，所以要提前规划。
+- `kubeadm join` 命令默认 token 24 小时过期，忘了就用 `kubeadm token create --print-join-command` 重新生成。
 
 ### 2.1 主机名与 hosts
 
@@ -268,6 +371,34 @@ kubectl get pod -l app=nginx
 
 "静态 Pod"是指由 kubelet 直接读取 `/etc/kubernetes/manifests/` 目录下的清单文件启动的 Pod，它们不由 apiserver 调度，所以即使 apiserver 挂了也能自举。这也意味着**修改控制面组件配置要改这里的 YAML，kubelet 会自动重启对应 Pod**。
 
+```text
+普通 Pod（业务）                          静态 Pod（控制面）
+─────────────────────────                ─────────────────────────
+  apiserver 里有 Pod 对象                  只有本机磁盘上的一个 YAML
+        │                                        │
+  scheduler 选节点                               │
+        │                                        │
+  kubelet watch 到 → 拉起                    kubelet 定时扫目录 → 直接拉起
+                                                 │
+                                          ┌──────┴────────────────────────┐
+                                          │ /etc/kubernetes/manifests/     │
+                                          │   kube-apiserver.yaml          │
+                                          │   kube-controller-manager.yaml │
+                                          │   kube-scheduler.yaml          │
+                                          │   etcd.yaml                    │
+                                          └───────────────────────────────┘
+                                                 │
+                                    镜像名带 <节点名> 后缀（可被 kubectl get pods -n kube-system 看到）
+                                    但 delete 之后 kubelet 会立刻重建 → 删不掉
+```
+
+图解说明：
+
+- **自举（bootstrap）**是这个设计的核心：apiserver 本身是 Pod，而拉起它的 kubelet 不依赖 apiserver，所以集群不会陷入「要先有鸡还是先有蛋」的死锁。
+- 静态 Pod 的名字固定为 `<清单文件名>-<节点名>`，所以 `kubectl get pod -n kube-system` 里能看到它们，但 **`kubectl delete` 删不掉**（kubelet 会立刻重建），改配置要改 YAML。
+- 修改 `/etc/kubernetes/manifests/*.yaml` 后，kubelet 会检测到文件变化并自动重启对应 Pod——这是给控制面组件改启动参数的**唯一正确方式**。
+- 这也解释了 `kubectl delete pod kube-apiserver-xxx` 之后「apiserver 短暂重启」的现象：删 Pod 等于重启组件，不是删除组件。
+
 ### 9.2 节点组件（工作节点）
 
 | 组件 | 职责 |
@@ -298,6 +429,50 @@ kubeconfig 文件：
 | `/etc/kubernetes/scheduler.conf` | 调度器 |
 
 证书默认有效期通常为一年，到期前需要通过 `kubeadm certs renew` 续期；具体有效期与续期方式**以具体版本为准**。
+
+```mermaid
+flowchart TD
+    CA["集群根 CA<br/>/etc/kubernetes/pki/ca.crt + ca.key<br/>⚠ 私钥泄露 = 整个集群失守"] --> A1[apiserver.crt<br/>服务端证书]
+    CA --> A2[apiserver-kubelet-client.crt<br/>apiserver 访问 kubelet]
+    CA --> A3[front-proxy-ca<br/>聚合 API]
+    CA --> A4["sa.key / sa.pub<br/>ServiceAccount Token 签名"]
+    CA --> A5["etcd/ca.crt<br/>etcd 独立 CA"]
+    A1 --> B1["kubeconfig 里的<br/>server: https://master:6443"]
+    CA --> K1["admin.conf<br/>身份: 管理员（权限最大）"]
+    CA --> K2["kubelet.conf<br/>身份: system:node:&lt;节点名&gt;"]
+    CA --> K3["controller-manager.conf<br/>身份: system:kube-controller-manager"]
+    CA --> K4["scheduler.conf<br/>身份: system:kube-scheduler"]
+    K1 --> U1[~/.kube/config<br/>给 kubectl 用]
+    K1 -.->|不要随意分发| U2[研发人员<br/>应通过 RBAC 发受限 kubeconfig]
+```
+
+图解说明：
+
+- **一个根 CA 签出所有证书**，所以 `ca.key` 是全集群最敏感的私钥：拿到它就能伪造任意组件身份。
+- kubeconfig 本质是「**身份 + 目标 apiserver 地址 + CA 根证书**」三件套，四个 conf 文件的区别只是**身份不同**（对应四个不同的组件账号）。
+- `admin.conf` 权限极大，**不要直接发给研发**；正确做法是用 RBAC 建受限 ServiceAccount/用户，再单独生成 kubeconfig。
+- 证书有有效期（通常一年），`kubeadm certs check-expiration` 查看、`kubeadm certs renew` 续期；过期后 apiserver 起不来，表现为「整个集群失联」。
+
+```text
+一次 kubectl 请求的身份校验链路
+
+  kubectl 读 ~/.kube/config
+     ├─ client-certificate / client-key  ←「我是谁」（身份）
+     ├─ server: https://172.16.0.4:6443  ←「找谁」（目标）
+     └─ certificate-authority-data       ←「凭什么信它」（CA）
+              │
+              ▼  TLS 握手：服务端出示 apiserver.crt，客户端用 CA 验签
+              ▼  客户端出示自己的证书，apiserver 验签得到「用户名 + 组」
+              ▼  RBAC 判断该用户能否做该操作
+              ▼  通过 → 执行；否则 → Forbidden
+```
+
+图解说明：
+
+- 这张图解释了「`admin.conf` 拷到别的机器就能用」的原因：身份是**证书本身**，与机器无关，谁拿到谁能用。
+- 证书认证不需要额外服务（对比 Token 需要 apiserver 校验、OIDC 需要外部 IdP），所以 kubeadm 默认用它。
+- 常见报错 `x509: certificate has expired` 就是这条链路上的 CA 或组件证书过期，先 `kubeadm certs check-expiration`。
+- 节点时间不同步也会触发证书校验失败（有效期判断依赖本地时钟），所以安装前必须做时间同步。
 
 ## 十、其他安装方式对比
 
@@ -366,6 +541,34 @@ kubeadm token create --print-join-command
 ```
 
 其中 `journalctl -u kubelet -f` 是排查 kubelet 启动失败的第一手段，绝大多数问题（证书、cgroup、swap、镜像、配置）在它的日志里都有明确报错；`crictl ps -a` 则能直接看到控制面静态容器是否启动失败。
+
+```mermaid
+flowchart TD
+    A[安装出问题] --> B{卡在哪一步?}
+    B -->|kubeadm init| C{现象}
+    C -->|一直拉镜像| C1[换 --image-repository<br/>或提前导入镜像]
+    C -->|报 swap| C2[swapoff -a + 注释 fstab]
+    C -->|报 cgroup| C3[统一 containerd/Docker 的<br/>cgroup driver 为 systemd]
+    C -->|端口被占用| C4[查 6443/2379/2380/10250 占用]
+    B -->|kubeadm join| D{现象}
+    D -->|token 过期| D1["kubeadm token create<br/>--print-join-command"]
+    D -->|hash 不匹配| D1
+    D -->|节点名冲突| D2[每台主机名必须唯一]
+    B -->|Node 一直 NotReady| E[按三层查]
+    E --> E1["① CNI: kubectl get pod -n kube-system<br/>看网络插件 Pod 是否 Running"]
+    E --> E2["② kubelet: systemctl status kubelet<br/>journalctl -u kubelet -f"]
+    E --> E3["③ 主机名解析: /etc/hosts 或 DNS"]
+    E1 --> F{插件 Pod 起不来?}
+    F -->|是| F1[镜像拉不到 / pod-network-cidr<br/>与插件默认网段不一致]
+    B -->|要重装| G["kubeadm reset<br/>+ 手动清 /etc/cni/net.d<br/>+ 删 cni0/flannel.1 网卡<br/>+ 清残留 iptables 规则"]
+```
+
+图解说明：
+
+- 排错按**由外到内**：先看服务（`systemctl status`）→ 再看日志（`journalctl -u kubelet`）→ 再看 Pod（`kubectl get pod -n kube-system`）→ 最后看容器（`crictl ps -a`）。
+- Node NotReady 的三个原因几乎覆盖全部场景：**没装 CNI、kubelet 没起来、主机名解析不了**。
+- 重装时 `kubeadm reset` **不会**清理 CNI 留下的网卡（`cni0`、`flannel.1`）和 iptables 规则，必须手动清，否则重装后网络会出各种诡异问题。
+- `journalctl -u kubelet -f` 里搜 `cgroup`、`swap`、`x509` 这三个关键词，基本能命中 80% 的安装期故障。
 
 ## 十四、小结
 

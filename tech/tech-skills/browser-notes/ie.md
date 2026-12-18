@@ -7,7 +7,35 @@ source: OneNote 本地全文索引导出
 
 # IE
 
+> **一句话**：IE 的行为由 `document.documentMode` 一锤定音——排查 IE 页面错乱，永远先确认文档模式，再谈 CSS/JS 补丁。
+
 IE
+
+## 〇、全景：一条请求在 IE 里怎么走
+
+```mermaid
+flowchart TD
+    A[用户打开 URL] --> B{doctype / X-UA-Compatible / 兼容性视图<br/>企业模式站点列表}
+    B --> C[确定文档模式 documentMode<br/>5 / 7 / 8 / 9 / 10 / 11 / Edge]
+    C --> D[Trident 内核 mshtml.dll<br/>按该模式解析 HTML / CSS]
+    D --> E[构建 DOM + 盒模型规则]
+    E --> F{脚本引擎}
+    F -->|IE 8 及更早| G[JScript<br/>ES3 时代，无 JSON / addEventListener]
+    F -->|IE 9+| H[Chakra<br/>ES5，IE 11 加少量 ES6]
+    G --> I[ActiveX / attachEvent / window.event 老生态]
+    H --> J[XMLHttpRequest / addEventListener 新生态]
+    D --> K[排版绘制 → 屏幕]
+    I --> K
+    J --> K
+    C -.->|模式回落 = 行为变旧| L[页面「错乱」的头号原因]
+```
+
+图解说明：
+
+- IE 与其他浏览器最大的不同是：**同一个二进制可以模拟多个版本的渲染与脚本行为**，决定这件事的就是文档模式。
+- 文档模式由三条输入共同决定——页面 doctype 与 `<meta http-equiv="X-UA-Compatible">`、兼容性视图设置、企业策略下发的站点列表；任何一条都能把页面「拉回旧时代」。
+- 文档模式同时影响**渲染**（盒模型、选择器支持度）和**脚本**（`documentMode` 决定可用 API 面），所以一个回落可能同时造成样式错乱与脚本报错。
+- 排查 IE 问题的第一动作永远是读 `document.documentMode`，而不是先怀疑 CSS 写法。
 
 ## 一、背景与现状
 
@@ -55,6 +83,49 @@ IE 8 起引入「文档模式」：同一浏览器可以模拟多个旧版本的
 
 XP 只能用 IE 8 意味着老工控机、老收银机上跑的是「ES3 时代」的页面，这是许多老项目「必须兼容 IE8」的现实原因。
 
+```text
+IE 能力演进时间线（分水岭在 IE 9）
+
+IE 6 ── IE 7 ── IE 8 ──‖── IE 9 ── IE 10 ── IE 11
+  │        │       │    ‖     │         │        │
+  │        │       │    ‖   Chakra   documentMode  少量 ES6
+  │        │       │    ‖   ES5/JSON  最高 10      Promise
+  │        │       │    ‖   硬件加速
+  │   标签页/RSS  文档模式 ‖
+  │                引入    ‖
+ES3 时代            ‖   ← IE 8 及以下与 IE 9+ 是两套生态
+无 JSON/addEventListener ‖
+ActiveX + attachEvent    ‖
+```
+
+图解说明：
+
+- **IE 9 是生态分水岭**：IE 8 及以下没有 `JSON`、`addEventListener`、原生 `XMLHttpRequest`，只能用 `attachEvent` 与 ActiveX；IE 9 起换了 Chakra 引擎并支持 ES5 主体特性。
+- 「必须兼容 IE 8」等于「必须兼容 ES3」，这直接决定了不能使用 `let/const`、箭头函数、模板字符串、`Array.prototype.map` 等任何 ES5+ 语法与 API。
+- IE 10 起 `documentMode` 封顶 10，IE 11 起才默认启用 Edge 模式（11），因此 IE 11 才是老系统里最接近现代浏览器的版本。
+- IE 8 引入的「文档模式」正是让上面这条时间线**在同一个二进制里被回放**的机制——它让 IE 9+ 可以退化去跑 IE 7 的老页面。
+
+```mermaid
+flowchart LR
+    A[页面源码] --> B{有标准 doctype?}
+    B -->|无 / 不完整| C[怪异模式 Quirks<br/>documentMode=5<br/>盒模型 width 含 padding+border]
+    B -->|有| D{head 最前有<br/>X-UA-Compatible?}
+    D -->|IE=edge| E[最高可用模式<br/>IE 11 → 11]
+    D -->|指定 IE=8| F[强制 IE 8 模式<br/>documentMode=8]
+    D -->|没有| G{站点在兼容性视图<br/>或企业模式列表?}
+    G -->|命中| H[回落旧模式<br/>7 / 8 / 企业模式]
+    G -->|未命中| I[按浏览器版本默认<br/>IE 11 → 11]
+    C --> J[老页面「能用」的原因]
+    H --> J
+```
+
+图解说明：
+
+- 怪异模式模拟的是 IE 5 的盒模型（`width` 含 padding 与 border），是「老页面在新 IE 上居然还能看」的根本原因，也是新页面莫名其妙错乱的常见来源。
+- 强制最高模式的标准写法是 `<!DOCTYPE html>` + `<head>` 最前面的 `<meta http-equiv="X-UA-Compatible" content="IE=edge" />`；放在 `<head>` 靠后位置可能失效，因为前面的标签已经被解析。
+- 企业策略下发的**兼容性视图站点列表 / 企业模式站点列表**优先级很高，本地复现不出来时先查机器上的组策略，而不是改代码。
+- 调试时在 F12「仿真」面板里来回切模式，能在**同一台机器上**复现多个 IE 版本的行为，这是 IE 排障最省事的手段。
+
 ## 三、开发者工具（F12 工具）
 
 ### 3.1 打开方式
@@ -80,6 +151,61 @@ XP 只能用 IE 8 意味着老工控机、老收银机上跑的是「ES3 时代�
 3. **抓包排查缓存**：IE 缓存极激进。Ctrl+F5 强刷；F12 网络面板开启「始终从服务器中刷新」再复现请求；必要时「Internet 选项 → 常规 → 删除浏览的历史记录」清临时文件。
 4. **console 兜底**：IE 9 及以下未打开 F12 时 `console` 对象不存在，调试老项目时先确认代码里有没有裸调 `console.log`（见第四节），否则一开日志就白屏。
 5. **仿真面板模拟企业环境**：企业模式（Enterprise Mode）是微软为企业旧应用提供的更高保真模拟（IE 11 功能，配合企业模式站点列表管理），排障时确认目标机器是否启用了企业模式。
+
+```mermaid
+mindmap
+  root((IE 11 F12 工具))
+    看结构
+      DOM 资源管理器
+      布局标签页盒模型
+    看行为
+      控制台 Console
+      调试程序 Debugger
+      断点 监视 调用堆栈
+    看网络
+      网络面板
+      始终从服务器中刷新
+    看性能
+      性能 探查器 Profiler
+      内存 Memory 堆快照
+    看环境
+      仿真 Emulation
+      文档模式 5~11
+      用户代理 分辨率 GPS
+```
+
+图解说明：
+
+- 「**仿真（Emulation）**」是 IE 11 F12 独有的核心面板——切换文档模式、浏览器配置文件、UA、分辨率都在这里，是复现兼容性问题的第一现场。
+- 旧版 F12（IE 8~10）面板少、无网络面板、界面与 IE 11 差异极大；**IE 11 的 F12 是完全重写的新版**，写笔记和排障时先确认对方用的是哪一套。
+- 「调试程序」里**「遇到异常时中断」需要手动开启**，否则脚本异常只往控制台打日志不暂停，这是「IE 上断点不生效」最常见的原因。
+- 网络面板的「始终从服务器中刷新」是绕过 IE 激进缓存的专用开关，比反复 Ctrl+F5 更可靠。
+
+```mermaid
+flowchart TD
+    A[IE 页面异常] --> B[打开 F12 看右下角文档模式]
+    B --> C{模式是否符合预期?}
+    C -->|回落到了 5/7/8| D[仿真面板切回目标模式对比<br/>修复：固定 doctype + X-UA-Compatible]
+    C -->|符合预期| E{现象是什么?}
+    E -->|脚本不执行 / 白屏| F{有 console 输出吗?}
+    F -->|console is undefined| G[IE 9- 未开 F12<br/>加 console 垫片]
+    F -->|语法错误| H[ES6 语法不被支持<br/>需 Babel 转译 + polyfill]
+    E -->|事件不触发| I[IE8- 只有 attachEvent<br/>事件名带 on / this 指向 window]
+    E -->|AJAX 失败| J{请求对象?}
+    J -->|ActiveXObject| K[IE6/7 老写法]
+    J -->|GET 结果是旧数据| L[IE 缓存激进<br/>URL 加时间戳 / no-cache]
+    E -->|样式错乱| M{是哪个模式?}
+    M -->|怪异模式| N[盒模型差异<br/>补标准 doctype]
+    M -->|标准模式| O[IE9- 不支持圆角/阴影/渐变<br/>条件注释加载补丁]
+    D --> P[记录结论到企业站点列表 / 策略]
+```
+
+图解说明：
+
+- 决策树的第一分叉永远是**文档模式**，它能一次性解释「样式和脚本同时变旧」的组合症状。
+- 「IE 上白屏」在老系统里最常见的两种原因是 **`console` 未定义**（IE 9- 未开 F12 时不存在该对象）和 **ES6 语法不被解析**（现代构建产物直接语法错误）。
+- 事件与 AJAX 两类问题的根因都是「IE 8 及以下只有老 API」：`attachEvent` 事件名带 `on`、回调内 `this` 指向 `window`、事件对象在 `window.event`；AJAX 靠 `new ActiveXObject('Microsoft.XMLHTTP')`。
+- 修复优先级：**先固化文档模式 → 再补 API 垫片 → 最后才是逐条 CSS hack**，逐条打补丁会让老系统越来越难维护。
 
 ## 四、常见问题与注意事项
 
@@ -138,6 +264,35 @@ XP 只能用 IE 8 意味着老工控机、老收银机上跑的是「ES3 时代�
 - 调试方式变化：IE mode 页面用 Edge DevTools 的「IE 模式」调试入口（Edge 开发者工具中专门的面板），老 F12 面板体系不再适用；
 - Cookie/会话在 IE mode 与 Edge 主进程间共享有专门机制，登录态丢失类问题先查站点列表配置与共享 Cookie 策略。
 
+```mermaid
+sequenceDiagram
+    participant U as 用户
+    participant E as Microsoft Edge
+    participant P as 组策略 / Intune
+    participant L as 企业模式站点列表 XML
+    participant T as Trident 内核
+    Note over P,L: 运维侧一次性配置
+    P->>L: 指定列表位置（HTTP/HTTPS/本地文件）
+    L-->>E: Edge 定期拉取并解析 emie/domainList
+    U->>E: 访问 https://old-oa.internal
+    E->>E: 匹配站点列表
+    alt 命中列表
+        E->>T: 以 IE 内核（IE mode）渲染该标签页
+        T-->>E: 页面渲染结果（地址栏出现 IE 图标）
+        E-->>U: 老页面行为（ActiveX/老 CSS 可用）
+    else 未命中
+        E->>E: 以 Chromium/Blink 渲染
+        E-->>U: 现代行为，老页面可能直接坏掉
+    end
+```
+
+图解说明：
+
+- IE mode 不是「装了 Edge 就能跑」，它完全依赖**企业模式站点列表（XML）**：命中列表的标签页才用 Trident 渲染，未命中的走 Chromium。
+- 站点列表由组策略或 Intune 下发，位置可以是 HTTP/HTTPS 地址或本地文件；列表配错是「迁移后老系统打不开」的第一嫌疑。
+- IE mode 下的调试走 **Edge DevTools 的 IE 模式入口**，老 F12 面板体系不再适用，团队排障手册要同步更新。
+- ActiveX 在 IE mode 中支持有限且需要额外策略放开，重度依赖 ActiveX 的系统可能仍需保留独立 IE 虚拟机——迁移前先做依赖清单逐项验证。
+
 ### 5.4 从 IE 迁走的检查单（新项目视角）
 
 新项目若要声明「不再支持 IE」，除了对内发公告，技术侧至少做四件事：HTML 模板去掉 `X-UA-Compatible` 头；构建链移除 Babel 的 IE target 与相关 polyfill（减包体）；删除 `attachEvent`/条件注释/ActiveX 兼容代码；清理老 CSS hack（`_property`、`*property`、`filter`）。反之，若必须兼容 IE 11，构建产物要按 ES5 输出，且在 CI 中加「IE 11 语法检查」（如 `browserslist` 含 IE 11 让工具链自动把关）。
@@ -175,6 +330,22 @@ IE 时代的性能经验今天仍在低配终端上有效：
 ### 6.4 知识定位的边界
 
 需要诚实标注边界的内容：IE 各小版本（如 11 的各月度补丁）之间的行为差异、企业模式的具体渲染修正清单、Edge IE mode 各策略项的确切名称，都随微软的月度更新演进，本文不逐项罗列；落地时以微软官方文档与目标机器的实际补丁级别为准。本篇提供的是「方法论与排查路径」，具体配置项名称永远回官方原文核对——这与本仓库其他笔记「精确事实回源码/官方文档核验」的约定一致。
+
+### 6.5 四个内核的定位对比
+
+| 浏览器 | 渲染引擎 | JS 引擎 | 进程模型 | 调试工具 | 现状与定位 |
+| --- | --- | --- | --- | --- | --- |
+| IE 11（已停止支持） | Trident（`mshtml.dll`） | Chakra（IE 9+） | 单进程多线程 | F12 开发人员工具 | 存量内网遗留系统，由 Edge IE mode 承接 |
+| Chrome / Edge / Opera | Blink | V8 | 多进程 + 站点隔离 | DevTools（CDP） | 现代 Web 的事实标准 |
+| Firefox | Gecko | SpiderMonkey | 多进程（Quantum/e10s） | Firefox DevTools | 独立内核，兼容性测试参照系 |
+| Safari | WebKit | JavaScriptCore | 多进程（WebKit2） | Web Inspector | 苹果生态默认，iOS 唯一内核 |
+
+图解说明：
+
+- IE 与现代浏览器在**进程模型**上的代差最大：IE 是单进程多线程，一个页面死循环就可能拖住整个浏览器；现代浏览器靠多进程把故障限制在单个标签页内。
+- Trident 为了向后兼容累积了大量非标准行为（怪异盒模型、`filter` 滤镜、`expression()`），这是「IE 兼容」问题成堆的根源，也是它无法靠打补丁现代化的原因。
+- 迁移评估的核心产出是**依赖清单**（ActiveX、VBScript、`showModalDialog`、条件注释、IE 私有滤镜），这份清单决定了能不能只靠 Edge IE mode 过渡，还是必须保留 IE 虚拟机。
+- 新项目不再设 IE 兼容目标后，应同步清理构建链（Babel 的 IE target、polyfill）、`X-UA-Compatible` 头与 `attachEvent`/条件注释等兼容代码，减少包体与维护面。
 
 ## 七、小结
 

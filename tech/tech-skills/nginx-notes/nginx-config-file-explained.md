@@ -7,7 +7,103 @@ source: OneNote 本地全文索引导出
 
 # Nginx<配置文件详解>
 
+> **一句话**：`nginx.conf` 是「全局 → events / http → server → location」四层嵌套的指令式配置，内层未声明时继承外层的值；全文最需要掌握的是各层作用域与 `location` 的匹配优先级。
+
 Nginx<配置文件详解>
+
+## 〇、先看整体：这份配置长什么样
+
+下面正文是一份带中文注释的完整 `nginx.conf` 原文（逐行保留）。在逐行阅读之前，先建立整体地图。
+
+```text
+配置文件结构树（对应正文内容的层级）
+
+  nginx.conf
+  ├── 全局块（main 上下文）
+  │   ├── user www www;                    ← worker 运行身份
+  │   ├── worker_processes 8;              ← worker 数（≈ CPU 核心数）
+  │   ├── error_log .../error.log info;    ← 错误日志路径 + 级别
+  │   ├── pid .../nginx.pid;               ← 主进程 PID 文件
+  │   └── worker_rlimit_nofile 65535;      ← 单 worker 文件描述符上限
+  │
+  ├── events {                             ← 事件模型与连接上限
+  │   ├── use epoll;                       ← Linux 2.6+；BSD 用 kqueue
+  │   ├── worker_connections 65535;        ← 单 worker 最大连接数
+  │   ├── keepalive_timeout 60;
+  │   ├── client_header_buffer_size 4k;
+  │   └── open_file_cache max=65535 inactive=60s;
+  │       open_file_cache_valid 80s;
+  │       open_file_cache_min_uses 1;
+  │       open_file_cache_errors on;
+  │   }
+  │
+  └── http {                               ← 所有 HTTP 配置
+      ├── include mime.types;              ← 扩展名 → Content-Type
+      ├── default_type application/octet-stream;
+      ├── server_names_hash_bucket_size 128;
+      ├── client_header_buffer_size 32k;
+      ├── large_client_header_buffers 4 64k;
+      ├── client_max_body_size 8m;
+      ├── sendfile on;  autoindex on;
+      ├── tcp_nopush on; tcp_nodelay on; keepalive_timeout 120;
+      ├── fastcgi_* （超时与缓冲区）
+      ├── gzip_*    （压缩开关/级别/类型）
+      │
+      ├── upstream piao.jd.com {           ← 负载均衡节点组（必须在 server 外）
+      │   ├── server 192.168.80.121:80 weight=3;
+      │   ├── server 192.168.80.122:80 weight=2;
+      │   └── server 192.168.80.123:80 weight=3;
+      │   }
+      │
+      └── server {                         ← 一个虚拟主机
+          ├── listen 80;
+          ├── server_name www.jd.com jd.com;
+          ├── index / root;
+          ├── log_format access ...;
+          ├── access_log ... main;  access_log ... log404;
+          │
+          ├── location ~ .*.(php|php5)?$ { fastcgi_pass 127.0.0.1:9000; }
+          ├── location ~ .*.(gif|jpg|...)$ { expires 10d; }
+          ├── location ~ .*.(js|css)?$    { expires 1h; }
+          ├── location / {                  ← 反向代理到后端
+          │     proxy_pass http://127.0.0.1:88;
+          │     proxy_set_header / proxy_*_timeout / proxy_buffers ...
+          │   }
+          ├── location /NginxStatus { stub_status on; auth_basic ...; }
+          ├── location ~ .(jsp|jspx|do)?$ { proxy_pass 127.0.0.1:8080; }
+          └── location ~ .*.(htm|html|...)$ { expires 15d; }
+        }
+  }
+```
+
+图解说明：
+
+- 四层嵌套是理解全文的钥匙：**全局 → events / http → server → location**，本篇正文就是按这个顺序展开的。
+- `upstream` 必须写在 `http` 里、`server` **外面**；正文的 `upstream piao.jd.com` 正是放在 `http` 层级、`server` 之前。
+- `events` 与 `http` 是并列的两个块，不是嵌套关系：`events` 管连接怎么接，`http` 管请求怎么处理。
+- 这份配置同时演示了四种典型 `location`：FastCGI（PHP）、静态资源缓存、反向代理、状态统计（`stub_status`）。
+
+指令的作用域与继承：
+
+```mermaid
+flowchart TD
+    A[全局 main 上下文<br/>user / worker_processes / error_log / pid] --> B[events 块<br/>use / worker_connections<br/>只影响连接接入]
+    A --> C[http 块<br/>sendfile / gzip_* / client_* / log_format / upstream]
+    C --> D[server 块<br/>listen / server_name / root / index / access_log]
+    D --> E[location 块<br/>proxy_pass / fastcgi_pass / expires / proxy_*]
+    C -.->|内层未声明则继承外层的值| D
+    D -.->|内层未声明则继承外层的值| E
+    E -.->|在 location 里重写<br/>只影响该 location| E2[例如 client_max_body_size 10m<br/>覆盖 http 层的 8m]
+    D -.->|server 层声明| D2[例如 access_log 只对本站点生效]
+    C -.->|http 层声明| C2[例如 gzip on 对所有 server 生效]
+```
+
+图解说明：
+
+- 继承方向是**从外到内**：内层没写就用外层的值，写了就覆盖外层，所以排查时必须问「实际生效的是哪一层」。
+- 正文中 `client_max_body_size` 在 `http` 层是 `8m`、在 `location /` 里又写了 `10m`，说明同一个指令可以在不同层出现，**越靠内层优先级越高**。
+- 有些指令只能出现在特定层级（例如 `use` 只在 `events`，`server_name` 只在 `server`），写错层级会直接 `nginx -t` 报错。
+- `log_format` 只能定义在 `http` 层，但 `access_log` 可以在 `server` / `location` 层引用它——这就是「定义在哪」与「使用在哪」不必同层的典型例子。
 
 ######Nginx配置文件nginx.conf中文详解#####
 
@@ -540,6 +636,144 @@ expires 1h;
 }
 
 ######Nginx配置文件nginx.conf中文详解#####
+
+## 一、location 匹配优先级（最容易误判的部分）
+
+正文的 `server` 块里有六个 `location`，它们并不是「谁写在前面谁生效」，而是按固定优先级判定：
+
+```mermaid
+flowchart TD
+    A[请求 URI 进入 server 块] --> B{有 = 精确匹配的 location?}
+    B -->|是| C[立即采用，匹配结束]
+    B -->|否| D{有 ^~ 前缀匹配<br/>且是最长前缀?}
+    D -->|是| E[立即采用，<br/>不再看后面的正则]
+    D -->|否| F[记住「最长普通前缀匹配」的结果<br/>但先不采用]
+    F --> G{按书写顺序逐个尝试正则<br/>~ 区分大小写 / ~* 不区分}
+    G -->|命中第一个| H[采用该正则 location，匹配结束]
+    G -->|全部不命中| I[采用前面记住的<br/>最长普通前缀 location]
+    I --> J{没有前缀 location?}
+    J -->|是| K[落到默认 / 或返回 404]
+    A --> L[常见坑]
+    L --> L1[多个正则都能匹配时<br/>书写顺序决定结果<br/>不是「更长更精确」]
+    L --> L2[正则写成 .*.(js|css)?$ <br/>中间的 . 未转义，语义比预期宽]
+    L --> L3[^~ 是「禁止正则再抢」的意思<br/>不是「更高优先级的前缀」]
+```
+
+图解说明：
+
+- 优先级口诀：**`=` 精确 → `^~` 最长前缀 → 正则（按书写顺序）→ 普通最长前缀**，唯一例外是 `=` 命中即结束。
+- 普通前缀匹配会被正则「抢走」：先记住最长前缀的结果，但只有所有正则都不命中时才采用它。
+- `^~` 的作用正是**阻止正则来抢**——命中它就直接结束，不再看正则。
+- 多个正则同时能匹配时，**书写顺序决定结果**，这与「更长更精确」的直觉相反，是最常见的误判来源。
+- 正文里的正则写法（如 `location ~ .*.(php|php5)?$`）未转义 `.`，语义比预期宽，更精确的写法是 `location ~ \.php$`。
+
+## 二、这份配置的请求分流路径
+
+```text
+请求 URI 进来后，按 location 规则被分流到四条不同的处理路径
+
+  GET /index.php
+      │  匹配 location ~ .*.(php|php5)?$
+      └──> FastCGI ──> 127.0.0.1:9000（PHP-FPM）
+                       fastcgi_index index.php; include fastcgi.conf;
+
+  GET /css/main.css
+      │  匹配 location ~ .*.(js|css)?$
+      └──> Nginx 直接读文件返回 + expires 1h（浏览器缓存）
+
+  GET /img/logo.png
+      │  匹配 location ~ .*.(gif|jpg|jpeg|png|bmp|swf)$
+      └──> Nginx 直接读文件返回 + expires 10d
+
+  GET /api/order          （或任何没被上面正则命中的路径）
+      │  落到 location /
+      └──> 反向代理 ──> http://127.0.0.1:88
+                        proxy_set_header X-Real-IP / X-Forwarded-For / Host
+                        proxy_connect_timeout 90 / send 90 / read 90
+                        proxy_buffers 4 32k / busy 64k
+                        proxy_intercept_errors on
+
+  GET /NginxStatus
+      └──> stub_status on;  + auth_basic 认证（运维监控用）
+
+  GET /xxx.jsp
+      └──> 匹配 location ~ .(jsp|jspx|do)?$  ──> proxy_pass 127.0.0.1:8080（Tomcat）
+```
+
+图解说明：
+
+- 这是典型的**动静分离**：静态资源（图片、JS/CSS、HTML）由 Nginx 直接返回并加 `expires`，动态请求（PHP、JSP）才转给后端。
+- 静态资源不进后端，应用服务器就能把 CPU 全留给业务逻辑；带 `expires` 的资源还能被浏览器和 CDN 缓存。
+- 所有没被正则命中的路径都落到 `location /`，所以它的 `proxy_*` 配置实际是「兜底代理」的参数。
+- `location /NginxStatus` 单独用 `auth_basic` 保护，避免把连接数、请求数这类内部指标暴露给公网。
+
+## 三、事件模型与并发上限
+
+```mermaid
+flowchart LR
+    A[use 指令选事件模型] --> B{运行平台?}
+    B -->|Linux 2.6+| C[epoll<br/>高效模型，正文采用]
+    B -->|FreeBSD / OpenBSD / macOS| D[kqueue]
+    B -->|Solaris 7+| E[/dev/poll]
+    B -->|Solaris 10+| F[eventport<br/>需装安全补丁]
+    B -->|无高效模型可用| G[select / poll<br/>标准模型，性能较差]
+    C --> H[并发上限 = worker_processes × worker_connections]
+    D --> H
+    H --> I[8 × 65535 ≈ 52 万（理论值）]
+    I --> J[实际受限于:<br/>worker_rlimit_nofile 与系统 ulimit -n<br/>内存 / 网卡 / 业务特征]
+```
+
+图解说明：
+
+- `use` 决定内核事件模型，Nginx 通常能自动选最优，显式写出来只是更明确；写错平台会退化到 `select`/`poll`。
+- 并发上限是**乘法关系**：`worker_processes × worker_connections`，注意 `worker_connections` 是「每个 worker」的量。
+- 光放大 Nginx 侧参数没用：`worker_rlimit_nofile` 要与系统 `ulimit -n` 对齐，否则不生效；正文注释里也提到分配不均时可能出现 502。
+- 「理论上限」与「实际能力」是两件事，真实吞吐还取决于后端处理能力、磁盘 I/O、带宽与 TLS 运算。
+
+## 四、常见坑速查
+
+```mermaid
+mindmap
+  root((nginx.conf 常见坑))
+    层级与作用域
+      同一指令多层出现 取最内层
+      upstream 必须在 server 外
+      log_format 只能定义在 http
+      use 只能写在 events
+    缓冲区与大小
+      client_max_body_size 过小 → 413
+      请求头过长 → 400 / 414
+      server_names_hash_bucket_size 不足 → 启动报错
+      分页大小用 getconf PAGESIZE 查
+    location
+      多个正则按书写顺序匹配
+      ^~ 阻止正则抢占
+      未转义的 . 使正则过宽
+      proxy_pass 末尾斜杠影响路径
+    性能开关
+      sendfile on 静态必开
+      tcp_nopush 与 sendfile 配合
+      tcp_nodelay 降低小包延迟
+      gzip 级别过高耗 CPU
+      open_file_cache 减少重复打开
+    安全
+      autoindex on 会暴露目录结构
+      stub_status 要加 auth_basic
+      user 不要用 root
+      client_max_body_size 防大文件打满磁盘
+    版本差异
+      ssl on 已废弃
+      limit_zone 被 limit_conn_zone / limit_req_zone 取代
+      listen default 改为 default_server
+      第三方模块需自行编译
+```
+
+图解说明：
+
+- 六类坑里「层级与作用域」和「location」最隐蔽，因为它们不会报错，只会让你以为配置生效了。
+- 缓冲区相关的坑有明确症状：`413` 对应 `client_max_body_size`，`400`/`414` 对应请求头缓冲区，启动失败对应 `server_names_hash_bucket_size`。
+- `autoindex on` 在生产环境应关闭，否则目录结构直接对外可见；正文里它是 `on`，仅适合下载站。
+- 版本差异要格外留意：老指令（`ssl on`、`limit_zone`、`listen ... default`）在新版本里已废弃或改名，调参前先看 `nginx -V` 确认版本与编译进来的模块。
 
 ## 相关笔记
 

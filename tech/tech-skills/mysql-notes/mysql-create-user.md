@@ -7,6 +7,43 @@ source: OneNote 本地全文索引导出
 
 # Mysql<创建用户>
 
+> **一句话**：MySQL 账号身份是 `user@host` 二元组，权限按「全局 → 库 → 表 → 列」分层存储；`GRANT` 与 `REVOKE` 必须落在同一层级才互相生效。
+
+## 〇、全景：账号匹配与权限分层
+
+```mermaid
+flowchart TD
+    A[客户端发起连接] --> B[携带用户名 + 来源 IP/主机名]
+    B --> C[遍历 mysql.user<br/>按 host 最具体优先匹配]
+    C --> D{命中哪个账号?}
+    D -->|'u'@'localhost'| E[本机 socket 账号]
+    D -->|'u'@'192.168.1.101'| F[指定 IP 账号]
+    D -->|'u'@'192.168.1.%'| G[网段账号]
+    D -->|'u'@'%'| H[任意主机账号]
+    D -->|匿名 ''@'localhost'| I[匿名账号<br/>可能抢匹配]
+    E --> J[确定身份 = user@host]
+    F --> J
+    G --> J
+    H --> J
+    I --> J
+    J --> K[权限判定：从粗到细逐层叠加]
+    K --> L1[全局 mysql.user<br/>*.*]
+    K --> L2[库级 mysql.db<br/>db.*]
+    K --> L3[表级 mysql.tables_priv<br/>db.tbl]
+    K --> L4[列级 mysql.columns_priv<br/>db.tbl(col)]
+    L1 --> M[有一层给了权限即可执行<br/>各层权限取并集，不互相覆盖]
+    L2 --> M
+    L3 --> M
+    L4 --> M
+```
+
+图解说明：
+
+- 身份由 **user + host 二元组**唯一确定：同一个用户名从不同主机连进来是两个完全独立的账号，权限互不干扰，这是 MySQL 与多数数据库最不一样的地方。
+- host 匹配遵循**「最具体优先」**：`'u'@'localhost'` 优先于 `'u'@'192.168.1.%'`，后者优先于 `'u'@'%'`；老版本自带的匿名账号 `''@'localhost'` 可能抢走匹配，导致「明明建了账号却登录成匿名用户」。
+- 权限按**全局 → 库 → 表 → 列**四层存储，判定时取**并集**：任何一层给了权限，操作就允许，高层不会覆盖低层。
+- 因为权限是分层存储的记录，`GRANT` 与 `REVOKE` **只有落在同一层级才互相生效**——这是第五节「粒度不匹配」陷阱的根因。
+
 MySQL 的账号体系是"用户名 + 主机名"（user@host）二维的：同一个用户名从不同主机连进来是两个完全独立的账号，权限互不干扰。这是 MySQL 与多数数据库（只按用户名区分账号）最不一样的地方，也是日常运维里最容易踩坑的地方。本文按"创建 → 授权 → 改密 → 撤销 → 删除"的完整生命周期梳理一遍，并把原文中的所有命令与权限清单保留下来。
 
 ## 一、背景与前置：root 密码
@@ -121,6 +158,38 @@ GRANT ALL ON *.* TO 'pig'@'%';
 ```
 
 权限粒度从粗到细可以是：全局（`*.*`）→ 库级（`db.*`）→ 表级（`db.table`）→ 列级（`GRANT SELECT(col1, col2) ON db.tbl`）→ 存储过程/函数级（`GRANT EXECUTE ON PROCEDURE db.sp`）。粒度越细越安全，也越难维护，实践中建议"按库授权、按需最小化"。
+
+```text
+授权生效范围示意：ON 后面的写法决定落在哪一层
+
+  GRANT SELECT ON *.*            TO 'pig'@'%';   ──▶ 全局   → mysql.user
+  GRANT SELECT ON test.*         TO 'pig'@'%';   ──▶ 库级   → mysql.db
+  GRANT SELECT ON test.user      TO 'pig'@'%';   ──▶ 表级   → mysql.tables_priv
+  GRANT SELECT(name) ON test.user TO 'pig'@'%';  ──▶ 列级   → mysql.columns_priv
+
+  ┌──────────────────────────── 生效范围（并集）────────────────────────────┐
+  │  全局 *.*      :  所有库所有表                                            │
+  │  库级 test.*   :  test 库下所有表                                          │
+  │  表级 test.user:  仅 test.user 一张表                                     │
+  │  列级 (name)   :  仅 test.user 的 name 列（SELECT 其他列仍被拒绝）         │
+  └──────────────────────────────────────────────────────────────────────────┘
+
+  撤销同理，且必须对同一层级操作：
+     GRANT SELECT ON test.user  →  只能  REVOKE SELECT ON test.user
+     用 REVOKE SELECT ON *.* 撤销不了表级那条记录（两层不是同一条）
+     兜底： REVOKE ALL PRIVILEGES, GRANT OPTION FROM 'pig'@'%';   一把清空
+
+  验证入口：
+     SHOW GRANTS FOR 'pig'@'%';       看实际授予情况（含层级写法）
+     SELECT CURRENT_USER();           确认当前登录的真实身份
+```
+
+图解说明：
+
+- `ON` 后面的写法**直接决定权限落在哪张系统表**，也决定它的生效范围；四层权限彼此独立存储、判定时取并集。
+- 撤销必须**按同样的层级**执行：用 `REVOKE SELECT ON *.*` 去撤一个只在表层级授予的 `test.user` 权限，两层不是同一条记录，自然不会生效。
+- 正确姿势是**先 `SHOW GRANTS` 看清当初怎么授的，再按同样层级撤销**；实在理不清就用 `REVOKE ALL PRIVILEGES, GRANT OPTION FROM ...` 一把清空后重新按最小权限授予。
+- 排查「权限改了不生效」时，用 `SELECT CURRENT_USER();` 确认实际登录身份——改错 `user@host` 组合是最常见的低级失误。
 
 ### 3.2 允许被授权者继续授权
 
@@ -249,6 +318,41 @@ DROP USER 'username'@'host';
 DROP USER IF EXISTS 'pig'@'%';
 ```
 
+```mermaid
+stateDiagram-v2
+    [*] --> 不存在
+    不存在 --> 已创建无权限: CREATE USER 'u'@'h' IDENTIFIED BY '...'
+    已创建无权限 --> 已授权: GRANT 权限 ON db.tbl TO 'u'@'h'
+    已授权 --> 可再授权: GRANT ... WITH GRANT OPTION
+    可再授权 --> 已授权: REVOKE GRANT OPTION
+    已授权 --> 部分授权: REVOKE 单项权限（同层级）
+    部分授权 --> 已授权: 再次 GRANT
+    已授权 --> 无权限: REVOKE ALL PRIVILEGES, GRANT OPTION
+    无权限 --> 已授权: GRANT 重新授予
+    已创建无权限 --> 密码已改: ALTER USER ... IDENTIFIED BY
+    已授权 --> 密码已改: ALTER USER ... IDENTIFIED BY
+    密码已改 --> 已授权: 正常使用
+    无权限 --> 已删除: DROP USER 'u'@'h'
+    已授权 --> 已删除: DROP USER 'u'@'h'
+    密码已改 --> 已删除: DROP USER 'u'@'h'
+    已删除 --> 不存在
+    note right of 无权限
+        USAGE = 仅允许连接，不带任何具体权限
+        是 GRANT 的默认权限
+    end note
+    note right of 已删除
+        在线连接不会立即断开
+        直到连接结束才失效
+    end note
+```
+
+图解说明：
+
+- 账号生命周期的闭环是 **建号 → 授权 → 改密 → 撤销 → 删除**；`CREATE USER` 只建号，权限为 `USAGE`（仅允许连接）。
+- **8.0 起 `GRANT` 不再隐式建号**，也**不再接受 `IDENTIFIED BY`**，必须 `CREATE USER` 先行；5.7 及更早的「偷懒写法」在 8.0 上会直接报错。
+- 撤销可以在不同状态间来回切换（单撤、撤 `GRANT OPTION`、一把清空），但**撤销只对同层级授权生效**；清空后重新按最小权限授予是最稳妥的做法。
+- `DROP USER` 会同时清理各层权限表中的记录，比老式 `DELETE FROM mysql.user` + `FLUSH PRIVILEGES` 更干净；**已被删除账号的在线连接不会立即断开**，会保持到连接结束。
+
 ## 七、常见问题与注意事项
 
 1. **本地能连、远程连不上**：最常见原因是账号只建了 `'user'@'localhost'`，而远程走的是 `'user'@'%'` 或具体 IP。另外还要检查 MySQL 自身的 `bind-address`（默认常为 `127.0.0.1`，只监听本机）以及防火墙是否放行 3306 端口。`localhost` 在 MySQL 里通常意味着走 Unix socket / 命名管道，不等于 `127.0.0.1`，这两者也是不同的 host。
@@ -265,6 +369,59 @@ DROP USER IF EXISTS 'pig'@'%';
 
 7. **密码明文与日志**：在命令行里直接写密码（`mysql -p123456`）会进 shell 历史，建议用 `-p` 交互输入或配置文件中的 `password=` 配合权限保护；`GRANT ... IDENTIFIED BY` 这类语句也会被写进 binlog 与查询日志，注意日志脱敏。
 
+```mermaid
+flowchart TD
+    A[连不上 / 权限不对] --> B{能连上吗?}
+    B -->|连接被拒绝| C[查 bind-address 是否只监听 127.0.0.1<br/>查防火墙 3306 端口]
+    B -->|连接被拒 Access denied| D{账号存在吗?}
+    D -->|SELECT user, host FROM mysql.user| E{有对应 host 组合?}
+    E -->|没有| F[建号：CREATE USER 'u'@'正确host'<br/>注意 localhost ≠ 127.0.0.1]
+    E -->|有但仍失败| G{是匿名账号抢匹配?}
+    G -->|SELECT ... WHERE user=''| H[DROP USER ''@'localhost']
+    G -->|不是| I[重置密码<br/>ALTER USER ... IDENTIFIED BY]
+    B -->|能连但报权限错误| J{查 CURRENT_USER 身份对吗?}
+    J -->|不对| K[改的是另一个 user@host<br/>按真实身份重新授权]
+    J -->|对| L[SHOW GRANTS 看授了什么]
+    L --> M{层级对吗?}
+    M -->|撤销没生效| N[REVOKE 层级与 GRANT 不一致<br/>先 SHOW GRANTS 再按同层级撤]
+    M -->|权限不足| O[按最小权限补 GRANT<br/>库级 db.* 优先于 *.*]
+    B -->|CREATE USER 报 not allowed to create a user with GRANT| P[8.0 起 GRANT 不隐式建号<br/>先 CREATE USER 再 GRANT]
+    C --> Q[确认网络策略后放行]
+    F --> Q
+    H --> Q
+    I --> Q
+    K --> Q
+    N --> Q
+    O --> Q
+    P --> Q
+```
+
+图解说明：
+
+- 「连接被拒绝」与「Access denied」是两类问题：前者通常是**监听地址/防火墙**，后者才是账号与密码问题，先分清能省一半时间。
+- **host 匹配是最易踩的坑**：只建了 `'u'@'localhost'` 时远程必然连不上；`localhost` 在 MySQL 里通常意味着走 Unix socket/命名管道，**不等于 `127.0.0.1`**，两者是不同的 host。
+- 「权限改了不生效」先查两件事：`SELECT CURRENT_USER();` 确认真实身份，`SHOW GRANTS` 确认授权层级——绝大多数情况是改错了 `user@host` 或撤销层级不匹配。
+- 8.0 的行为变化（`GRANT` 不建号、`PASSWORD()` 被移除、`FLUSH PRIVILEGES` 一般非必需）会造成「老脚本突然报错」，**版本差异以实际版本为准**。
+
+### 7.1 版本差异速查
+
+| 能力 | 5.6 及更早 | 5.7 | 8.0 |
+| --- | --- | --- | --- |
+| 改密推荐语法 | `SET PASSWORD ... = PASSWORD('x')` | `ALTER USER ... IDENTIFIED BY` | `ALTER USER ... IDENTIFIED BY` |
+| `PASSWORD()` 函数 | 可用 | 可用 | **已移除** |
+| `GRANT ... IDENTIFIED BY` 隐式建号 | 支持 | 支持 | **已移除**，须先 `CREATE USER` |
+| `DROP USER IF EXISTS` | 不支持（5.7 之前） | 支持 | 支持 |
+| 匿名账号 | 可能自带 | 可能自带 | 默认不再创建 |
+| `WITH GRANT OPTION` | 支持 | 支持 | 支持 |
+| 新增动态权限 | 无 | 少量 | `ROLE_ADMIN`、`SYSTEM_USER`、`BINLOG_ADMIN` 等 |
+
+图解说明：
+
+- 这张表只标方向，**落地前务必以实际安装版本的官方文档为准**——本仓库所有 MySQL 笔记都遵循「精确事实回官方文档核验」的约定。
+- 最容易在升级后炸掉的是两条：**`GRANT ... IDENTIFIED BY` 隐式建号**与 **`PASSWORD()` 函数**，它们是无数运维脚本在 8.0 上突然报错的根因。
+- 匿名账号在老版本可能自带并「抢匹配」，升级到 8.0 后默认不再创建，这也是升级后某些「玄学登录问题」消失的原因。
+- 8.0 的动态权限（如 `SYSTEM_USER`）会改变「谁是真正的管理员」的判定，高权限账号管理体系在升级时需要重新评估。
+
 ## 八、小结
 
 MySQL 用户管理的完整闭环是：`CREATE USER` 建号 → `GRANT` 授权（必要时 `WITH GRANT OPTION`）→ `ALTER USER`/`SET PASSWORD` 改密 → `REVOKE` 按同层级撤销 → `DROP USER` 删除。四个要点务必记住：
@@ -275,6 +432,49 @@ MySQL 用户管理的完整闭环是：`CREATE USER` 建号 → `GRANT` 授权�
 - 生产环境坚持最小权限，避免 `ALL ON *.*` 与 `WITH GRANT OPTION`。
 
 ---
+
+```mermaid
+mindmap
+  root((MySQL 权限分类))
+    数据操作 DML
+      SELECT
+      INSERT
+      UPDATE
+      DELETE
+    结构操作 DDL
+      CREATE
+      ALTER
+      DROP
+      INDEX
+      CREATE VIEW
+      SHOW VIEW
+    存储程序
+      CREATE ROUTINE
+      ALTER ROUTINE
+      EXECUTE
+    账号管理
+      CREATE USER
+      USAGE
+      RELOAD
+      GRANT OPTION
+    高危管理权限
+      FILE 读写服务器文件
+      SUPER KILL SET GLOBAL
+      PROCESS 看连接
+      SHUTDOWN 关机
+      REPLICATION CLIENT / SLAVE
+    辅助
+      LOCK TABLES
+      CREATE TEMPORARY TABLE
+      SHOW DATABASES
+```
+
+图解说明：
+
+- 给应用账号授权时**只从「数据操作 DML」里挑**（`SELECT`/`INSERT`/`UPDATE`/`DELETE`），按库级 `db.*` 授予即可满足绝大多数业务。
+- 「高危管理权限」绝对不要给应用：`FILE` 能读写服务器端文件、`SUPER` 能 `KILL` 连接与 `SET GLOBAL`、`SHUTDOWN` 能直接停服务、`PROCESS` 能看全部连接信息。
+- 账号管理类权限（`CREATE USER`、`GRANT OPTION`）意味着权限可被转授，等价于权限放大，只在搭建 DBA 分级账号时使用。
+- `USAGE` 是 `GRANT` 的默认权限，表示**仅允许连接、不带任何具体权限**——新建账号在授权之前就是这个状态。
 
 ## 附表：在 MySQL 中的操作权限
 

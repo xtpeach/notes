@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # DDL/DML/DCL
 
+> **一句话**：DDL 管「结构」、DML 管「数据」、DCL 管「权限」——分清这三层，就能判断一条 SQL 该由谁执行、能不能回滚、会锁住什么。
+
 SQL（Structured Query Language，结构化查询语言）并不是一种单一性质的语言，而是一组「子语言」的集合。按照语句所作用的层次不同，业界普遍把它划分为 DDL、DML、DCL（部分资料还会再列出 DQL、TCL）。理解这组划分的关键，不是背下每个语句属于哪一类，而是理解**它们各自站在哪个抽象层次上操作**：DDL 操作的是「对象和对象的属性」，DML 操作的是「对象里包含的数据」，DCL 操作的是「谁有资格去碰这些对象和数据」。
 
 原笔记的核心观点是：DDL 操作的「对象」包括对象本身及对象的属性，而且对象最小也比「记录」高一个层次。以表为例，CREATE 创建数据表，ALTER 更改该表的字段，DROP 删除这个表——从这里可以看出 DDL 所站的高度，它不会对具体的数据进行操作。DML 则相反，操作单位就是记录（行）。DCL 操作的则是数据库对象的权限，这些操作的确定使数据更加安全。
@@ -22,6 +24,68 @@ SQL（Structured Query Language，结构化查询语言）并不是一种单一�
 | TCL | Transaction Control Language，事务控制语言 | 事务边界 | COMMIT / ROLLBACK / SAVEPOINT |
 
 需要说明的是：把 SELECT 单独归为 DQL、把 COMMIT/ROLLBACK 归为 TCL，是国内教材常见的说法；在部分国外资料里，SELECT 被并入 DML，事务控制语句被并入 DCL。两种划分方式都不算错，只要在同一份文档内部保持一致即可。此外，TRUNCATE 究竟算 DDL 还是 DML 在不同数据库与不同资料里也有分歧（详见下文「常见问题」）。
+
+```mermaid
+mindmap
+  root((SQL 子语言))
+    DDL 数据定义
+      作用对象 结构 schema
+      CREATE
+      ALTER
+      DROP
+      TRUNCATE
+      RENAME / COMMENT
+    DML 数据操控
+      作用对象 记录 行
+      INSERT
+      UPDATE
+      DELETE
+      MERGE
+    DQL 数据查询
+      SELECT
+    DCL 数据控制
+      作用对象 权限
+      GRANT
+      REVOKE
+    TCL 事务控制
+      COMMIT
+      ROLLBACK
+      SAVEPOINT
+```
+
+图解说明：
+
+- 脑图按「作用层次」分层：最外层是结构（DDL），往里是数据（DML/DQL），再往外一层是权限（DCL），TCL 则横跨 DML 的执行边界。
+- 同一个动词在不同层次含义不同：`CREATE TABLE` 是造容器（DDL），`INSERT` 是往容器里放行（DML），`GRANT` 是决定谁能碰容器（DCL）。
+- 分类有争议的只有边界项（SELECT 归 DQL 还是 DML、TRUNCATE 归 DDL 还是 DML、事务语句归 TCL 还是 DCL），主干部分各派一致。
+
+```text
+三类语句的作用范围（同心层）
+
+   ┌─────────────────────────────────────────────┐
+   │  DCL：谁有资格碰  （用户 / 角色 × 对象 × 权限）│
+   │   ┌─────────────────────────────────────┐   │
+   │   │ DDL：容器与容器的属性                │   │
+   │   │   ┌─────────────────────────────┐   │   │
+   │   │   │ DML：容器里的一行行记录      │   │   │
+   │   │   │  ┌───┬───┬───┬───┐          │   │   │
+   │   │   │  │行1│行2│行3│行4│  ← 操作单位 │   │   │
+   │   │   │  └───┴───┴───┴───┘          │   │   │
+   │   │   └─────────────────────────────┘   │   │
+   │   │  表 / 列 / 索引 / 约束 / 视图         │   │
+   │   └─────────────────────────────────────┘   │
+   │  库 / 表空间 / 用户 / 角色                    │
+   └─────────────────────────────────────────────┘
+
+   越往里，粒度越细、操作越频繁、越依赖事务；
+   越往外，粒度越粗、影响面越大、越难回滚。
+```
+
+图解说明：
+
+- 这张同心图说明的是「DDL 站的高度比记录高一层」：DDL 改的是框本身，DML 改的是框里的格子，DCL 改的是「谁能看到这个框」。
+- 影响面与粒度成反比：一条 DML 影响几行且可回滚，一条 `DROP TABLE` 影响整张表及其中全部数据且多数数据库不可回滚。
+- 判断「该不该由应用执行」的依据也在这张图上：应用账号通常只被授予 DML/DQL 权限，DDL 与 DCL 留在 DBA 侧——这也是最小权限原则的落点。
 
 ## 二、DDL：数据定义语言
 
@@ -41,6 +105,25 @@ DDL 在大多数关系型数据库中具有**隐式提交（implicit commit）**
 - **PostgreSQL**：DDL 是事务性的，可以在事务块内执行并 `ROLLBACK`，这是它与上述产品的显著差异。
 
 因此，**不要指望用 ROLLBACK 撤销一条 DROP TABLE 或 ALTER TABLE**。在生产环境执行 DDL 之前，正确的做法是先备份、先在测试环境验证、准备好回滚脚本（反向 DDL），而不是依赖事务。
+
+```mermaid
+sequenceDiagram
+    participant App as 客户端
+    participant DB as 数据库（MySQL / Oracle 行为）
+    App->>DB: BEGIN
+    App->>DB: UPDATE t_employee SET salary = salary * 1.1
+    Note over DB: 事务内，未提交
+    App->>DB: CREATE TABLE t_log (...)
+    Note over DB: DDL 触发隐式提交！<br/>前面的 UPDATE 被一并提交
+    App->>DB: ROLLBACK
+    Note over DB: 只回滚 DDL 之后的内容<br/>UPDATE 已经永久生效
+```
+
+图解说明：
+
+- 隐式提交的时机在 DDL **执行前后**：DDL 之前的未提交 DML 被强制提交，DDL 本身也不进入事务日志的回滚范围。
+- 因此「先改数据、再改结构、最后一起回滚」这种写法在 MySQL、Oracle 里根本不成立，PostgreSQL 因支持事务性 DDL 才是例外。
+- 生产上执行 DDL 的安全姿势是把它当成**不可撤销的发布动作**：提前备份、预演、准备好反向 DDL 脚本，而不是包在事务里。
 
 ### 2.3 常用语句与示例
 
@@ -162,6 +245,28 @@ WHERE  dept_id = 10;
 ```
 
 **这是 DML 中最危险的操作**：`WHERE` 写漏或写错会导致全表被改。生产上建议：先写 `SELECT` 验证 `WHERE` 命中的行，确认无误后再把 `SELECT` 改成 `UPDATE`；并在事务里执行、确认结果后再 `COMMIT`。
+
+```mermaid
+flowchart TD
+    A[要改一批数据] --> B[先用 SELECT 写好 WHERE 条件]
+    B --> C{命中行数符合预期?}
+    C -->|否| B
+    C -->|是| D[BEGIN 开启事务]
+    D --> E[把 SELECT 改成 UPDATE / DELETE]
+    E --> F[再 SELECT 一次核对结果]
+    F --> G{结果正确?}
+    G -->|否| H[ROLLBACK 撤销]
+    G -->|是| I[COMMIT 提交]
+    H --> B
+    I --> J[结束]
+    E -.漏写 WHERE.-> K[全表被改<br/>靠事务回滚兜底]
+```
+
+图解说明：
+
+- 核心习惯只有一条：**先 SELECT 验证再改成写语句**，把「猜命中范围」变成「看命中行数」，这是成本最低的防呆手段。
+- 事务是兜底不是保障：它能把写错的 UPDATE 撤回来，但前提是还没有 COMMIT，且后续没有 DDL 把事务隐式提交掉。
+- 客户端层的额外保险（`sql_safe_updates`、`--safe-updates`）会在没有 WHERE 或未走索引时直接拒绝执行，适合作为团队默认开关。
 
 ```sql
 -- 先验证
@@ -289,6 +394,25 @@ FLUSH PRIVILEGES;
 
 说明：MySQL 中「用户」由 `用户名@主机名` 共同标识，`'app_reader'@'%'` 与 `'app_reader'@'localhost'` 是两个不同的用户，这是新手最常踩的坑之一。
 
+```mermaid
+flowchart LR
+    A[数据库管理员 DBA] -->|GRANT CREATE TABLE<br/>系统权限| B[用户 app_dev]
+    A -->|GRANT SELECT<br/>对象权限| C[用户 app_reader]
+    A -->|GRANT SELECT,INSERT<br/>UPDATE,DELETE| D[用户 app_writer]
+    A -->|GRANT SELECT| E[PUBLIC 所有用户]
+    F[角色 role_readonly] -->|承载一组权限| C
+    A -->|GRANT role_readonly| C
+    C -->|WITH GRANT OPTION<br/>可再转授| G[其他用户]
+    A -->|REVOKE INSERT,UPDATE| D
+    D -->|权限收回后| H[仅剩 SELECT / DELETE]
+```
+
+图解说明：
+
+- 权限授予是一条**可传递的链**：角色把一组权限打包再授予用户，`WITH GRANT OPTION` 又允许用户继续往下传，所以权限的扩散路径必须被记录和审计。
+- `REVOKE` 只摘掉被点名的权限项，不会连带收回通过该权限再转授出去的部分（除非显式使用 `CASCADE`），因此回收时要沿着链路逐级处理。
+- 把权限授予 `PUBLIC` 等于授予所有未来用户，是最容易被忽略的权限放大方式；常规做法是只给角色授权，再把角色授予具体用户。
+
 ### 4.5 权限验证
 
 ```sql
@@ -313,6 +437,53 @@ WHERE  table_name = 't_employee';
 | 典型使用者 | DBA、建模人员 | 业务开发、业务程序 | DBA、安全管理员 |
 
 一个完整的业务生命周期往往三类语句都要用到：先用 DDL 建表建索引，再用 DCL 给应用账号开通最小权限，最后由应用通过 DML 读写数据。理解它们的分工，有助于判断一条语句「什么时候能撤销」「会不会锁表」「需要什么权限」。
+
+```text
+一条语句的"执行影响面"排序（从轻到重）
+
+  语句                         影响面                能否撤销
+  ────────────────────────────────────────────────────────────
+  SELECT ... WHERE id = 1      一行（读）            无需撤销
+  UPDATE ... WHERE id = 1      一行                  ROLLBACK
+  UPDATE ... WHERE dept = 10   若干行                ROLLBACK
+  UPDATE 漏写 WHERE            整表所有行            ROLLBACK（别依赖）
+  DELETE FROM 整表             整表数据，结构保留    ROLLBACK，但很慢
+  TRUNCATE TABLE               整表数据，结构保留    多数库不可回滚
+  ALTER TABLE ADD COLUMN       表结构 + 可能重写表  多数库不可回滚
+  DROP TABLE                   表结构 + 全部数据    多数库不可回滚
+  GRANT / REVOKE               权限体系              多数库不可回滚
+  ────────────────────────────────────────────────────────────
+  锁的范围：行锁 → 表数据锁 → 元数据锁（MDL）→ 库级
+  常见误解："DELETE 一行只是行锁" —— DDL 排的是 MDL，
+          一条 ALTER 就能把整表的所有读写全部堵住。
+```
+
+图解说明：
+
+- 影响面排序可以作为「审批级别」的依据：读与单行写归业务开发，整表变更与结构变更归 DBA，权限变更归安全管理员。
+- 关键分水岭在 `TRUNCATE` 与 `ALTER`/`DROP`：它们不仅影响面大，而且在多数数据库里脱离了事务的保护。
+- 锁的层次同样要留意：DML 的行锁只阻塞同行，而 DDL 需要的元数据锁会让整表的读写排队，这就是「大表 ALTER 期间业务全线卡死」的成因。
+
+```mermaid
+flowchart LR
+    A[业务需求] --> B[DDL 建表 / 建索引]
+    B --> C[DCL 给应用账号最小权限]
+    C --> D[应用通过 DML 读写数据]
+    D --> E{需要加字段?}
+    E -->|是| F[DDL ALTER<br/>需 DBA + 变更窗口]
+    F --> C
+    E -->|否| G[TCL COMMIT / ROLLBACK]
+    G --> D
+    D --> H{要下线?}
+    H -->|是| I[DCL REVOKE 回收权限]
+    I --> J[DDL DROP 归档清理]
+```
+
+图解说明：
+
+- 这条链路对应真实的系统生命周期：结构先行、权限其次、数据最后；下线时顺序相反——先断权限再删结构，避免遗留账号还能访问已无人维护的对象。
+- 每一环的「执行者」不同：DDL 与 DCL 在 DBA/安全侧，DML 与 TCL 在应用侧，职责边界由权限配置（而不是约定）来保证。
+- 权限回收是最容易漏掉的一步：对象删了但授权还在，会在下次重建同名对象时被自动继承，形成隐蔽的权限残留。
 
 ## 六、常见问题与注意事项
 

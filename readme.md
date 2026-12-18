@@ -7,6 +7,7 @@
 
 ![notes](https://img.shields.io/badge/notes-330%20篇-blue)
 ![topics](https://img.shields.io/badge/topics-62%20个主题-green)
+![diagrams](https://img.shields.io/badge/图示-1284%20张-mermaid-blueviolet)
 ![status](https://img.shields.io/badge/status-持续更新-orange)
 
 ---
@@ -584,14 +585,18 @@
 
 ## 📊 主题统计
 
-| 一级目录 | 主题数 | 篇数 |
-|---|---|---|
-| `tech/tech-skills` | 44 | 263 |
-| `tech/tech-knowledge` | 9 | 39 |
-| `tech/tech-roadmap` | 6 | 25 |
-| `life/` | 3 | 3 |
-| **合计** | **62** | **330** |
+| 一级目录 | 主题数 | 篇数 | 图示数 |
+|---|---|---|---|
+| `tech/tech-skills` | 44 | 263 | 1013 |
+| `tech/tech-knowledge` | 9 | 39 | 135 |
+| `tech/tech-roadmap` | 6 | 25 | 126 |
+| `life/` | 3 | 3 | 10 |
+| **合计** | **62** | **330** | **1284** |
 
 ---
 
 > 📝 笔记源自 OneNote 全文索引导出，已全部整理为 Markdown。每篇保留原始 frontmatter，末尾带「相关笔记」交叉链接，从任意一篇出发都能逛到邻居。
+
+> 🖼️ 全部 330 篇笔记已配图示：流程/时序/状态/类图用 Mermaid，结构、布局、报文格式用 ASCII 示意图。
+> 每张图后紧跟一段「图解说明」，用文字把画面里画了什么、关键点在哪讲清楚——图是给人看懂的，说明是给眼睛忘了时复习的。
+> 规范样板见 [TCP / UDP](tech/tech-knowledge/computer-networks/tcp-vs-udp.md)。

@@ -9,6 +9,8 @@ source: OneNote 本地全文索引导出
 
 timescaledb时区压缩
 
+> **一句话**：时序历史表的维护就是一条「写入 → 压缩 → 保留期删除」的生命周期管道：压缩靠 `segment by`/`order by` 把旧 chunk 列式化省空间，`drop_chunks` 按 chunk 整块删除过期数据（快且不膨胀），而**所有时间边界都受会话时区影响，动手前必须统一时区并用 `timescaledb_information.chunks` 预演删除范围**。
+
 ## 一、背景
 
 TimescaleDB 是基于 PostgreSQL 的开源时序数据库扩展（extension），在监控指标、物联网采集、告警日志、业务评分历史等「持续追加、按时间查询、旧数据定期淘汰」的场景里使用广泛。本笔记对应的业务背景是一套监控系统：`mon_indexdata_his` 存监控指标历史数据，`mon_warn_log_his` 存告警日志历史，`d_state_model_*` 系列表存状态模型的结构评分、目标评分等历史快照。这些表共同的特点是数据量随时间线性增长——如果只写不删，磁盘会持续膨胀，索引越来越深，查询计划越来越差，备份时间也越来越长。
@@ -27,6 +29,41 @@ TimescaleDB 是基于 PostgreSQL 的开源时序数据库扩展（extension）�
 - **hypertable（超表）**：TimescaleDB 的逻辑大表。用 `SELECT create_hypertable('表名', '时间列')` 把普通表转换成 hypertable，之后写入的数据会被扩展按时间列自动路由到不同的物理分片。hypertable 可以再叠加一个空间分区列（如设备 ID），实现时间 × 空间的二维切分。
 - **chunk（块）**：hypertable 的物理分片，每个 chunk 覆盖一段时间窗口（默认 7 天，可用 `chunk_time_interval` 调整，以具体版本为准）。chunk 在物理上就是继承分区（声明式分区出现前的传统继承子表），每个 chunk 有自己的索引，存放在独立的 schema（通常形如 `_timescaledb_internal._hyper_1_2_chunk`）。
 - **为什么要按 chunk 管理**：时序数据的典型查询都带时间范围条件，chunk 裁剪（chunk exclusion）可以让查询只扫命中的少数 chunk；同理，删除过期数据时，直接删掉整个 chunk 即可，完全不需要碰其他数据。
+
+#### hypertable 与 chunk 的物理形态
+
+```text
+逻辑视图（应用看到的一张大表）
+   mon_indexdata_his
+   ┌──────────┬───────────┬──────────────────┬───────┐
+   │ id       │ index_id  │ collect_time     │ value │
+   ├──────────┼───────────┼──────────────────┼───────┤
+   │ ...      │ ...       │ ...              │ ...   │
+   └──────────┴───────────┴──────────────────┴───────┘
+                   │  按 collect_time 自动路由
+                   ▼
+物理视图（按时间切分的独立子表）
+   _timescaledb_internal/
+   ├── _hyper_1_1_chunk   [03-01, 03-02)   ← 各自有独立索引
+   ├── _hyper_1_2_chunk   [03-02, 03-03)
+   ├── _hyper_1_3_chunk   [03-03, 03-04)
+   ├── _hyper_1_4_chunk   [03-04, 03-05)
+   └── _hyper_1_5_chunk   [03-05, 03-06)   ← 最新写入的 chunk
+
+查询带时间条件时：
+   WHERE collect_time >= '03-04'
+   → 计划器裁掉 _hyper_1_1~_hyper_1_3，只扫 1_4 与 1_5
+   → chunk exclusion：扫描量与命中 chunk 数成正比，与总数据量无关
+
+删除过期数据时：
+   DROP TABLE _hyper_1_1_chunk  ← 整块删，不产生死元组、不需要 VACUUM
+```
+
+图解说明：
+
+- hypertable 只是「逻辑外壳」，真实数据在 `_timescaledb_internal` 下的若干 chunk 子表里，每个 chunk 有自己的索引与统计信息。
+- chunk 的时间范围是创建时按固定间隔切分的，**与「几号」不一定对齐**——所以「保留 5 天」删掉的边界要看 `timescaledb_information.chunks` 的实际 `range_end`，不能按日历推算。
+- 保留策略之所以快，是因为它等价于对每个过期 chunk 执行 `DROP TABLE`：不产生死元组、空间立即归还操作系统、耗时与数据行数无关。
 
 ### 2.2 压缩机制
 

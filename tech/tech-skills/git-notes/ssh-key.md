@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # ssh key
 
+> **一句话**：SSH 靠一对密钥完成认证——私钥永远留在本机，公钥交给服务器；配一次，之后免密。
+
 ## 一、背景与问题
 
 用 Git 操作远程仓库（GitHub、GitLab、Gitee、自建 Gitblit 等）时，有两种传输协议：
@@ -32,6 +34,30 @@ SSH 认证用的是**非对称加密（asymmetric cryptography）**：
 
 配对关系是数学上的：私钥能签名的内容，公钥可以验证；由公钥反推私钥在计算上不可行。
 
+```text
+        ┌──────────────────────┐              ┌──────────────────────┐
+        │   本机 ~/.ssh        │              │  服务器 / 托管平台    │
+        │                      │              │                      │
+        │  id_ed25519  (私钥)  │              │  SSH Keys 列表        │
+        │  权限必须 600         │              │  存的是公钥内容        │
+        │  绝不外泄             │              │  可以随时增删          │
+        │        │             │              │        ▲             │
+        │        │ 签名         │              │        │ 验证        │
+        │        ▼             │              │        │             │
+        │  "证明我持有私钥" ────┼──────────────┼────────┘             │
+        │                      │              │                      │
+        │  id_ed25519.pub(公钥)│ ────复制────▶│  一次配置，长期有效    │
+        └──────────────────────┘              └──────────────────────┘
+
+   公钥 → 私钥：计算上不可行        私钥 → 公钥：可以推导（所以公钥敢公开）
+```
+
+图解说明：
+
+- 一对密钥的分工是**单向**的：私钥负责「签名/解密」，公钥负责「验证/加密」，服务器只保存公钥。
+- 正因为服务器只有公钥，**服务器被拖库也拿不到你的私钥**；反过来你的私钥泄露就等于身份被冒用。
+- 「撤销访问权」的唯一手段是**在服务器侧删除公钥记录**，删本地私钥文件没有任何作用。
+
 ### 2.2 认证过程（简化）
 
 1. 客户端连上服务器（`git@github.com:22`），双方协商协议版本与加密算法。
@@ -41,6 +67,29 @@ SSH 认证用的是**非对称加密（asymmetric cryptography）**：
 5. 验证通过，连接建立，之后 Git 的数据流走这条加密通道。
 
 所以「复制到 GitHub 的必须是 `id_rsa.pub` 的内容」，私钥必须留在本机。
+
+```mermaid
+sequenceDiagram
+    participant C as 客户端（本机）
+    participant S as 服务器（github.com:22）
+    C->>S: 1. 建立 TCP 连接，协商协议版本与算法
+    S-->>C: 2. 发送主机公钥指纹（首次询问是否信任）
+    Note over C: 首次需 yes，写入 ~/.ssh/known_hosts
+    C->>S: 3. 提出用某把公钥认证（Offering public key）
+    Note over S: 查账号下 SSH Keys 列表<br/>确认这把公钥存在
+    S-->>C: 4. 下发 challenge（随机数据）
+    Note over C: 用私钥签名 challenge
+    C->>S: 5. 返回签名
+    Note over S: 用公钥验证签名
+    S-->>C: 6. 认证通过，建立加密通道
+    C->>S: 7. 后续 git 数据流走这条通道
+```
+
+图解说明：
+
+- 私钥**从不离开本机**，网络上传输的只有签名结果——这也是它比「每次输密码」更安全的原因。
+- 第 2 步是 `known_hosts` 的来源：主机指纹第一次要人工确认，之后若对不上会直接拒绝连接。
+- `ssh -vT` 打印的日志正好对应上面每一步；看到 `Offering public key` 说明客户端拿出了密钥，看不到就是密钥没加载。
 
 ### 2.3 `known_hosts` 是什么
 
@@ -66,6 +115,26 @@ Host key verification failed.
 ```bash
 ssh-keygen -R github.com
 ```
+
+```mermaid
+stateDiagram-v2
+    [*] --> 首次连接: ssh -T git@github.com
+    首次连接 --> 待确认: 打印主机指纹，问 yes/no
+    待确认 --> 已信任: 输入 yes，写入 known_hosts
+    待确认 --> 拒绝: 输入 no
+    拒绝 --> [*]
+    已信任 --> 正常通信: 指纹比对一致
+    已信任 --> 告警: 指纹变了（重装 / IP 变更 / 中间人）
+    告警 --> 拒绝连接: Host key verification failed
+    拒绝连接 --> 待确认: ssh-keygen -R github.com 精准清理
+    正常通信 --> [*]
+```
+
+图解说明：
+
+- `known_hosts` 是「我信任过哪些主机指纹」的本地清单，它保护的是**服务器身份**，与你的密钥认证是两件事。
+- 指纹对不上时 SSH 直接拒绝，是因为它无法区分「服务器重装」和「中间人劫持」——这是设计上的保守。
+- 清理时用 `ssh-keygen -R <host>` 只删一条并自动留 `.old` 备份；整份删除会连带丢掉其他所有主机的信任记录。
 
 ### 2.4 常见密钥算法
 
@@ -286,6 +355,34 @@ Host github-work
 
 之后克隆时用别名：`git clone git@github-work:company/repo.git`。`IdentitiesOnly yes` 的作用是只使用指定的密钥，避免 agent 里密钥太多导致服务器逐个拒绝、超过尝试次数上限（`Too many authentication failures`）。
 
+```text
+  ~/.ssh/config                          实际去向
+ ┌──────────────────────────────────┐
+ │ Host github.com                  │      个人账号 alice
+ │   HostName github.com            │ ───▶ github.com
+ │   User git                      │      用 id_ed25519
+ │   IdentityFile ~/.ssh/id_ed25519│
+ │   IdentitiesOnly yes            │
+ ├──────────────────────────────────┤
+ │ Host github-work                │      公司账号 bob-corp
+ │   HostName github.com           │ ───▶ github.com（同一台机器）
+ │   User git                      │      用 work_ed25519
+ │   IdentityFile ~/.ssh/work_...  │
+ │   IdentitiesOnly yes            │
+ └──────────────────────────────────┘
+
+ git clone git@github.com:alice/notes.git      → 走第一段（个人）
+ git clone git@github-work:company/repo.git    → 走第二段（公司）
+        ▲
+        └─ 别名写在 @ 后面，SSH 用它匹配 Host 段，再按 HostName 连真实主机
+```
+
+图解说明：
+
+- **别名只是标签**，真正连哪台机器由 `HostName` 决定；两个账号可以指向同一个 `github.com`，靠别名区分身份。
+- 没有 `IdentitiesOnly yes` 时，ssh-agent 会把**所有**密钥依次递出去，服务器尝试次数超限就报 `Too many authentication failures`。
+- 因此「多账号」的标准解法不是配多个环境变量，而是**一个 config 文件 + 每个 Host 一把独立密钥**。
+
 **把本地端口/密钥透传到远端**（跳板机、远程开发场景）：
 
 ```bash
@@ -412,6 +509,28 @@ Hi bob-corp! You've successfully authenticated, but GitHub does not provide shel
    - 私钥路径对不对（`ssh -vT` 看 `Offering public key` 那行）；
    - agent 是否持有密钥（`ssh-add -l`）；
    - 平台是否拒绝了该算法（如 SHA-1 的 RSA），换 ed25519。
+
+```mermaid
+flowchart TD
+    A[Permission denied publickey] --> B[git remote -v<br/>确认用的是 SSH 而非 HTTPS]
+    B -->|是 HTTPS| C[改用 SSH URL<br/>git remote set-url]
+    B -->|是 SSH| D[ssh -vT git@github.com<br/>看握手细节]
+    D --> E{日志里有 Offering public key 吗?}
+    E -->|没有| F{agent 里有密钥吗?<br/>ssh-add -l}
+    F -->|空| G[ssh-add ~/.ssh/id_ed25519<br/>或启动 agent]
+    F -->|有| H[检查 ~/.ssh/config 的 IdentityFile<br/>与私钥权限 600]
+    E -->|有| I{贴到平台的是 .pub 公钥吗?}
+    I -->|贴成私钥了| J[重新复制 id_ed25519.pub 全文]
+    I -->|是公钥| K{平台接受该算法吗?}
+    K -->|RSA + SHA-1 被拒| L[改用 ed25519 重新生成]
+    K -->|算法没问题| M[确认公钥加到了正确的账号<br/>而不是别人的账号/仓库]
+```
+
+图解说明：
+
+- 排查顺序是**从近到远**：先确认协议类型，再看本机有没有拿出密钥，最后才怀疑服务器侧配置。
+- `ssh -vT` 是分界线：日志里有 `Offering public key` 说明本机没问题，问题在服务器；没有就是本机密钥没加载。
+- 最隐蔽的两个坑是**贴错文件（把私钥当公钥贴上去）**和**加错账号**，它们的表现与「公钥没加」完全一样。
 2. **`Could not open a connection to your authentication agent`**——agent 未启动，`eval "$(ssh-agent -s)"` 后再 `ssh-add`。
 3. **`Too many authentication failures`**——agent 里密钥太多被服务器踢掉，用 `IdentitiesOnly yes` 或 `ssh-add -D` 清空 agent。
 4. **`Host key verification failed`**——服务器指纹变了；确认不是中间人后 `ssh-keygen -R <host>`，不要无脑删整个 `known_hosts`。
@@ -435,6 +554,34 @@ Hi bob-corp! You've successfully authenticated, but GitHub does not provide shel
 | 防火墙穿透 | 好（走 443 端口） | 可能被封（默认 22 端口） |
 | 撤销方式 | 撤销 token | 删除服务器上的公钥记录 |
 | 适用场景 | 只读克隆、临时使用、端口受限环境 | 长期开发、频繁 push |
+
+```text
+                你的场景是什么？
+                        │
+        ┌───────────────┴────────────────┐
+        │                                │
+   临时/只读克隆                    长期开发、天天 push
+   或端口 22 被封                   且能改服务端配置
+        │                                │
+        ▼                                ▼
+   ┌─────────┐                      ┌─────────┐
+   │  HTTPS  │                      │   SSH   │
+   │ 走 443  │                      │ 走 22   │
+   └────┬────┘                      └────┬────┘
+        │                                │
+   每次要令牌                       配一次公钥，之后免密
+   （可 credential.helper 缓存）    （私钥留本机，权限 600）
+        │                                │
+   撤销 = 删 token                  撤销 = 删服务器上的公钥
+
+   特例：22 被封但仍想用 SSH → HostName ssh.github.com + Port 443
+```
+
+图解说明：
+
+- 判断标准只有两条：**是否长期高频**、**网络是否允许 22 端口**。
+- HTTPS 的弱点是凭据管理（明文 `store`、token 权限过大），SSH 的弱点是初次配置成本与端口受限。
+- 「22 被封」不一定要退回 HTTPS，很多平台提供 443 端口的 SSH 入口，改 `~/.ssh/config` 即可（是否支持以各平台文档为准）。
 
 如果公司网络封了 22 端口，GitHub 提供了 443 端口的 SSH 入口（`ssh.github.com:443`），可以在 `~/.ssh/config` 里这样写：
 
@@ -538,6 +685,42 @@ GitHub / GitLab 都支持给**单个仓库**配置 Deploy Key（部署密钥）�
 - `known_hosts` 记录主机指纹，变更时会拒绝连接；用 `ssh-keygen -R <host>` 精准清理，不要整体删除。
 - 排错三件套：`ssh -vT`（看握手细节）、`ssh-add -l`（看 agent）、`~/.ssh/config`（多密钥与别名）。
 - 各类平台支持的算法、菜单位置会随版本变化，**遇到与本文不一致时以具体平台和版本为准**。
+
+```mermaid
+mindmap
+  root((SSH Key<br/>知识地图))
+    密钥
+      私钥 600 绝不外泄
+      公钥交服务器
+      现代首选 ed25519
+      旧 RSA 可能被拒
+    配置
+      ssh-keygen 生成
+      贴公钥到账号级 SSH Keys
+      known_hosts 记主机指纹
+      config 管多账号
+    验证
+      ssh -T git@github.com
+      首次确认指纹输入 yes
+      看到 Hi xxx 即成功
+      不提供 shell 是正常的
+    排错
+      ssh -vT 看握手
+      ssh-add -l 看 agent
+      ssh-keygen -R 清主机
+      权限过宽会被拒
+    安全
+      私钥泄露先删服务器公钥
+      吊销公钥是唯一撤销手段
+      不共用同一把密钥
+      agent 转发只在信任机器开
+```
+
+图解说明：
+
+- 五个分支按使用顺序排列：**生成 → 配置 → 验证 → 排错 → 安全**，排错与安全是最后才会用到的。
+- 排错三件套（`-vT` / `ssh-add -l` / `~/.ssh/config`）覆盖了绝大多数失败场景。
+- 安全分支里最反直觉的一条：**撤销访问权靠删服务器上的公钥**，删本地私钥文件毫无作用。
 
 ## 相关笔记
 

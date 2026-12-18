@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Linux下RabbitMQ安装部署
 
+> **一句话**：RabbitMQ 跑在 Erlang 虚拟机上，所以安装顺序永远是**先 Erlang 后 RabbitMQ**，再开插件、建用户、放行端口——四步做完就能用。
+
 ## 一、背景与概述
 
 RabbitMQ 是一个基于 AMQP（Advanced Message Queuing Protocol，高级消息队列协议）0-9-1 标准实现的开源消息中间件，由 Erlang 语言编写，社区活跃，是 Java 后端最常见的消息队列之一。典型应用场景包括：系统解耦（订单系统发消息、库存系统消费）、异步处理（注册后异步发短信、发邮件）、流量削峰（秒杀请求先进队列再匀速消费）、延迟消息（通过死信队列或插件实现）。
@@ -39,6 +41,50 @@ RabbitMQ 的消息流转核心组件：
 4. **headers**：按消息头属性匹配，较少使用。
 
 消息流转示意：生产者把消息发到 Exchange 并携带 routing key；Exchange 根据自身类型与 Binding 规则把消息投递到一个或多个 Queue；Consumer 订阅 Queue 拿到消息并回执 ack。消息没有匹配到任何队列时默认丢弃（或按 `mandatory` 标志退回生产者），这是初学者"消息发了但队列里没有"的常见原因。
+
+```mermaid
+flowchart LR
+    P[Producer<br/>生产者] -->|routing key| E{Exchange<br/>交换机}
+    E -->|direct 精确匹配| Q1[Queue 订单]
+    E -->|topic 通配符| Q2[Queue 邮件]
+    E -->|fanout 广播| Q3[Queue 短信]
+    E -.无匹配.-> X[丢弃 / mandatory 退回]
+    Q1 --> C1[Consumer]
+    Q2 --> C2[Consumer]
+    Q3 --> C3[Consumer]
+    C1 -->|basicAck| Q1
+```
+
+图解说明：
+
+- 生产者**从不直接往队列发消息**，只能发到 Exchange，路由由 Exchange 类型 + Binding 决定，这是 AMQP 最容易误解的一点。
+- 一条消息可以被投递到多个队列（fanout/topic 场景），实现"一次发布、多方消费"。
+- 消费者处理完必须回执 ack；不 ack 的消息会一直停在 Unacked 状态，连接断开才重新入队。
+
+```mermaid
+sequenceDiagram
+    participant P as 生产者
+    participant E as Exchange
+    participant Q as Queue
+    participant C as 消费者
+    P->>E: basic.publish(routingKey)
+    E->>E: 按类型 + Binding 匹配
+    E->>Q: 投递到匹配的队列
+    Q-->>P: (可选) publisher confirm
+    C->>Q: basic.consume 拉取消息
+    Q-->>C: 推送消息 deliveryTag
+    C->>C: 执行业务逻辑
+    C->>Q: basicAck(deliveryTag)
+    Note over Q: 消息出队删除
+    C--xQ: 处理失败 → basicNack
+    Note over Q: 重新入队 或 转死信 DLX
+```
+
+图解说明：
+
+- 消息的「落地」和「确认」是两个独立环节：`confirm` 保证 Broker 收到并落盘，`ack` 保证消费者处理完了。
+- 可靠性四件套各管一段：持久化管重启、confirm 管生产端、ack 管消费端、DLX 管异常兜底，缺一段就有一段会丢。
+- 排查"消息不见了"，按这条时序从前往后看：没进队列看路由，进队列没消费看消费者，没 ack 看业务异常。
 
 ### 2.2 可靠性机制速览
 
@@ -77,6 +123,36 @@ firewall-cmd --reload
 默认账号 `guest/guest` 出于安全考虑**只允许本机（localhost）访问**管理界面与 AMQP，远程使用必须新建用户并授权，这也是原文"配置好用户之后重启"流程的由来。远程限制由 `loopback_users` 配置控制，默认只含 guest。
 
 ## 三、安装步骤详解
+
+```mermaid
+flowchart TD
+    A[开始] --> B[yum 安装编译依赖<br/>gcc make ncurses-devel openssl-devel]
+    B --> C[wget otp_src 源码包]
+    C --> D[解压并 mv 到 /usr/local]
+    D --> E[mkdir ../erlang<br/>./configure --prefix=/usr/local/erlang]
+    E --> F{openssl 提示?}
+    F -->|缺失| G[补装 openssl-devel<br/>否则 TLS 不可用]
+    F -->|正常| H[make install]
+    G --> H
+    H --> I[写 PATH 到 /etc/profile<br/>source 生效]
+    I --> J[erl 验证<br/>halt. 退出]
+    J --> K[wget rabbitmq generic-unix tar.xz]
+    K --> L[xz -d 再 tar -xvf 两级解压]
+    L --> M[mv 到 /usr/local/rabbitmq]
+    M --> N[写 PATH + mkdir /etc/rabbitmq]
+    N --> O[rabbitmq-server -detached 启动]
+    O --> P[rabbitmq-plugins enable rabbitmq_management]
+    P --> Q[add_user + set_permissions + set_user_tags]
+    Q --> R[访问 15672 远程登录成功]
+```
+
+图解说明：
+
+- 两条链是**串行**的：Erlang 那条链的终点（`erl` 能进 Eshell）就是 RabbitMQ 那条链的起点，先跑通 Erlang 再动 RabbitMQ。
+- RabbitMQ 走的是免安装的 generic-unix 包，不需要编译，只需解压 + 配 PATH + 建配置目录。
+- `configure` 阶段的告警要区别对待：wxWidgets/ODBC 缺失可以忽略，**openssl 缺失必须补**，否则以后配 TLS 时会踩坑。
+
+
 
 ### 3.1 安装 Erlang
 
@@ -153,6 +229,36 @@ Eshell V10.4  (abort with ^G)
 ```
 
 在里面输入 `halt().` 退出来（**那个点号别忘记**，Erlang 语句以句号结尾），退出 Eshell。
+
+```text
+安装完成后的目录结构（两套独立安装树）
+
+/usr/local/
+├── erlang/                      ← Erlang 安装前缀（--prefix 指定）
+│   ├── bin/   erl  erlc  escript  ← PATH 里加的就是这一层
+│   ├── lib/   erlang/  (OTP 库)
+│   └── releases/
+└── rabbitmq/                    ← 由 rabbitmq_server-3.7.15 改名而来
+    ├── sbin/  rabbitmq-server  rabbitmqctl  rabbitmq-plugins
+    ├── plugins/   官方插件目录（management 等）
+    ├── etc/      包内自带的配置样例
+    └── escript/
+
+/etc/rabbitmq/                  ← 需要手动 mkdir，RabbitMQ 只认这里
+├── rabbitmq.conf                主配置，key = value 语法
+└── enabled_plugins              插件清单，由 rabbitmq-plugins 维护
+
+启动用户主目录（默认，generic-unix 包）
+└── rabbitmq/
+    ├── mnesia/                  消息与元数据实际存储
+    └── log/                     日志，排障第一站
+```
+
+图解说明：
+
+- Erlang 与 RabbitMQ 是**两棵完全独立的安装树**，RabbitMQ 启动时靠 PATH 里的 `erl` 找到 Erlang，找不到就起不来。
+- `/etc/rabbitmq` 是 generic-unix 包**不会自动创建**的目录，忘记 `mkdir` 时配置无处可放（会走内置默认值）。
+- 数据与日志默认落在启动用户的家目录下（如 `/root/rabbitmq/`），用 root 装、用别的用户启动就会找不到——这也是"rabbitmqctl 连不上节点"的常见诱因。
 
 ### 3.2 安装 RabbitMQ
 
@@ -254,6 +360,25 @@ rabbitmq-plugins enable rabbitmq_management
 
 ## 四、用户管理
 
+```mermaid
+flowchart LR
+    U[远程浏览器<br/>登录 15672] --> A{账号是否 guest?}
+    A -->|是| B[拒绝<br/>User can only log in via localhost]
+    A -->|否| C{tags 含 administrator?}
+    C -->|否| D[能登录但看不到<br/>大部分管理功能]
+    C -->|是| E{permissions 覆盖<br/>该 vhost?}
+    E -->|否| F[操作被拒<br/>无 configure/write/read]
+    E -->|是| G[管理界面完整可用]
+```
+
+图解说明：
+
+- **tags 与 permissions 是两道独立的门**：tags 决定"能看到哪些功能"，permissions 决定"能操作哪些资源"，两样都要给。
+- guest 被拒是设计行为不是故障——`loopback_users` 默认只放行本机，远程必须自建账号。
+- 生产环境建议：应用账号只给 `management` tag + 限定 vhost 的窄正则，运维账号才给 `administrator`。
+
+
+
 guest 只能本机登录，远程管理必须新建账号。完整流程：
 
 ```bash
@@ -345,6 +470,34 @@ public class Demo {
 
 ## 六、常见问题与注意事项
 
+```mermaid
+flowchart TD
+    A[服务起不来 / 用不了] --> B{rabbitmq-server<br/>启动时报错?}
+    B -->|启动即失败| C{报 Erlang 相关错误?}
+    C -->|是| D[对照版本兼容矩阵<br/>换匹配的 OTP]
+    C -->|否| E{主机名能否解析?}
+    E -->|否| F[补 /etc/hosts 本机名映射]
+    E -->|是| G[看日志目录<br/>磁盘/内存水位]
+    B -->|能启动| H{rabbitmqctl<br/>连不上节点?}
+    H -->|是| I[检查启动用户是否一致<br/>~/.erlang.cookie 是否一致]
+    H -->|否| J{浏览器打不开 15672?}
+    J -->|是| K[插件是否 enable<br/>防火墙是否放行]
+    J -->|否| L{远程登录被拒?}
+    L -->|是| M[guest 本机限制<br/>新建用户 + tag]
+    L -->|否| N{应用连不上?}
+    N -->|是| O[确认用的是 5672<br/>不是 15672]
+    N -->|否| P[看队列 Ready/Unacked<br/>与死信队列]
+```
+
+图解说明：
+
+- 这棵决策树的顺序就是**从进程到协议、从本机到远程**的排查顺序，先确认进程活着再查网络。
+- 「启动即失败」九成是 Erlang 版本或主机名解析问题，这两条在 generic-unix 包场景下最常见。
+- 「rabbitmqctl 连不上」几乎总是 Erlang cookie 或用户身份问题，与网络无关。
+- 最后一步才是业务层：消息"卡住"或"消失"要看管理界面的 Ready/Unacked 计数与死信队列，而不是继续折腾安装。
+
+
+
 1. **忘记装 Erlang 或版本不匹配**：RabbitMQ 启动报 Erlang 相关错误；对照官方 Erlang 版本兼容矩阵安装匹配版本，不要随手装最新版 Erlang 配旧版 RabbitMQ。
 2. **rabbitmqctl 连不上节点**："unable to connect to node 'rabbit@xxx'"——检查服务是否启动（`rabbitmqctl status`），执行用户是否与启动用户一致，Erlang cookie（`~/.erlang.cookie`）是否一致。
 3. **远程登录 15672 提示只能本机登录**：guest 的 loopback 限制，按第四节新建用户并授予 tag。
@@ -365,6 +518,32 @@ public class Demo {
 - **云托管服务**：阿里云 AMQP、AWS Amazon MQ 等，免运维。
 
 无论哪种方式，装好后的用户管理、插件启用、端口规划与本篇第三节之后的内容完全一致，`rabbitmqctl` 系列命令也通用。
+
+```mermaid
+flowchart LR
+    subgraph 手动安装
+        M1[源码编译 Erlang] --> M2[generic-unix 解压] --> M3[手写 /etc/rabbitmq]
+    end
+    subgraph 包管理器
+        Y1[yum/apt install] --> Y2[自动拉依赖与 Erlang] --> Y3[systemd 托管服务]
+    end
+    subgraph Docker
+        D1[docker run rabbitmq:3-management] --> D2[一条命令含管理插件]
+    end
+    subgraph 云托管
+        C1[阿里云 AMQP / AWS MQ] --> C2[免运维，按量计费]
+    end
+    M3 --> R[共同部分<br/>rabbitmqctl 用户/插件/端口]
+    Y3 --> R
+    D2 --> R
+    C2 --> R
+```
+
+图解说明：
+
+- 四条路线的差别只在「怎么把二进制装上去」，装完之后的运维命令、端口规划、用户体系完全一致。
+- 手动编译的价值是理解版本耦合与目录结构，代价是升级麻烦；包管理器/Docker 才是日常推荐。
+- 选 Docker 时注意数据目录要挂出来，否则容器重建就丢消息（Mnesia 在容器内）。
 
 ## 八、小结
 

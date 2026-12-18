@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Python<Linux 环境配置>
 
+> **一句话**：Linux 上配置 Python 其实是同时回答四个问题——**装哪个版本、装到哪、怎么调用（PATH）、包装到哪（site-packages）**；原则只有一条：系统自带的够用就别动，要新版本就往 `/usr/local` 放并用带版本号的名字调用，项目依赖一律用 venv 隔离。
+
 ## 一、背景与适用场景
 
 在 Linux 上「配置 Python 环境」这件事，看起来只是装个解释器，实际牵涉到四个彼此独立又相互影响的层面：
@@ -46,6 +48,30 @@ https://www.python.org/downloads/
 
 选择的判断标准很简单：**如果系统自带版本够用，就别动它**；需要新版本时，优先看发行版仓库有没有；仓库没有再考虑版本管理工具；只有在需要非常具体的版本或定制编译选项时才走源码编译。
 
+```mermaid
+flowchart TD
+    A[需要 Python 环境] --> B{系统自带版本够用?}
+    B -->|够用| C[什么都不做<br/>零风险]
+    B -->|不够| D{发行版仓库有新版本?}
+    D -->|有| E[yum/apt install python3.x<br/>可回滚、依赖自动解决]
+    D -->|没有| F{需要多版本共存?}
+    F -->|是| G[pyenv / conda<br/>不改系统文件]
+    F -->|否| H{项目已容器化?}
+    H -->|是| I[用官方镜像 python:x.y-slim<br/>环境完全可复现]
+    H -->|否| J[源码编译到 /usr/local<br/>步骤长、需装齐 -devel]
+    E --> K[用带版本号名字调用<br/>不要覆盖 /usr/bin/python]
+    G --> K
+    J --> K
+    I --> K
+    K --> L[项目依赖用 venv 隔离]
+```
+
+图解说明：
+
+- 这棵树的每一层都在问「**能不能用更省事、影响面更小的办法**」，只有前面全走不通才落到源码编译。
+- 无论走哪条路，终点都收敛到同两条纪律：**用带版本号的名字调用**、**项目依赖用 venv 隔离**。这两条能挡掉绝大多数环境问题。
+- 容器化是「环境配置」最干净的答案——宿主机一行都不用改，版本与扩展全部固化在镜像里。
+
 ### 2.2 解释器版本号与命名
 
 Linux 上常见的可执行文件名有：
@@ -65,6 +91,32 @@ which -a python python3      # 列出 PATH 中所有同名可执行文件
 ```
 
 `which -a` 特别有用：当 `python3` 指向了你不预期的那个时，往往是 `PATH` 里有多个候选。
+
+一台装了系统 Python 与自编译 Python 的机器上，名字与真实文件的关系大致如下：
+
+```text
+/usr/bin/                      /usr/local/bin/            /usr/local/python3/bin/
+├── python2.7  ← 真实文件       ├── python3.11 ─────────► ├── python3.11 ← 真实文件
+├── python2   ──► python2.7     └── python    ──► /usr/bin/python3
+├── python3   ──► python3.6
+└── python3.6 ← 真实文件
+
+命令行敲 python3 时发生什么：
+  shell 按 PATH 从左到右找：/usr/local/sbin → /usr/local/bin → /usr/sbin → /usr/bin
+                                     │
+                                     ├─ /usr/local/bin/python3 存在？取决于是否建过链接
+                                     └─ /usr/bin/python3 存在 → 命中它
+
+which -a python3 会把所有候选都列出来：
+  /usr/local/bin/python3      ← 排在前面的优先命中
+  /usr/bin/python3
+```
+
+图解说明：
+
+- 「名字」和「文件」不是一回事：同一个 `python3` 在不同机器上可能指向完全不同的版本，这正是脚本里必须写死带版本号名字的原因。
+- `PATH` 的查找是**从左到右、命中即停**，所以 `/usr/local/bin` 里的同名文件会盖住 `/usr/bin` 的——这既是「不覆盖系统也能优先用新版本」的原理，也是「莫名其妙跑错版本」的根因。
+- `which -a` 是唯一能把所有候选列全的命令；普通的 `which` 只告诉你最终命中的那一个。
 
 ### 2.3 `pip` 与 `site-packages`
 
@@ -86,6 +138,36 @@ python3 -c "import requests; print(requests.__file__)"
 ### 2.4 虚拟环境（venv）
 
 虚拟环境是 Python 项目依赖隔离的标准方案。它的原理是：创建一个目录，里面放一份指向（或复制自）指定解释器的可执行文件，以及一个独立的 `site-packages`；激活该环境后，`python` 与 `pip` 都指向这份副本，装包只影响这个目录。
+
+```text
+myapp/
+├── .venv/
+│   ├── bin/
+│   │   ├── python   ──► /usr/local/python3/bin/python3.11   （指向真实解释器）
+│   │   ├── python3  ──► python
+│   │   ├── pip      ──► 独立的 pip，装包只写本目录
+│   │   └── activate     ← source 它才会改 PATH
+│   ├── lib/python3.11/site-packages/   ← 本项目专属的包目录
+│   └── pyvenv.cfg        ← 记录 home = 基础解释器路径
+├── requirements.txt
+└── app.py
+
+未激活：  PATH = /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:...
+          which python → /usr/bin/python（系统版）
+
+激活后：  PATH = /opt/projects/myapp/.venv/bin : /usr/local/sbin:...
+                  ▲ activate 把 .venv/bin 插到最前面
+          which python → /opt/projects/myapp/.venv/bin/python
+          pip install  → 写进 .venv/lib/python3.11/site-packages
+
+deactivate：把 PATH 还原，提示符去掉 (.venv)
+```
+
+图解说明：
+
+- venv **没有复制解释器本体**，只是建了一个指向真实解释器的链接，再配一份独立的 `site-packages`——所以它很轻量，但也意味着**不能把 `.venv` 目录拷到别的机器用**（`pyvenv.cfg` 里记的是绝对路径）。
+- 隔离的关键不在于「另起一个 python」，而在于 **activate 把 `.venv/bin` 插到 PATH 最前面**，让 `python`/`pip` 的解析结果整体切换。
+- 也因此可以用「不激活、但显式调用 `.venv/bin/python`」的方式使用环境，CI 脚本里更常见这种写法。
 
 ```bash
 # 创建（Python 3.3+ 内置 venv 模块，无需额外安装）
@@ -131,6 +213,33 @@ echo $PATH
 | `PYTHONHOME` | 覆盖解释器安装前缀，设置不当会导致标准库找不到 |
 | `PIP_INDEX_URL` | 指定 pip 镜像源 |
 | `PIP_REQUIRE_VIRTUALENV` | 禁止在虚拟环境外执行 `pip install`，防止污染系统 |
+
+```mermaid
+flowchart LR
+    subgraph 命令解析
+        P1[$PATH] --> P2[决定敲 python/pip<br/>命中哪个可执行文件]
+    end
+    subgraph 模块解析
+        M1[sys.path 搜索路径] --> M2[当前目录 → 标准库<br/>→ site-packages]
+        M3[$PYTHONPATH] --> M1
+        M4[$PYTHONHOME] --> M5[覆盖解释器安装前缀<br/>设错会找不到标准库]
+    end
+    subgraph 包安装行为
+        I1[$PIP_INDEX_URL] --> I2[换镜像源]
+        I3[$PIP_REQUIRE_VIRTUALENV] --> I4[在环境外装包直接报错<br/>防止污染系统]
+    end
+    P2 --> R[最终效果:<br/>哪个解释器 / 装到哪 / 从哪下载]
+    M2 --> R
+    M5 --> R
+    I2 --> R
+    I4 --> R
+```
+
+图解说明：
+
+- 四个变量分属三层：**PATH 管命令怎么找到**、**PYTHONPATH/PYTHONHOME 管模块从哪加载**、**PIP_* 管包怎么装**。
+- `PYTHONPATH` 与 `PYTHONHOME` 都是「能救急但不该常用」的变量：前者让不同项目的依赖互相污染，后者一旦设错连标准库都找不到。
+- `PIP_REQUIRE_VIRTUALENV` 是团队防污染的好手段——把它写进 shell 配置，任何人想往系统 Python 里装包都会被直接拒绝。
 
 ## 三、详细用法
 
@@ -243,6 +352,31 @@ pip config list          # 查看当前配置
 
 Linux 上 pip 配置文件的查找顺序大致是：命令行参数 → 环境变量 → 用户级 `~/.config/pip/pip.conf`（或 `~/.pip/pip.conf`）→ 全局 `/etc/pip.conf`。**具体优先级与路径以所用 pip 版本为准。**
 
+```mermaid
+flowchart TD
+    A[pip install requests] --> B{命令行带 -i ?}
+    B -->|是| B1[用 -i 指定的源<br/>最高优先级]
+    B -->|否| C{环境变量 PIP_INDEX_URL?}
+    C -->|是| C1[用环境变量指定的源]
+    C -->|否| D{用户级配置文件?}
+    D -->|~/.config/pip/pip.conf<br/>或 ~/.pip/pip.conf| D1[用用户级配置]
+    D -->|不存在| E{全局 /etc/pip.conf?}
+    E -->|是| E1[用全局配置]
+    E -->|否| F[回落 PyPI 官方源]
+    B1 --> G[下载并安装]
+    C1 --> G
+    D1 --> G
+    E1 --> G
+    F --> G
+    G --> H[写入当前解释器的<br/>site-packages]
+```
+
+图解说明：
+
+- 优先级是「**越具体越优先**」：一次命令的参数 > 当前会话的变量 > 当前用户的配置 > 机器全局配置 > 内置默认。
+- 排查「为什么没走我配的镜像」时，按这条链自上而下逐个排除；`pip config list` 能看到最终生效的配置值。
+- 注意最后一格：配置只决定**从哪里下载**，装到哪里由「当前解释器的 site-packages」决定，与镜像源无关。
+
 > 提醒：镜像源只影响下载速度与稳定性，不影响包的内容。使用第三方镜像时应选择可信来源，并尽量启用 HTTPS。
 
 ### 3.5 升级 pip 与常用命令
@@ -283,6 +417,29 @@ python3 -c "import site; print(site.getsitepackages())"
 ```
 
 这六条基本能覆盖「环境是否健康」的判断：版本对不对、pip 挂没挂错解释器、C 扩展全不全、能不能联网装包、模块从哪加载、第三方包装到哪。
+
+```text
+健康检查六问            命令                                  异常说明
+─────────────────────────────────────────────────────────────────────────
+1 版本对不对            python3 -V                             版本与预期不符
+                        which -a python3                       命中了非预期的候选
+2 pip 归属谁            python3 -m pip --version               括号里的 python 版本
+                                                              不是你要的那个
+3 C 扩展全不全          import ssl, zlib, sqlite3              ModuleNotFoundError
+                                                              → 缺对应 -devel
+4 能不能联网装包        pip install --dry-run requests         超时/证书错误
+                                                              → 网络或 _ssl 问题
+5 模块从哪加载          import sys; print(sys.path)            出现意外目录
+                                                              → PYTHONPATH 污染
+6 包装到哪              import site; print(site.getsitepackages())  路径不属于当前环境
+                                                              → 装错解释器
+```
+
+图解说明：
+
+- 这六问按「**从外到内**」排列：先确认跑的是谁，再确认它带了什么，最后确认它去哪找东西。
+- 第 2 问最值得写进部署脚本——它能在「装了却 import 不到」发生之前就把问题暴露出来。
+- 第 5、6 问是排查「环境污染」的关键：`sys.path` 里出现陌生目录通常意味着 `PYTHONPATH` 在作怪，`site-packages` 路径不对则说明 pip 与解释器不匹配。
 
 ## 四、典型示例
 
@@ -373,6 +530,37 @@ CMD ["python", "app.py"]
 - 容器里的 Python 与宿主机完全隔离，**不存在破坏系统 Python 的风险**，这也是「环境配置」最干净的答案。
 
 ## 五、常见问题与注意事项
+
+按症状查根因：
+
+```mermaid
+flowchart TD
+    A[Python 环境异常] --> B{什么症状?}
+    B -->|python 命令不存在| C[新发行版不再提供 python 这个名字]
+    C --> C1[建链接到 /usr/local/bin<br/>不要动 /usr/bin/python]
+    B -->|pip: command not found| D[没装 python3-pip<br/>或脚本目录不在 PATH]
+    D --> D1[改用 python3 -m pip]
+    B -->|ModuleNotFoundError<br/>但明明装了| E[包装进了另一个解释器]
+    E --> E1[对照 python3 -m pip --version<br/>与 sys.executable]
+    B -->|Permission denied| F[往系统 Python 装包需要 root]
+    F --> F1[用 venv<br/>或 --user 装到用户目录]
+    B -->|yum/apt 脚本报错| G[/usr/bin/python 被替换]
+    G --> G1[改 shebang 或还原文件]
+    B -->|import ssl 失败| H[缺 openssl-devel<br/>或 OpenSSL 版本过低]
+    H --> H1[补装后必须重新 configure]
+    B -->|编译后 pip 不可用| I[zlib / ssl 缺失<br/>ensurepip 失败]
+    I --> I1[同 H1]
+    B -->|PATH 里多个 python| J[which -a python3 列出全部]
+    J --> J1[调 PATH 顺序或用显式版本名]
+```
+
+图解说明：
+
+- 「明明装了却 import 不到」是最高频问题，根因几乎总是**装包用的解释器和运行代码的解释器不是同一个**，`python3 -m pip --version` 一条命令就能证伪或证实。
+- 「系统工具报错」几乎总是 `/usr/bin/python` 被动了，原则只有一条：**不覆盖系统 Python**。
+- 编译安装类问题（`import ssl` 失败、pip 不可用）统一归因到 `-devel` 依赖缺失，且**补完必须重新 configure**，只重跑 `make install` 无效。
+
+
 
 1. **`python` 命令不存在，只有 `python3`**。很多新发行版不再提供 `python` 这个名字。可以自己建链接（`ln -s /usr/bin/python3 /usr/local/bin/python`），但**不要动 `/usr/bin/python`**，以免影响系统工具。
 2. **`pip: command not found`**。要么没装 `python3-pip`，要么 pip 的可执行目录不在 `PATH`。优先用 `python3 -m pip` 规避。

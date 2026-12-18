@@ -7,11 +7,38 @@ source: OneNote 本地全文索引导出
 
 # 前言
 
+> **一句话**：先靠 TortoiseGit 的右键菜单把 Git 流程跑通，再回头补命令行原理——图形界面上的每个按钮，背后都对应一条 git 命令。
+
 ## 一、背景：为什么先讲 GUI 再讲命令行
 
 作为一个软件开发人员，不可能不知道 Git。Git 作为一个复杂的版本控制系统，命令之多，即使经常使用，一些命令也记不住，一般只记住几个常用的命令，不是所有使用 Git 命令行都是高效的。本教程不讲 Git 命令，而是先让你用上 git，再去学习 git。本教程应该称作 **TortoiseGit 入门指南**。因为下面要借助一个图形化的软件，TortoiseGit 来操作 git。用 GUI（图形界面，Graphical User Interface）再谈 CLI（命令行，Command Line Interface），我相信这会更容易让人接受。
 
 这一点在团队里尤其明显：新人入项的第一周，让他在命令行里理解 `HEAD`、`index`、`worktree`、`remote-tracking branch` 这些抽象概念，往往不如先让他「右键 → 提交 → 推送」把流程跑通，等遇到冲突、遇到需要精确控制的场景时，再回头补命令行的原理。**GUI 降低了入门门槛，但不意味着可以不学原理**——图形界面上的每个按钮背后都是一个 Git 命令，理解了这层映射，遇到问题才不会被界面上的「高级选项」绕晕。
+
+```text
+        TortoiseGit 右键菜单                   实际执行的 git 命令
+ ┌────────────────────────────┐        ┌──────────────────────────────────┐
+ │ Git 克隆…                   │ ─────▶ │ git clone <url> <dir>            │
+ │ Git 在这里创建版本库         │ ─────▶ │ git init                         │
+ │ Git 提交(C) -> master       │ ─────▶ │ git add … && git commit -m "…"   │
+ │ Git 同步 → 拉取(P)           │ ─────▶ │ git pull（或 fetch + merge）      │
+ │ Git 同步 → 推送(H)           │ ─────▶ │ git push                         │
+ │ 显示日志(Show Log)           │ ─────▶ │ git log --graph --decorate       │
+ │ 比较(Diff)                   │ ─────▶ │ git diff / git diff --cached     │
+ │ 追溯(Blame)                  │ ─────▶ │ git blame <file>                 │
+ │ 合并 / 变基                   │ ─────▶ │ git merge / git rebase           │
+ │ 还原(Revert)                 │ ─────▶ │ git restore / git revert <sha>   │
+ │ 清理(Clean up)               │ ─────▶ │ git clean -fd                    │
+ └────────────────────────────┘        └──────────────────────────────────┘
+                  ▲                                      │
+                  └────────── 底层是同一个 git.exe ────────┘
+```
+
+图解说明：
+
+- TortoiseGit 是个 **Shell 扩展**，它不实现 Git，只是把菜单项翻译成 `git.exe` 命令并把输出画成界面。
+- 这层映射是排错的关键：界面行为奇怪时，打开 Show Log 底部的命令行输出，就能看到它真实执行了什么。
+- 反过来说，GUI 里「高级选项」里的每个勾选（Amend、Force、no-ff）都对应一个危险的命令行参数，**不懂就默认**。
 
 ### 1.1 Git 相比 SVN / TFS 的思维差异
 
@@ -19,6 +46,33 @@ source: OneNote 本地全文索引导出
 - **本地提交**：提交（commit）是先落在本地仓库的，推送（push）才是把本地提交同步到远端。这一步是 SVN/TFS 用户最常踩的坑。
 - **暂存区（index / staging area）**：工作区与提交之间多了一层，可以挑选一部分改动提交。
 - **分支极轻量**：分支只是一个指向提交的指针，创建/切换几乎零成本，所以 Git 的工作流大量依赖分支。
+
+```mermaid
+mindmap
+  root((从 SVN/TFS<br/>迁到 Git))
+    分布式
+      每个克隆都是完整仓库
+      断网也能提交看历史
+      任意克隆都是备份
+    本地提交
+      commit 先落本地
+      push 才同步远端
+      "点了提交别人看不到"是常态
+    暂存区
+      工作区与提交之间多一层
+      可以只挑一部分改动提交
+      add -p 拆小提交
+    轻量分支
+      分支只是一个指针
+      创建切换几乎零成本
+      工作流大量依赖分支
+```
+
+图解说明：
+
+- 这四条思维差异里，**「本地提交」最容易踩坑**：SVN 用户的直觉是「提交即同步」，Git 里提交只到自己机器。
+- 「暂存区」是 Git 独有的第三层，它让「一个文件里的改动拆成两次提交」成为可能。
+- 「轻量分支」是 Git 工作流的根基——因为开分支不要钱，才会有 feature / release / hotfix 那套分支模型。
 
 ## 二、TortoiseGit 简介
 
@@ -45,6 +99,26 @@ Git 安装过程不详述，可参考：https://www.cnblogs.com/wj-1314/p/799381
 **第 2 步：下载安装 TortoiseGit 及中文语言包**（TortoiseGit 及语言包下载，TortoiseGit 安装教程）
 
 安装顺序有讲究：**必须先装 Git for Windows，再装 TortoiseGit**。TortoiseGit 会自动探测 `git.exe` 的路径；装反的话需要在设置里手动指定 Git 的 bin 目录。
+
+```mermaid
+flowchart TD
+    A[下载 Git for Windows] --> B[安装 Git<br/>默认编辑器 / 换行符 / PATH]
+    B --> C[确认 git --version 可用]
+    C --> D[下载 TortoiseGit 安装包]
+    D --> E[安装 TortoiseGit<br/>会自动探测 git.exe 路径]
+    E --> F[安装中文语言包]
+    F --> G[右键 → TortoiseGit → Settings<br/>Language 选简体中文]
+    G --> H[重启资源管理器 explorer.exe]
+    H --> I[角标图标出现 = 环境就绪]
+    E -.->|若装反了| J[Settings → General<br/>手动指定 Git.exe Path]
+    J --> I
+```
+
+图解说明：
+
+- 顺序不能反，因为 TortoiseGit 安装时会去注册表/默认路径找 `git.exe`，找不到就得事后手工指。
+- 语言、图标等外观设置是 **Shell 扩展**的属性，**必须重启资源管理器**才生效，不是重启电脑。
+- 环境是否就绪的直观标志是**文件夹/文件上出现角标**，没有角标就说明扩展没加载（常见原因见后文图标排查）。
 
 安装时值得注意的几个选项（具体文案以具体安装包版本为准）：
 
@@ -136,6 +210,30 @@ Git 安装过程不详述，可参考：https://www.cnblogs.com/wj-1314/p/799381
 - **SSH**：使用 SSH URL 方式需要在克隆之前先配置和添加好 SSH key，因此，如果你想要使用 SSH url 克隆的话，你必须是这个项目的拥有者。否则你是无法添加 SSH key 的。另外 ssh 默认是每次 fetch 和 push 代码都不需要输入账号和密码，如果你想要每次都输入账号密码才能进行 fetch 和 push 也可以另外进行设置。多数介绍 Git 的博客里面采用的都是 https 的方式作为案例，今天主要是记录如何配置并在海龟 git 中使用 SSH 方式来提交和克隆代码。
 
 > 补充说明：「必须是项目的拥有者」这句针对的是 GitHub 上把公钥加到**仓库**（Deploy Key）的做法；现在的主流做法是把公钥加到**账号**（Settings → SSH and GPG keys），这样该账号有权限的所有仓库都能用。Deploy Key 则是仓库级的、只读居多，适合 CI 场景。
+
+```mermaid
+sequenceDiagram
+    participant U as 你（TortoiseGit）
+    participant S as Git 服务器
+    Note over U,S: 方式一 HTTPS
+    U->>S: GET /repo.git/info/refs
+    S-->>U: 401 需要凭据
+    U->>S: 携带 用户名 + 令牌
+    S-->>U: 200 通过
+    Note over U,S: 每次 fetch/push 都要来一遍<br/>（除非 credential.helper 缓存）
+    Note over U,S: 方式二 SSH
+    U->>S: 建立 SSH 连接，协商算法
+    S-->>U: challenge（用你的公钥加密的随机数据）
+    U->>S: 用私钥签名回应
+    S-->>U: 验证通过，通道建立
+    Note over U,S: 配一次，之后免密
+```
+
+图解说明：
+
+- HTTPS 的凭据是**每次都要出示**的（可缓存），SSH 的凭据是**一次配好长期有效**的密钥对。
+- HTTPS 走 443 端口，防火墙友好；SSH 默认走 22，公司网络里可能被封。
+- 现代推荐：日常开发用 SSH（免密），临时/只读克隆用 HTTPS（零配置）。
 
 ### 5.2 第 1 步：配置 SSH Key
 
@@ -231,6 +329,27 @@ git clone git@github.com:user/repo.git E:/Git/repo
 6. **删除的**：红色的 x 号
 7. **有冲突的**：黄色的感叹号
 
+```text
+角标        含义                对应的 git 状态 / 命令
+─────────────────────────────────────────────────────────────
+  ✔ 绿勾   正常，与版本库一致     git status → nothing to commit
+  ! 红叹   已修改，未暂存         Changes not staged for commit
+  + 蓝加   新添加（已进暂存区）    Changes to be committed → new file
+  ? 蓝问   未受控（从未被跟踪）    Untracked files
+  - 灰减   被 .gitignore 忽略     git status --ignored
+  × 红叉   已删除                deleted: xxx
+  ‼ 黄叹   存在合并冲突           both modified / unmerged paths
+
+    （角标是文件系统覆盖层 Overlay Icon，
+      Windows 只给约 15 个名额，被网盘/OneDrive 抢占后图标会消失）
+```
+
+图解说明：
+
+- 角标不是 TortoiseGit 自己判断的，而是它调用 `git status` 后把结果映射成图标，**图标异常先去查 Git 状态**。
+- 区分「红叹（改了没暂存）」和「蓝加（改了已暂存）」很重要：前者提交时不会被带上，后者会。
+- 图标完全不显示时，优先怀疑 Windows 的覆盖层名额被占用，或 Overlay Handler 选错，而不是仓库坏了。
+
 若是看不到图标，可以搜索「TortoiseGit 状态图标不能正常显示的解决办法」——这类问题通常由以下原因导致：
 
 - Windows 图标覆盖层（Overlay Icon）数量超过系统上限（Windows 一般只允许约 15 个覆盖层，OneDrive、Dropbox、网盘等会抢占名额）；
@@ -241,6 +360,29 @@ git clone git@github.com:user/repo.git E:/Git/repo
 ## 六、将代码提交到服务器
 
 Git 的使用类似 TFS、SVN 等源代码或者文件管理器，惯例的流程是：**改动 → 提交到本地 → 拉取同步 → 推送远程**。
+
+```mermaid
+flowchart LR
+    A[改文件<br/>角标变红叹] --> B[右键 Git 提交<br/>勾选文件 + 写信息]
+    B --> C[本地仓库<br/>角标回绿勾]
+    C --> D[Git 同步 → 拉取]
+    D --> E{远端有新提交?}
+    E -->|没有| F[Git 同步 → 推送]
+    E -->|有| G[自动合并]
+    G --> H{有冲突?}
+    H -->|否| F
+    H -->|是| I[手工解决冲突<br/>再提交一次]
+    I --> F
+    F --> J[远端仓库已同步]
+    D -.->|更稳的做法| K[先 Fetch 看差异<br/>再决定 merge/rebase]
+    K --> G
+```
+
+图解说明：
+
+- **顺序是关键**：「先提交本地 → 再拉取 → 最后推送」，提交在前是因为脏工作区无法安全地合并。
+- 冲突只可能出现在「拉取」这一步；推送本身不会产生冲突，只可能被拒（远端比你新）。
+- 「改之前先拉一次」能显著减少冲突概率——这是从 SVN/TFS 带过来的好习惯，在 Git 里同样成立。
 
 ### 6.1 第一步：改动
 
@@ -363,6 +505,47 @@ git push origin feature/login
 - **图标即状态**：绿勾正常、红叹号已改、蓝加号新加、蓝问号未受控、灰减号被忽略、红叉已删、黄叹号冲突。
 - GUI 帮你入门，命令行帮你深入；两者底层是同一套 Git，遇到怪异行为时打开 TortoiseGit 日志看它实际执行的命令，是最快的排错方式。
 - TortoiseGit 的菜单文案、图标机制与各平台 SSH/凭据策略会随版本变化，**以具体版本为准**。
+
+```mermaid
+mindmap
+  root((TortoiseGit<br/>上手清单))
+    环境
+      先装 Git 再装 TortoiseGit
+      设置 Git.exe Path
+      选语言后重启资源管理器
+    配置
+      user.name / user.email
+      credential.helper
+      core.autocrlf
+      push.default
+    两种远端协议
+      HTTPS 免配置每次要凭据
+      SSH 配公钥后免密
+      公钥加账号级而非仓库级
+    主干流程
+      改动 → Commit 本地
+      Pull 先同步
+      Push 再上传
+      改之前先 Pull
+    读懂图标
+      绿勾正常
+      红叹已改
+      蓝加新加
+      蓝问未受控
+      灰减忽略
+      红叉删除
+      黄叹冲突
+    排错入口
+      Show Log 看实际执行的命令
+      角标不显示查 Overlay
+      远程空仓库报找不到 HEAD
+```
+
+图解说明：
+
+- 这张脑图就是全文的骨架：**环境 → 配置 → 协议 → 流程 → 图标 → 排错**，六步依次依赖。
+- 「排错入口」里最重要的一条是 Show Log：GUI 只是翻译层，出问题时看它真实执行的命令最快定位。
+- 图形界面帮你入门，命令行帮你深入——两者底层是同一套 Git，不存在「用 GUI 就不需要懂原理」。
 
 ## 相关笔记
 

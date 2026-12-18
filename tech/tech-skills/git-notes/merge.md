@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # 合并
 
+> **一句话**：merge / rebase / cherry-pick 是「把改动搬过来」，reset / revert 是「把改动撤掉」，fetch / pull 是「和远端同步」，reflog 是「后悔药」。
+
 ## 一、背景：为什么要「合并」
 
 拥有多个分支是很方便的，这样可以将不同的新修改互相隔离开，而且还能确保你不会意外地向生产代码推送未经许可或破损的代码修改。但一旦这些修改得到了批准许可，我们就需要将其部署到我们的生产分支中！
@@ -32,6 +34,25 @@ Git 的历史是一个有向无环图（DAG）。每个提交记录了：
 
 分支只是「指向某个提交的指针」，`HEAD` 指向当前所在分支。理解这一点后，「合并」就只是**移动指针或新增提交**而已。
 
+```text
+                C3 ◀── feature
+               ╱
+   C0 ── C1 ── C2 ◀── master
+               ╲
+                C4 ── C5 ◀── hotfix
+                        ▲
+                       HEAD（当前在 hotfix 上）
+
+   每个提交记录：tree（快照）+ parent(s) + 作者 + 时间 + 提交信息
+   普通提交 1 个 parent，合并提交 2 个以上 parent
+```
+
+图解说明：
+
+- 历史是**有向无环图（DAG）**，不是一条直线；「分叉」只是因为有提交的 parent 指向同一个祖先。
+- 分支名（`master`/`feature`/`hotfix`）都只是贴在提交上的可移动标签，创建分支 = 新增一个标签，零拷贝。
+- HEAD 有两种形态：指向分支（正常）或直接指向某个提交（detached HEAD），后者提交后容易「丢失」。
+
 ### 2.2 三方合并（three-way merge）
 
 当两条分支各自都有新提交时，Git 做的是三方合并：
@@ -41,6 +62,24 @@ Git 的历史是一个有向无环图（DAG）。每个提交记录了：
 3. 对每个差异区域判断：只有一侧改了 → 采用该侧；两侧改成一样 → 采用；两侧改得不同 → **冲突**，交由人工裁决。
 
 这也是为什么「双方改的是文件的不同区域」时 Git 能自动合并——三方合并是按差异区域判断的，不是按文件整体。
+
+```mermaid
+flowchart TD
+    B[共同祖先 base<br/>git merge-base A B] --> O[ours<br/>当前分支]
+    B --> T[theirs<br/>被合并分支]
+    O --> D{逐块比较 base→ours / base→theirs}
+    T --> D
+    D -->|只有一侧改了| E[采用改的那一侧]
+    D -->|两侧改成一样| F[采用该结果]
+    D -->|两侧改得不同| G[冲突<br/>写入 &lt;&lt;&lt;&lt; ==== &gt;&gt;&gt;&gt; 标记]
+    G --> H[人工裁决后 git add + commit]
+```
+
+图解说明：
+
+- 「三方」指的是 **base / ours / theirs** 三份快照；没有 base 就无法判断「这行到底是谁改的」。
+- 判断粒度是**差异块**而不是整个文件，所以两个分支改同一个文件的不同区域照样能自动合并。
+- 只有「同一区域两侧都改了且改得不一样」才产生冲突；「只有一侧改」和「两侧改成一样」都不冲突。
 
 ### 2.3 Fast-forward 与 No-fast-forward 的判据
 
@@ -67,6 +106,30 @@ git merge-base --is-ancestor HEAD origin/master && echo "可 fast-forward"
 | 对公共分支是否安全 | 安全 | **不安全**（会改写他人可能已基于的历史） |
 
 一句话：**merge 忠实记录历史，rebase 修饰历史。**
+
+```text
+起点：A ── B ── C          master 走到 C
+          ╲
+           D ── E          feature 有 D、E
+
+【merge（在 master 上 git merge feature）】
+   A ── B ── C ────── M        M 是合并提交，父提交 = C 与 E
+          ╲         ╱
+           D ── E ──
+   → 历史里能清楚看到「曾经有个 feature 分支」
+
+【rebase（在 feature 上 git rebase master）】
+   A ── B ── C ── D' ── E'    D、E 被复制成 D'、E'（哈希已变）
+                          ▲
+                     feature
+   → 历史是一条直线，看不出曾经分叉；但 D、E 已被「遗弃」
+```
+
+图解说明：
+
+- merge 生成的新提交 M **只多一个节点**，原有提交一个不动；rebase 则是**把原有提交整个换掉**，哈希全部改变。
+- 因此 merge 的历史是「安全的、可共享的」，rebase 的历史是「只在本地成立的」。
+- 经验法则：**拉别人的改动用 rebase（在自己的分支上），把成果交出去用 merge（到公共分支上）**。
 
 ## 三、详细用法
 
@@ -190,6 +253,25 @@ git checkout --theirs README.md
 
 注意 `-X ours` 的语义是「**冲突区域**用我们的」，而不是「整个合并结果用我们的」；要整体只要我们这一侧，得用策略 `git merge -s ours dev`（它会生成一个合并提交，但内容完全等于当前分支，俗称「假合并」，用于记录「我已知晓对方分支，但不采用其内容」）。
 
+```mermaid
+stateDiagram-v2
+    [*] --> 干净: git switch master
+    干净 --> 合并中: git merge dev
+    合并中 --> 已完成: 无冲突，自动生成合并提交
+    合并中 --> 冲突中: CONFLICT (content)
+    冲突中 --> 冲突中: 手改文件，或整份取一侧
+    冲突中 --> 待提交: git add 标记已解决
+    待提交 --> 已完成: git commit --no-edit
+    冲突中 --> 干净: git merge --abort
+    已完成 --> [*]
+```
+
+图解说明：
+
+- 冲突发生的那一刻，仓库停在「合并进行中」状态：HEAD 尚未移动，工作区里是带标记的文件，`.git/MERGE_HEAD` 记录着对方 tip。
+- 这个状态下有三个出口：**add+commit 前进**、**--abort 完全回退**、**继续手改**；不存在「什么都不做就退出」。
+- `git status` 在此状态下会把冲突文件列为 `both modified`，是判断「还剩几个冲突」的唯一可靠依据。
+
 ### 3.2 变基（Rebasing）：git rebase
 
 我们刚看到可通过执行 `git merge` 将一个分支的修改应用到另一个分支。另一种可将一个分支的修改融入到另一个分支的方式是执行 `git rebase`。
@@ -256,6 +338,40 @@ git push --force-with-lease
 - **fixup**：将提交融合到前一个提交中，不保留该提交的日志消息；
 - **exec**：在每个提交上运行我们想要 rebase 的命令；
 - **drop**：移除该提交。
+
+```mermaid
+mindmap
+  root((rebase -i<br/>六个动作))
+    保留内容
+      pick
+        原样重放
+      reword
+        改提交信息
+    停下来改
+      edit
+        停下用 commit --amend
+        可趁机拆分提交
+    合并到上一个
+      squash
+        保留两条信息
+      fixup
+        丢弃本条信息
+    插入命令
+      exec
+        每条提交后跑命令
+        测试失败即停
+      break
+        在此处暂停
+    直接删除
+      drop
+        该提交不再出现
+```
+
+图解说明：
+
+- 六类动作可以分成四组：**原样保留**（pick/reword）、**停下加工**（edit）、**融进上一个**（squash/fixup）、**剔除或插入**（drop/exec/break）。
+- squash 与 fixup 的唯一区别是**要不要保留被合并那条的信息**；要留痕迹选 squash，要干净选 fixup。
+- `exec` 是把「跑测试」嵌进重放流程的钩子；`break` 只是暂停，方便你手工检查中间状态。
 
 很棒！这样我们就能完全控制我们的提交了。如果你想要移除一个提交，只需 drop 即可。
 
@@ -354,6 +470,22 @@ git rebase --continue
 | `--merge` | 移动 | 重置 | 保留未冲突改动 | 同上，语义偏向合并中断后的清理 |
 
 补充：`git reset` 的完整语法是 `git reset [--soft|--mixed|--hard|--merge|--keep] [<mode>] [<commit>]`，不带路径时移动分支指针；**带路径**时（如 `git reset HEAD file.js` 或 `git reset -- file.js`）只更新暂存区，等价于「取消暂存」（unstage），这是 `git reset` 的第二重身份。
+
+```text
+        HEAD/分支指针        暂存区 index        工作区 working tree
+           ┌───┐              ┌───┐               ┌───┐
+ --soft    │ ✗ │              │ = │               │ = │   只动指针，改动全在暂存区
+ --mixed   │ ✗ │              │ ✗ │               │ = │   指针+暂存区回退，改动回到工作区
+ --hard    │ ✗ │              │ ✗ │               │ ✗ │   三层全回退，改动彻底消失
+
+        ✗ = 被重置到目标提交    = = 保持不变
+```
+
+图解说明：
+
+- 三种模式是**同一件事（移动指针）的三个力度**：动一层、动两层、动三层。
+- 真正危险的不是移动指针（提交还能靠 reflog 找回），而是 `--hard` 连带重置工作区——那部分改动从没被提交过，谁也救不回。
+- 不带路径的 `git reset` 移动分支；带路径的 `git reset <file>` 只把该文件从暂存区撤回工作区，**不会移动分支**，这是最容易混淆的第二重身份。
 
 #### 软重置
 
@@ -563,6 +695,26 @@ git reset --hard 3d4e5f6
 - 条目会被 `git gc` 清理，默认保留 90 天（可达条目）或 30 天（不可达条目），具体以版本与配置（`gc.reflogExpire`、`gc.reflogExpireUnreachable`）为准。**所以救回误操作要趁早**。
 - 它是 `.git/logs/` 下纯文本日志，理论上可编辑但强烈不建议。
 
+```text
+HEAD 的移动轨迹（新的在上）：
+
+  HEAD@{0}  ec5be0d   merge dev: Merge made by the 'ort' strategy   ← 现在的位置
+  HEAD@{1}  3d4e5f6   checkout: moving from dev to master
+  HEAD@{2}  9c8b7a6   commit: feat: 新增订单校验
+  HEAD@{3}  3d4e5f6   checkout: moving from master to dev
+  ─────────────────────────────────────────────────────────────
+   git reset --hard HEAD@{1}  →  指针回到合并之前，合并提交变成不可达
+                                  但它仍在 HEAD@{0} 那行里，可再次找回
+
+  时间表达式同样可用：HEAD@{yesterday}、HEAD@{2026-12-01}、master@{2}
+```
+
+图解说明：
+
+- reflog 记录的是**动作**（commit / checkout / merge / reset / rebase），不是提交历史；所以「被丢弃的提交」也能在这里露出哈希。
+- 它是**本地日志**，不会随 push 同步；换台机器、重新克隆后都没有。
+- 条目会被 `git gc` 按 `gc.reflogExpire` / `gc.reflogExpireUnreachable` 清理，**救回误操作要趁早**。
+
 救回误删分支的完整例子：
 
 ```bash
@@ -653,6 +805,26 @@ $ git push
 | 只下载远端数据 | `git fetch` | 否 | 否 |
 | 下载并合并 | `git pull` | 视配置 | 视配置 |
 | 后悔药 | `git reflog` + `git reset` | — | — |
+
+```mermaid
+flowchart TD
+    A[我要动别人的提交历史吗?] --> B{提交已推送给别人?}
+    B -->|否，只在本地| C{要保留改动吗?}
+    C -->|保留| D[git reset --soft / --mixed]
+    C -->|不保留| E[git reset --hard]
+    B -->|是，或不确定| F[git revert<br/>追加反向提交]
+    G[要把某条改动搬过来] --> H{搬整条分支还是单条提交?}
+    H -->|整条分支，且是公共历史| I[git merge]
+    H -->|整条分支，且是本地未共享| J[git rebase]
+    H -->|只要某一条提交| K[git cherry-pick]
+    L[要和远端同步] --> M[先 git fetch<br/>看清 diff 再决定]
+```
+
+图解说明：
+
+- 这张图的第一个分岔就是全文的主线：**有没有别人可能基于它工作**，有就绝不改写历史。
+- `fetch` 是安全的一半，`pull` 是有副作用的一半；养成「先 fetch 看 diff」的习惯能避免绝大多数意外合并。
+- 所有改写历史的操作（rebase / reset / amend）都只适合本地；公共历史只能用追加式操作（merge / revert）。
 
 一句话总结：
 

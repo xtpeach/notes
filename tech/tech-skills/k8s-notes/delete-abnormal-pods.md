@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # 删除异常pod
 
+> **一句话**：清理异常 Pod 只是「打扫卫生」——Evicted / OutOfcpu 已终止，删掉安全；Terminating 卡住才需要强删，而**强删的容器可能还在节点上跑**，永远别把它当常规手段。
+
 删除异常pod
 
 ## 1. 背景与是什么
@@ -27,6 +29,50 @@ source: OneNote 本地全文索引导出
 
 Pod 的 `status.phase` 只有有限的几个取值：`Pending`、`Running`、`Succeeded`、`Failed`、`Unknown`。注意 `Evicted` **不是** phase，而是 `status.reason`；`Terminating` 也不是 phase，而是删除过程中的中间状态（`metadata.deletionTimestamp` 被置位）。所以从 `kubectl get pods` 的 STATUS 列看到的东西，其实是 phase、reason、容器状态综合计算出来的展示值，不能简单等同于 phase。
 
+```mermaid
+stateDiagram-v2
+    [*] --> Pending: 对象已创建
+    Pending --> Pending: 调度失败（OutOfcpu / 污点 / 亲和性）\nSTATUS 仍显示 Pending
+    Pending --> Running: 调度成功 + 容器启动
+    Running --> Running: 容器重启（CrashLoopBackOff / OOMKilled）
+    Running --> Succeeded: 所有容器正常退出 0
+    Running --> Failed: 容器非 0 退出 / 被驱逐
+    Running --> Terminating: kubectl delete / 驱逐
+    Pending --> Terminating: 还没跑就被删
+    Succeeded --> Terminating: 手工删除
+    Failed --> Terminating: 手工删除
+    Terminating --> [*]: kubelet 确认容器已停 → 对象从 etcd 移除
+    Terminating --> Terminating: kubelet 失联 / finalizer 未清 → 卡住
+    Failed --> Failed: 状态 reason=Evicted，对象一直保留
+```
+
+图解说明：
+
+- **`Terminating` 与 `Evicted` 都不是 phase**：前者是删除中间态（有 `deletionTimestamp`），后者是 `status.reason`；真正决定「能不能删」的是它们背后的事件。
+- `Failed` + `reason=Evicted` 的 Pod **不会自动消失**（属主 ReplicaSet 还活着，垃圾回收不管它），所以必须人工或脚本清理——这正是本文要解决的事。
+- `Pending` 里藏着 `OutOfcpu` 这类调度失败：对象在、容器一个都没起，删掉不影响业务，但也不解决根因。
+- 任何阶段都可以打上 `deletionTimestamp` 进入 Terminating，所以 `kubectl delete` 对没跑起来的 Pod 同样有效。
+
+```text
+kubectl get pods 的 STATUS 列到底是怎么拼出来的
+
+  phase         +  reason / 容器状态      +  deletionTimestamp   =  STATUS 显示值
+  ─────────────────────────────────────────────────────────────────────────
+  Running       +  容器都在跑            +  无                  =  Running
+  Running       +  容器反复退出           +  无                  =  CrashLoopBackOff
+  Running       +  内存超限被杀           +  无                  =  OOMKilled
+  Pending       +  调度失败: Insufficient cpu +  无              =  Pending（reason=OutOfcpu）
+  Failed        +  reason=Evicted        +  无                  =  Evicted
+  Succeeded     +  所有容器 exit 0        +  无                  =  Completed
+  Running       +  （任意）              +  有                  =  Terminating
+```
+
+图解说明：
+
+- 记住这张表就能避免把 STATUS 当 phase 来推理：`CrashLoopBackOff` 的 phase 其实是 `Running`，`Terminating` 的 phase 可能还是 `Running`。
+- 判断「删了安全吗」不看 STATUS，看**容器是否已经停了**：`Evicted` / `Completed` / `Error` 已终止，安全；`CrashLoopBackOff` / `Pending` / `ImagePullBackOff` 还在跑或还在等，删掉只是掩盖问题。
+- `kubectl describe pod` 的 Events 一栏记录了 reason 的来历（谁在什么时候因为什么把 Pod 驱逐/调度失败），比 STATUS 更有信息量。
+
 ### 2.2 Evicted 是怎么来的
 
 Pod 被驱逐（Evicted）最常见的触发者是 **kubelet 的节点压力驱逐（Node-pressure Eviction）**：当节点的可用内存、磁盘空间、inode 或 PID 低于阈值（软阈值会配合 `--eviction-soft-grace-period` 宽限期，硬阈值立即触发）时，kubelet 会按照 Pod 的 QoS 等级和实际使用量排序，杀掉「最该被牺牲」的 Pod。排序规则大致是：
@@ -42,6 +88,40 @@ Pod 被驱逐（Evicted）最常见的触发者是 **kubelet 的节点压力驱�
 - **污点（Taint）容忍超时**：NoExecute 污点没人容忍时，Pod 会被驱逐。
 
 被驱逐的 Pod 本身已经终止了容器，但**对象仍然保留**（因为它没有 owner，或者它的 owner 不再重建它），便于事后排查原因。保留大量 Evicted 记录会让 apiserver 与 etcd 承担无谓的负担。
+
+```text
+节点压力下 kubelet 的「牺牲顺序」（从先被杀到最后被杀）
+
+  节点可用内存 / 磁盘 / inode / PID 低于阈值
+                    │
+                    ▼
+        按 QoS 等级 + 实际用量 排序
+                    │
+   ┌────────────────┴─────────────────────────────────────┐
+   │ ① BestEffort    没写任何 requests/limits              │  ← 最先牺牲
+   │                 用多少算多少，谁也说不清              │
+   ├──────────────────────────────────────────────────────┤
+   │ ② Burstable     写了 requests，但 requests < limits   │
+   │                 且「实际用量 > requests」             │  ← 超用量的先被杀
+   ├──────────────────────────────────────────────────────┤
+   │ ③ Guaranteed    requests == limits，全部设置          │  ← 最后才动
+   │                 （同等级内按实际用量再排）            │
+   └──────────────────────────────────────────────────────┘
+
+  被驱逐后的结果：
+     容器已停止 → Pod 对象 phase=Failed, reason=Evicted → 对象保留在 etcd
+                                                        ↓
+                        ReplicaSet 控制器发现副本少了 → 在别处补建新 Pod
+                                                        ↓
+                        Evicted 的旧对象没人回收 → 需要人工/脚本清理
+```
+
+图解说明：
+
+- 关键在**有没有写 requests/limits**：不写的 Pod 是 BestEffort，节点一紧张它第一个死；这就是「生产一定要写 requests」的核心理由。
+- `Burstable` 里是否被杀取决于**实际用量是否超过 requests**，所以 requests 写得太小也会让 Pod 排在牺牲队列前面。
+- 驱逐之后服务容量通常会自动恢复（控制器会补建新 Pod），前提是集群还有可用资源——否则新 Pod 会卡在 Pending。
+- Evicted 的旧对象是**故意保留**的（方便排查），K8s 的垃圾回收不会管它（属主 ReplicaSet 还活着），所以必须自己清理。
 
 ### 2.3 OutOfcpu 是怎么来的
 
@@ -64,6 +144,36 @@ Pod 被驱逐（Evicted）最常见的触发者是 **kubelet 的节点压力驱�
 
 如果其中任何一环卡住（kubelet 挂了、节点宕机、节点网络分区、容器运行时异常、finalizer 未清理），Pod 就会一直停在 `Terminating`。此时常规删除命令会一直等，直到 `--timeout` 超时。
 
+```mermaid
+flowchart TD
+    A[Pod 长时间 Terminating] --> B{节点还在吗?<br/>kubectl get node}
+    B -->|NotReady / 不在列表| C[节点失联或已下线]
+    C --> C1{容器确实不在了?}
+    C1 -->|节点已物理下线/确定不再回来| C2[可以强删<br/>--force --grace-period=0]
+    C1 -->|节点只是暂时失联| C3[先恢复节点<br/>重启 kubelet/containerd]
+    B -->|Ready| D[节点正常 → 问题在容器或 finalizer]
+    D --> D1[登节点: crictl ps 看容器是否还在]
+    D1 -->|容器还在, 退不掉| D2{应用卡在优雅退出?}
+    D2 -->|preStop/SIGTERM 没被处理| D3[修信号处理<br/>或临时 kill 掉进程]
+    D2 -->|只是宽限期太长| D4[等 terminationGracePeriodSeconds 走完]
+    D1 -->|容器已停, 但对象还在| D5[查 finalizers<br/>kubectl get pod -o jsonpath]
+    D5 --> D6{有 finalizer?}
+    D6 -->|有, 确认无副作用| D7[patch 清 finalizer]
+    D6 -->|无| D8[查 kubelet 日志<br/>journalctl -u kubelet]
+    D7 --> E[对象消失]
+    C2 --> E
+    D3 --> E
+    D4 --> E
+    D8 --> E
+```
+
+图解说明：
+
+- 第一分叉是**「节点还在不在」**，这决定了处理方向：节点不在 → 大概率只能强删；节点还在 → 先登节点看容器，别急着用 `--force`。
+- **强删只让 API 对象消失**，节点上的容器可能还在跑（孤儿容器），所以强删之后一定要 `crictl ps` 复核，否则资源泄漏和双写风险都留着。
+- 容器已停但对象还在，多半是 **finalizer** 在等某个清理逻辑（存储卷卸载、云负载均衡器回收），直接 patch 掉会跳过这些清理，可能泄漏云资源。
+- 有状态应用（本地卷 / RWO 持久卷）强删风险最高：卷可能被重新挂到新 Pod 上造成双写，优先恢复节点。
+
 ### 2.5 强制删除的语义（`--force --grace-period=0`）
 
 `--force --grace-period=0` 的含义是「**跳过优雅退出流程，立即从 API 中移除对象**」。它的执行路径是 apiserver 直接把对象从存储中删掉，**不再等待 kubelet 确认**。这带来两个必须知道的副作用：
@@ -73,7 +183,65 @@ Pod 被驱逐（Evicted）最常见的触发者是 **kubelet 的节点压力驱�
 
 所以强制删除只应用于「确认节点已不可恢复，或业务已确认可丢弃」的场景。
 
+```text
+优雅删除 kubectl delete pod X          强制删除 --force --grace-period=0
+──────────────────────────────────      ────────────────────────────────
+① apiserver 打 deletionTimestamp        ① apiserver 直接从 etcd 移除对象
+      │                                        │
+② kubelet 收到删除事件                         │  ✗ 不等 kubelet
+      │                                        │
+③ 执行 preStop 钩子（刷盘/关连接池）             │
+      │                                        │
+④ 向 PID 1 发 SIGTERM，等宽限期（默认 30s）      │
+      │                                        │
+⑤ 超时仍未退出 → SIGKILL                       │
+      │                                        │
+⑥ kubelet 上报"已终止"                         │
+      │                                        │
+⑦ apiserver 从 etcd 移除对象 ✓                 │
+
+结果：对象与容器同时消失                 结果：对象没了，容器可能还在节点上跑
+                                                ↓
+                                    ┌───────────────────────────┐
+                                    │ 孤儿容器：占资源、不受 K8s 管 │
+                                    │ 本地卷仍在写 → 数据损坏风险   │
+                                    └───────────────────────────┘
+```
+
+图解说明：
+
+- 优雅删除是**两阶段**的：先标记、再等确认，最后才移除对象，所以对象和容器始终一致。
+- 强制删除是**单阶段**的：直接把对象抹掉，容器状态从此没人管——这就是那条 `Immediate deletion does not wait for confirmation` 警告的含义。
+- 有状态应用（MySQL / Redis / etcd）强删后，本地卷或 RWO 持久卷可能被新 Pod 重新挂上，出现**双写与数据损坏**，这是强删最严重的代价。
+- 判断标准只有一条：**节点是否已经不可恢复**。节点能回来就等节点回来，让 kubelet 走完正常流程。
+
 ## 3. 详细用法
+
+先看三类异常 Pod 的处理路径差异，再看具体命令：
+
+```mermaid
+flowchart TD
+    A[kubectl get pods<br/>发现异常 Pod] --> B{STATUS 是哪一类?}
+    B -->|Evicted| C[已终止: 容器早停了]
+    B -->|OutOfcpu / Pending| D[未启动: 从没跑起来]
+    B -->|Terminating| E[删除中: 流程卡住]
+    C --> C1[批量删安全<br/>不中断业务]
+    C1 --> C2["kubectl get pods | grep Evicted<br/>| awk '{print $1}' | xargs kubectl delete pod"]
+    D --> D1[删掉也不解决根因<br/>根因是资源/调度约束]
+    D1 --> D2[先 describe node 看 Allocatable<br/>再调 requests 或加节点]
+    D2 --> D3[确认资源够了之后再清理残留]
+    E --> E1[先判断节点是否可达]
+    E1 --> E2[恢复节点 / 清 finalizer]
+    E2 --> E3[实在不行才 --force --grace-period=0]
+    E3 --> E4[强删后 crictl ps 复核孤儿容器]
+```
+
+图解说明：
+
+- 三类 Pod 的**危险程度完全不同**：Evicted 已终止，删了零风险；Pending 根本没跑，删了只是清记录；Terminating 是唯一有真实副作用的一类。
+- 清理顺序建议：**先看再删**——先用「打印」版本（`grep` 那条只输出名字）确认清单，确认无误再接 `xargs kubectl delete pod`。
+- 删完立刻又冒出一批，说明根因（节点资源、调度约束、PDB 配置）没解决，应该回去看 `kubectl describe node` 而不是继续删。
+- `OutOfcpu` 的典型真相是「**已分配量满了但实际使用很低**」，也就是 requests 写得不合理，调 requests 比加节点更划算。
 
 ### 3.1 发现异常 Pod
 
@@ -251,6 +419,41 @@ sudo journalctl -u kubelet --since "1 hour ago" | grep -i evict
 ```
 
 `kubectl describe node` 的输出里，`Allocated resources` 展示的是「已分配请求量」而非实际使用量。CPU 被 `OutOfcpu` 卡住时，通常是「分配量满了但实际使用很低」——也就是 requests 写得太保守或太大，需要调整 requests 或扩容节点。
+
+```mermaid
+flowchart TD
+    A[异常 Pod 反复出现] --> B[1. 定位是哪一类]
+    B --> B1[Evicted → 节点压力]
+    B --> B2[OutOfcpu → 调度/配额]
+    B --> B3[Terminating → kubelet/finalizer]
+    B1 --> C["2. describe node<br/>看 Capacity / Allocatable / Allocated"]
+    B2 --> C
+    C --> C1{Allocated 高但实际用量低?}
+    C1 -->|是| D[requests 写得太大<br/>→ 调小 requests]
+    C1 -->|否, 实际用量也高| E[真的资源不足<br/>→ 扩容节点 / 降副本]
+    C --> C2{Allocatable 明显小于 Capacity?}
+    C2 -->|是| F[system-reserved / kube-reserved<br/>预留太多 → 调整预留]
+    B3 --> G[3. 查 kubelet 与事件]
+    G --> G1["journalctl -u kubelet | grep evict"]
+    G --> G2["kubectl get events -A --sort-by=.lastTimestamp"]
+    D --> H[4. 治本措施]
+    E --> H
+    F --> H
+    G1 --> H
+    G2 --> H
+    H --> H1[PodDisruptionBudget]
+    H --> H2[合理的 requests/limits]
+    H --> H3[LimitRange / ResourceQuota]
+    H --> H4[Job 配 ttlSecondsAfterFinished]
+    H --> H5[监控告警: Allocatable>80% / Evicted 突增]
+```
+
+图解说明：
+
+- 这张图的思路是「**从症状回到配置**」：删除只是清理现场，真正要改的是 requests、配额、预留和监控。
+- `Allocated` 与实际用量（`kubectl top`）的**差距**是最有价值的信号：差距大说明 requests 虚高，调小就能腾出大量可调度容量。
+- `Allocatable < Capacity` 常被忽略：节点上给系统组件和 kubelet 预留的部分不参与调度，预留比例过高等于白买机器。
+- 常态化清理脚本只负责「不让脏数据堆满」，治本要靠最下面那一排：PDB、requests/limits、配额、TTL、告警。
 
 ### 6.2 `kubectl get pods` 输出列怎么读
 

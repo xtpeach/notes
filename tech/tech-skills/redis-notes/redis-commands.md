@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # redis<Redis 命令>
 
+> **一句话**：命令是围绕五种数据结构（STRING/LIST/SET/HASH/ZSET）+ 四项横切能力（pub/sub、`SORT`、事务、过期）组织的；用对命令的关键不是背名字，而是清楚每条命令的**原子性、复杂度与边界行为**。
+
 ## 1. 背景与定位
 
 Redis 的命令是围绕它的五种基础数据结构（STRING、LIST、SET、HASH、ZSET）组织的，此外还覆盖发布与订阅、排序、事务、键过期等横切能力。本篇按“数据结构 → 横切能力”的顺序，把每一族命令的语法、语义、边界行为和典型用法整理清楚。
@@ -17,6 +19,49 @@ Redis 的命令是围绕它的五种基础数据结构（STRING、LIST、SET、H
 - Redis 的五种结构共享同一套键空间（keyspace），不同类型的键不能互相操作，类型不匹配会直接返回 `WRONGTYPE` 错误。
 
 需要说明的是，命令的可用性、可选参数与返回值在不同 Redis 版本间会有差异（例如 `INCRBYFLOAT`、`PTTL`、`PEXPIRE` 都是 2.6 之后才有的）。涉及版本敏感行为时，下面会标注版本或写明「以具体版本为准」。
+
+```mermaid
+mindmap
+  root((Redis 命令族))
+    STRING
+      读写 SET GET MGET MSET
+      计数 INCR DECRBY INCRBYFLOAT
+      子串 APPEND GETRANGE SETRANGE
+      位图 SETBIT GETBIT BITCOUNT BITOP
+    LIST
+      两端 RPUSH LPUSH LPOP RPOP
+      查看 LRANGE LINDEX LTRIM
+      阻塞 BLPOP BRPOP
+      跨列表 RPOPLPUSH BRPOPLPUSH
+    SET
+      元素 SADD SREM SISMEMBER SCARD
+      随机 SPOP SRANDMEMBER
+      遍历 SMEMBERS（危险）/ SSCAN
+      运算 SINTER SUNION SDIFF + STORE
+    HASH
+      读写 HSET HGET HMGET HMSET
+      删除 HDEL HLEN HEXISTS
+      全量 HKEYS HVALS HGETALL
+      计数 HINCRBY HINCRBYFLOAT
+      分批 HSCAN
+    ZSET
+      写入 ZADD ZINCRBY ZREM
+      排名 ZRANK ZREVRANK ZSCORE ZCARD
+      范围 ZRANGE ZREVRANGE BYSCORE
+      清理 ZREMRANGEBYRANK BYSCORE
+      聚合 ZINTERSTORE ZUNIONSTORE
+    横切能力
+      pub/sub SUBSCRIBE PUBLISH PSUBSCRIBE
+      SORT BY / GET / LIMIT / STORE
+      事务 MULTI EXEC WATCH DISCARD
+      过期 EXPIRE TTL PERSIST PEXPIRE
+```
+
+图解说明：
+
+- 五种结构各自回答一个问题：STRING 存**一个值**、LIST 存**有顺序的一串**、SET 存**去重的一堆**、HASH 存**一行字段**、ZSET 存**带分值的一堆**。
+- 每个结构里都有一条「全量读取」命令（`SMEMBERS`/`HGETALL`/`LRANGE 0 -1`/`ZRANGE 0 -1`），它们是 O(N) 且最容易被误用；对应都有分批版本（`SSCAN`/`HSCAN` 等）。
+- 横切能力不属于任何结构：pub/sub 是广播、`SORT` 是重排序、事务是并发控制、过期是生命周期，它们与五种结构自由组合。
 
 ## 2. 字符串（STRING）
 
@@ -33,6 +78,32 @@ Redis 的字符串是**字节串（byte string）**，但 Redis 在逻辑上明�
 整数的取值范围和系统的长整数（long integer）的取值范围相同（在 32 位系统上，整数就是 32 位有符号整数，在 64 位系统上，整数就是 64 位有符号整数），而浮点数的取值范围和精度则与 IEEE 754 标准的双精度浮点数（double）相同。
 
 Redis 明确地区分字节串、整数和浮点数的做法是一种优势：比起只能够存储字节串的做法，Redis 的做法在数据表现方面具有更大的灵活性。
+
+```text
+字符串的三种「身份」与自增命令的边界
+
+  一个 string key 的值，本质是字节串，Redis 只是「认出」了它的数值含义
+
+    SET k "100"      → 可被 INCR / DECR / INCRBY      （整数）
+    SET k "3.14"     → INCRBYFLOAT 可用，INCR 会报错或截断
+    SET k "abc"      → INCR 直接报 ERR value is not an integer
+    SET k ""         → 空串被当作 0，INCR 后变成 1
+    key 不存在        → 被当作 0，INCR 后变成 1
+
+  边界行为速查：
+    INCR / DECR / INCRBY / DECRBY     只处理整数，超出 64 位有符号范围报 overflow
+    INCRBYFLOAT                       双精度存储，超长小数会被截断
+    值是浮点字符串时执行 INCR          报 ERR value is not an integer or out of range
+    返回值                            是「自增后的新值」，不是增量
+
+  原子性：INCR 是一条命令 → 天然原子，计数器不需要加锁
+```
+
+图解说明：
+
+- 「被当作 0」是计数器最常用的特性：不用先 `SET k 0` 就能直接 `INCR`，并发下也不会有竞态。
+- `INCR` 返回的是**新值**而不是增量，读取和自增在一次往返里完成，因此它既安全又省一次 `GET`。
+- 数值范围按系统长整数来算，32 位系统与 64 位系统上限不同，超限时报 `ERR increment or decrement would overflow`，不要用它做无界累加。
 
 Redis 里面最简单的结构也有强大的作用。
 
@@ -193,6 +264,55 @@ OK
 
 阻塞命令的 timeout 以**秒**为单位（`BLPOP`/`BRPOP` 的多键版本在 6.0 之后增加了浮点数 timeout 支持，精度以具体版本为准）；超时返回 `nil`。阻塞连接的客户端在被阻塞期间不能执行其他命令，因此通常每个消费者使用一条独立连接。
 
+```mermaid
+sequenceDiagram
+    participant P as 生产者
+    participant R as Redis
+    participant C1 as 消费者 1（独立连接）
+    participant C2 as 消费者 2（独立连接）
+    C1->>R: BLPOP queue:email 0
+    Note over C1,R: 队列为空，连接进入阻塞<br/>这条连接不能再执行其他命令
+    C2->>R: BLPOP queue:email 0
+    Note over C2,R: 同样阻塞等待
+    P->>R: RPUSH queue:email task-1
+    R-->>C1: 1) "queue:email" 2) "task-1"
+    Note over C1: 被唤醒，处理任务
+    P->>R: RPUSH queue:email task-2
+    R-->>C2: 1) "queue:email" 2) "task-2"
+    Note over R: 多个阻塞者按先到先唤醒<br/>timeout 到期则返回 nil
+```
+
+图解说明：
+
+- 阻塞命令的价值是**把轮询变成等待**：没有它，消费者只能 `LPOP` + `sleep`，既浪费 CPU 又增加延迟。
+- 被阻塞的连接是「专用的」：它既不能发其他命令，也不占主线程（Redis 只是把它挂起），所以阻塞消费者必须单独分配连接。
+- 多个消费者阻塞在同一个键上时，元素按先到先得的顺序分配给阻塞者；这天然实现了「多个 worker 抢任务」，但也意味着**没有消费组语义**——谁拿到就归谁，失败后无法自动重投。
+
+```text
+RPOPLPUSH 为什么值得单独理解
+
+  两条命令（不原子）            RPOPLPUSH（原子）
+  ─────────────────────────    ─────────────────────────
+  client: RPOP src             client: RPOPLPUSH src dst
+  （网络往返 / 进程崩溃）        （一条命令，内部完成两步）
+  client: LPUSH dst
+  ↑ 中间丢了，消息就没了         ↑ 永远不会出现「取走了但没放进去」
+
+  用它搭可靠队列：
+     queue:task       [a][b][c]     待处理
+     queue:processing [ ]           处理中（worker 取出时自动补进这里）
+     worker 成功 → LREM queue:processing
+     worker 崩溃 → 消息留在 processing，由守护进程重投
+
+  新版替代：LMOVE / BLMOVE（6.2+）可以自由指定方向
+```
+
+图解说明：
+
+- `RPOPLPUSH` 的语义是「从 source 尾部取出、插到 dest 头部」，方向固定但恰好满足「出队 + 备份」这个模式。
+- 它解决的是**窗口期丢消息**：拆成两条命令时，进程崩溃或网络断开都会让消息凭空消失。
+- 可靠性是「至少一次」而非「恰好一次」：重投可能造成重复处理，所以消费端仍要配合幂等键。
+
 ## 4. 集合（SET）
 
 Redis 的集合以无序的方式来存储多个各不相同的元素，用户可以快速地对集合执行添加元素操作、移除元素操作以及检查一个元素是否存在于集合里。
@@ -244,6 +364,31 @@ Redis 的集合以无序的方式来存储多个各不相同的元素，用户�
 
 需要注意：`SMEMBERS` 的时间复杂度与集合基数成正比，大集合上直接调用会阻塞服务端，大规模遍历应改用 `SSCAN`。
 
+```text
+三种「一堆元素」的结构怎么选
+
+                 LIST                SET                 ZSET
+  顺序           插入顺序             无序                按分值排序
+  重复元素       允许                 不允许              不允许（成员唯一）
+  随机访问       LINDEX O(N)          无（只能遍历）      ZRANK / ZSCORE
+  按值查         只能遍历             SISMEMBER O(1)      ZSCORE O(1)
+  范围查询       LRANGE（按位置）     无                  ZRANGEBYSCORE（按分值）
+  集合运算       无                   SINTER/SUNION/SDIFF ZINTERSTORE/ZUNIONSTORE
+  典型场景       队列、时间线         标签、共同好友、去重 排行榜、延迟队列、滑动窗口
+
+  判断顺序：
+    ① 需要按分值排序或按范围取？        → ZSET
+    ② 只需要去重 + 集合运算？          → SET
+    ③ 需要保持插入顺序 + 两端进出？    → LIST
+    ④ 需要计数？                       → STRING（INCR）而不是三者
+```
+
+图解说明：
+
+- 三者的区别不在「存什么」而在「**能不能按某个维度快速取**」：ZSET 按分值范围取，SET 按成员判存在，LIST 只能按位置。
+- 排序需求是分水岭：一旦出现「取前 N 名」「取最近 5 分钟」这类诉求，答案几乎总是 ZSET。
+- 常见误判是把时间线用 LIST 实现：写入顺序一旦与真实时间不一致（延迟写入、跨实例重投）就无法修正，而 ZSET 用分值保证顺序。
+
 ## 5. 散列（HASH）
 
 Redis 的散列可以让用户将多个键值对存储到一个 Redis 键里面。从功能上来说，Redis 为散列值提供了一些与字符串值相同的特性，使得散列非常适用于将一些相关的数据存储在一起。我们可以把这种数据聚集看作是关系数据库中的行，或者文档数据库中的文档。
@@ -279,6 +424,32 @@ Redis 的散列可以让用户将多个键值对存储到一个 Redis 键里面�
 `HINCRBY` 和 `HINCRBYFLOAT` 可能会让读者回想起用于处理字符串的 `INCRBY` 和 `INCRBYFLOAT`，这两对命令拥有相同的语义，它们的不同在于 `HINCRBY` 和 `HINCRBYFLOAT` 处理的是散列，而不是字符串。
 
 在对散列进行处理的时候，如果键值对的值的体积非常庞大，那么用户可以先使用 `HKEYS` 获取散列的所有键，然后通过只获取必要的值来减少需要传输的数据量。除此之外，用户还可以像使用 `SISMEMBER` 检查一个元素是否存在于集合里面一样，使用 `HEXISTS` 检查一个键是否存在于散列里面。
+
+```text
+散列的四种读取姿势（数据量与阻塞风险）
+
+  HGET    key field       读 1 个字段        O(1)   最省，最安全
+  HMGET   key f1 f2 f3    读 N 个指定字段     O(N)   N 是你指定的字段数，可控
+  HKEYS   key             读全部字段名        O(N)   只传名字，不传值 → 值很大时的救星
+  HVALS   key             读全部值            O(N)   大值集合上很危险
+  HGETALL key             读全部字段名 + 值   O(N)   最方便也最危险
+  HSCAN   key cursor      分批遍历            O(1)/批  生产环境遍历首选
+
+  大散列的正确拆解姿势：
+     ① HKEYS 拿到字段名列表（只传名字）
+     ② 按需 HGET / HMGET 取真正需要的字段
+     ③ 或者直接 HSCAN 分批 HGETALL，每批处理完再取下一批
+
+  对比：把对象序列化成 JSON 存一个 string
+     改一个字段 → 必须 GET 全量 → 改 → SET 全量（读-改-写，有覆盖风险）
+     散列 → HSET 一个字段即可，天然并发安全
+```
+
+图解说明：
+
+- `HGETALL` 的危险来自「**字段数 × 值大小**」的双重放大：几万字段或大 value 都会让单条命令阻塞主线程并撑爆输出缓冲区。
+- `HKEYS` + `HGET` 是原文推荐的折中：先用小数据量的字段名列表做筛选，再精准取需要的值。
+- 散列相对序列化的核心优势是**字段级读写**：不需要读出整个对象，因此没有读-改-写的并发覆盖问题。
 
 ```bash
 127.0.0.1:6379> HMSET user:1001 name "张三" age 30 city "杭州"
@@ -331,6 +502,32 @@ OK
 > 原文对 `ZREVRANGE` / `ZREVRANGEBYSCORE` 的描述写成了“分值从小到大”，这与命令名中的 REV（reverse）矛盾；实际语义是**按分值从大到小**返回。另外注意 `ZREVRANGEBYSCORE` 的参数顺序是 `max min`，与 `ZRANGEBYSCORE` 的 `min max` 相反，这是非常容易踩坑的地方。
 
 分数范围默认是**闭区间**，`ZRANGEBYSCORE` 支持 `(` 前缀表示开区间，`-inf`、`+inf` 表示无穷小/无穷大。
+
+```text
+ZSET 的三个「方向」必须分清（这是最容易踩坑的地方）
+
+  ① 排名方向：ZRANGE（升序，从最小分值开始）  vs  ZREVRANGE（降序，排行榜）
+  ② 参数顺序：ZRANGEBYSCORE key min max      vs  ZREVRANGEBYSCORE key max min
+                                     ^^^ 顺序相反，抄命令时最容易写反
+  ③ 区间开闭：默认闭区间；`(` 前缀表示开区间；`-inf` / `+inf` 表示无穷
+
+  示例（leaderboard：bob=900, alice=1200, carol=1500）
+     ZRANGE     key 0 -1        → bob, alice, carol      （分值升序）
+     ZREVRANGE  key 0 0         → carol                  （第一名）
+     ZRANGEBYSCORE  key (900 1500    → alice, carol      （900 < s ≤ 1500）
+     ZREVRANGEBYSCORE key 1500 (900  → carol, alice      （参数顺序换成 max min）
+     ZCOUNT     key -inf +inf   → 3
+
+  配套的「清理」命令（方向与上面一致）：
+     ZREMRANGEBYRANK  key start stop   按排名删（淘汰垫底、保留前 N）
+     ZREMRANGEBYSCORE key min max      按分值删（淘汰过期、清理窗口外数据）
+```
+
+图解说明：
+
+- `ZREVRANGEBYSCORE` 的参数顺序是 `max min`，与 `ZRANGEBYSCORE` 相反——这是 ZSET 里最经典的笔误来源，写脚本时应以官方文档为准。
+- 排名从 0 开始：`ZREVRANK key member` 拿到的是「第几名 - 1」，展示时要 +1。
+- 排序类需求优先用 ZSET 而不是 `SORT`：`SORT` 是 O(N+M*log(M)) 且可能触发额外查找，而 ZSET 的范围查询是结构本身保证的。
 
 ```bash
 127.0.0.1:6379> ZADD leaderboard 1200 "alice" 900 "bob" 1500 "carol"
@@ -509,6 +706,41 @@ print("notrans:", r.get("notrans:"))   # 可能是 100 之类的不一致结果
 
 可以看到，尽管自增操作和自减操作之间有一段延迟事件，但通过使用事务，各个线程都可以在不被其他线程打断的情况下，执行各自队列里面的命令。Redis 要在接收到 `EXEC` 命令之后，才会执行那些位于 `MULTI` 和 `EXEC` 之间的入队命令。
 
+```mermaid
+sequenceDiagram
+    participant C as 客户端 A
+    participant R as Redis
+    participant D as 客户端 B
+    Note over C,D: 场景一：普通事务（打包执行，不被打断）
+    C->>R: MULTI
+    R-->>C: OK
+    C->>R: INCR counter
+    R-->>C: QUEUED（只是入队，没有执行）
+    C->>R: DECR counter
+    R-->>C: QUEUED
+    C->>R: EXEC
+    R-->>C: 两条结果（此时才真正执行）
+    Note over C,D: 场景二：WATCH 乐观锁（被改动则放弃）
+    C->>R: WATCH balance
+    R-->>C: OK
+    C->>R: GET balance
+    R-->>C: 100
+    D->>R: SET balance 50
+    R-->>D: OK（被监视的键被别的客户端改了）
+    C->>R: MULTI
+    R-->>C: OK
+    C->>R: DECRBY balance 10
+    R-->>C: QUEUED
+    C->>R: EXEC
+    R-->>C: nil（放弃执行，客户端必须重试）
+```
+
+图解说明：
+
+- `MULTI` 之后的命令只是**入队**，返回值是 `QUEUED`；真正的执行发生在 `EXEC` 那一刻，所以事务内读不到中间结果。
+- `WATCH` 提供的是**乐观并发控制**：它假设冲突很少，被别人改了就整体放弃重试；冲突频繁时重试成本会超过收益。
+- 两个场景共同的前提是「执行阶段不会被打断」，但**都不回滚**：某条命令出错时其余命令照常执行，已生效的写入不会被撤销。
+
 ### 9.1 WATCH 乐观锁与常见陷阱
 
 `WATCH` 用于在 `MULTI` 之前监视若干键：如果在 `EXEC` 执行前，任何一个被监视的键被**其他客户端**修改过，`EXEC` 就会放弃执行并返回 `nil`，客户端需要重试整个“读取 → 计算 → 写入”流程。这是 Redis 的乐观锁（check-and-set）机制。
@@ -576,6 +808,37 @@ OK
 - 主从复制中，过期由**主节点**负责删除并同步删除命令给从节点，从节点不会自行删除（只有读取到过期键时才返回 nil）；
 - 对键执行 `SET`、`GETSET`（以及 `DEL`）会**清除**它的过期时间，这常常是“缓存意外变成永久数据”的原因；需要保留过期时间时用 `SET key value KEEPTTL`（6.0+）或 `SETEX`；
 - 想让容器内单个元素过期，只能“拆键”：例如每个元素一个键（`user:1:like:42`），或者用有序集合把时间戳当分值定期 `ZREMRANGEBYSCORE` 清理。
+
+```text
+TTL 的三种返回值与「TTL 被悄悄清掉」的陷阱
+
+  TTL key  →  正数     剩余秒数（PTTL 返回毫秒）
+           →  -1       key 存在，但【没有】过期时间   ← 危险的沉默
+           →  -2       key 不存在
+
+  会清除过期时间的操作（最常见的线上事故来源）：
+    SET key value          ← 覆盖写，TTL 消失（除非 KEEPTTL）
+    GETSET key value       ← 同上
+    DEL + 重新写入          ← 新键当然没有 TTL
+  保留 TTL 的写法：
+    SET key value KEEPTTL   （6.0+）
+    SETEX key ttl value
+    或用 EXPIRE 重新设置
+
+  容器内部无法单独过期 → 只能拆键或用 zset 定期清理：
+    方案 A（拆键）：  user:1:like:42  → 每个元素一个键，各自 EXPIRE
+    方案 B（zset）：  likes:1  成员=元素，分值=过期时间戳
+                     定期 ZREMRANGEBYSCORE likes:1 -inf now
+
+  主从行为：过期删除由【主节点】负责并同步给从节点，从节点不会自行删除，
+           只在读到过期键时返回 nil。
+```
+
+图解说明：
+
+- `-1` 是最容易被忽略的返回值：它意味着这个键会**永久占内存**，巡检时应当统计 `-1` 的比例并排查来源。
+- 「覆盖写清掉 TTL」是缓存变成永久数据的头号原因，修复方式是统一用 `KEEPTTL` 或在写入后显式 `EXPIRE`。
+- 容器内元素过期只能靠拆键或 zset 分值清理，这是选型阶段就要考虑的结构约束，事后改造成本很高。
 
 ## 11. 常见问题与注意事项
 

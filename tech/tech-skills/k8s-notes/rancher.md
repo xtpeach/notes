@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Rancher
 
+> **一句话**：Rancher 是「Kubernetes 之上的多集群管理控制面」——用一套 Web 控制台统一纳管多套集群、认证授权与应用商店；它不替代 K8s，而是让 K8s 在多集群、多团队下变得可治理。
+
 Rancher
 
 ## 1. 背景与是什么
@@ -25,6 +27,69 @@ Rancher
 - **Rancher Server**：控制面，运行在某个 Kubernetes 集群中（这套集群在 Rancher 里称为 *local* 集群），负责 UI、API、认证、集群编排。
 - **Rancher Agent / Cluster Agent**：以 Deployment 形式跑在被纳管的下游集群（*Downstream Cluster*）里，通过长连接主动连回 Rancher Server。**注意连接方向是 Agent → Server**，因此下游集群可以位于私网或 NAT 之后，不需要 Rancher Server 能反查到下游集群，只要下游能访问 Server 的 443 端口即可。
 
+```mermaid
+flowchart TB
+    U["浏览器 / kubectl<br/>（用户、CI）"]
+    subgraph LOCAL["local 集群（承载 Rancher Server 自身）"]
+        LB["Ingress / LoadBalancer<br/>rancher.example.com:443"]
+        RS["Rancher Server<br/>UI · API · 认证 · 集群编排"]
+        DB[("local 集群的 etcd<br/>+ cattle-system Secret<br/>= Rancher 全部状态")]
+        LB --> RS --> DB
+    end
+    subgraph D1["下游集群 A（生产，自建 RKE2）"]
+        A1["cattle-cluster-agent"]
+        A2["cattle-node-agent"]
+        A3["业务 Pod"]
+    end
+    subgraph D2["下游集群 B（云托管 EKS/ACK）"]
+        B1["cattle-cluster-agent"]
+        B2["业务 Pod"]
+    end
+    subgraph D3["下游集群 C（测试，私网 / NAT 后）"]
+        C1["cattle-cluster-agent"]
+        C2["业务 Pod"]
+    end
+    U -->|HTTPS 443| LB
+    A1 -.->|主动回连 443，长连接| LB
+    B1 -.->|主动回连 443| LB
+    C1 -.->|主动回连 443| LB
+    A1 --> A3
+    B1 --> B2
+    C1 --> C2
+```
+
+图解说明：
+
+- **所有连线都是单向的「下游 → Server」**（虚线），Server 不会主动去连下游集群——这就是下游可以放在私网/NAT 之后的根本原因。
+- 唯一必须保证的是：**下游集群的每个节点都能访问 Rancher Server 的 443**，且证书被信任，否则 Agent 握手失败、集群状态一直 Pending。
+- local 集群既是 Rancher 的「家」，也是它的**单点**：etcd 与 `cattle-system` Secret 里存着所有集群的注册信息，备份要同时覆盖这两份。
+- Agent 分两种：`cattle-cluster-agent`（集群级，负责与 Server 通信、执行集群操作）和 `cattle-node-agent`（节点级，做节点管理），排障时要看对应的那一个。
+
+```mermaid
+sequenceDiagram
+    participant U as 你（浏览器）
+    participant S as Rancher Server
+    participant D as 下游集群
+    participant CA as cattle-cluster-agent
+    U->>S: 登录 UI，选择「导入已有集群」
+    S-->>U: 生成导入清单 URL<br/>https://<host>/v3/import/xxxx.yaml
+    U->>D: 在下游集群执行 kubectl apply -f 该清单
+    D->>D: 创建 cattle-system 命名空间 + Agent Deployment
+    D->>CA: 拉起 cattle-cluster-agent / cattle-node-agent
+    CA->>S: 主动建立 TLS 长连接（443）并出示注册凭据
+    S-->>CA: 校验通过，返回集群信息
+    CA-->>D: watch 本集群资源变化，按需回传
+    S-->>U: 集群状态变为 Active，可通过 UI/kubectl 操作
+    Note over CA,S: 连接方向永远是 Agent → Server
+```
+
+图解说明：
+
+- 导入过程只有**一次「人为执行」**：把 Rancher 生成的那条 `kubectl apply` 命令跑到目标集群上，其余全自动。
+- 清单里的内容就是「在目标集群装两个 Agent」，所以导入需要目标集群的**管理员权限**。
+- 状态一直 `Pending` 的排查顺序：下游节点能否 `curl -k https://<rancher-host>/` → Server URL 是否写成了 `localhost` → 自签证书是否被信任 → 防火墙是否放行 443。
+- Agent 是长连接，一旦断开（网络抖动、Server 重启）会自动重连；Server 升级期间下游集群会短暂显示不健康，属正常现象。
+
 ## 2. 核心概念
 
 ### 2.1 集群（Cluster）与 local 集群
@@ -40,6 +105,40 @@ Rancher 在 Namespace 之上又加了一层「Project」的概念。Project 是�
 
 > 说明：Project 是 Rancher 特有的概念，不是 Kubernetes 原生对象；用 `kubectl` 操作时看不到它，只能看到它带出来的 Namespace 和 RBAC 对象。
 
+```text
+Rancher 的四层授权模型（自上而下逐层收窄）
+
+  ┌─ 全局 Global Role ────────────────────────────────────────┐
+  │  决定：能否管理集群 / 创建集群 / 是否管理员                   │
+  │  例：alice = Standard User（能看能管自己被授权的项目）        │
+  └───────────────────────────┬───────────────────────────────┘
+                              ▼
+  ┌─ 集群 Cluster ───────────────────────────────────────────┐
+  │  生产集群 order-prod      测试集群 order-test             │
+  └─────────────┬──────────────────────────┬─────────────────┘
+                ▼                          ▼
+  ┌─ 项目 Project（Rancher 独有）──┐  ┌─ 项目 Project ──────┐
+  │  order（订单业务线）          │  │  pay（支付业务线）   │
+  │  项目角色: 编辑 / 只读 / 所有者  │  │  成员: bob=编辑      │
+  │  配额可挂在这里或下面           │  │                    │
+  └───┬───────────┬───────────┬───┘  └────────────────────┘
+      ▼           ▼           ▼
+  ┌─ Namespace（K8s 原生）──────────────────────────────┐
+  │  order-dev    order-test    order-prod              │
+  │  ResourceQuota 挂在这一层，限制单个环境资源总量        │
+  │  RBAC: Rancher 自动生成 RoleBinding 继承项目角色      │
+  └─────────────────────────────────────────────────────┘
+      │
+      ▼   kubectl 只能看到这一层往下（Namespace / RoleBinding / Pod）
+```
+
+图解说明：
+
+- Project 的价值是**批量授权**：给项目加一次成员，其下所有 Namespace 自动继承，不必逐个配 RoleBinding。
+- Project **不是 K8s 对象**，所以 `kubectl` 看不到它；Rancher 会把它翻译成各 Namespace 里的 RoleBinding——这就是「用 kubectl 也能看到权限」的原理。
+- 配额（ResourceQuota）通常挂在**Namespace 层**而不是 Project 层，因为不同环境的资源额度需要分别控制。
+- 常见组织方式是「项目对应业务线、Namespace 对应环境」，命名统一为 `<业务>-<环境>`，便于脚本与告警按前缀匹配。
+
 ### 2.3 用户、认证与授权
 
 Rancher 支持本地用户，也支持对接外部身份源（LDAP、Active Directory、SAML、OIDC 等，具体可用项以具体版本为准）。用户可以分两类授权：
@@ -54,6 +153,37 @@ Rancher 支持本地用户，也支持对接外部身份源（LDAP、Active Dire
 Rancher 内置 Chart 仓库（早期版本自带 `rancher-charts` 等仓库，新版本改为需要自行配置仓库地址，具体以版本为准），可以在 UI 上以表单方式填写 values 完成 Helm Release 的安装和升级，降低了不熟悉 Helm 命令行的同学的使用门槛。
 
 ## 3. 安装与部署
+
+两种部署方式的取舍（先选对方式，再看命令）：
+
+```text
+Docker 单容器                              Helm 装进高可用 K8s
+──────────────────────────                  ──────────────────────────
+  一台机器                                    3 节点小集群（RKE2 / k3s）
+  ┌────────────────────────┐                  ┌────────────────────────┐
+  │ docker run --privileged │                  │ Ingress / LoadBalancer │
+  │  rancher/rancher:vX     │                  │         ↓              │
+  │  80 / 443               │                  │ Rancher Pod × 3         │
+  │  -v /opt/rancher/data    │                  │  ↓                     │
+  │     :/var/lib/rancher   │                  │ local 集群 etcd        │
+  └────────────────────────┘                  └────────────────────────┘
+
+  ✓ 一条命令，5 分钟上手                       ✓ 高可用：挂一个 Pod 服务不中断
+  ✓ 适合体验 / 演示 / 临时验证                  ✓ 备份 = 备份 etcd + Secret，成熟方案
+  ✗ 单点：机器挂了 Rancher 没了                ✓ 升级走 helm upgrade，路径清晰
+  ✗ --privileged ≈ 宿主机 root                 ✗ 需要先有一套可用 K8s + 域名 + 证书
+  ✗ 备份靠 tar 数据目录（要停容器）             ✗ 首次搭建成本高
+  ✗ 升级跨版本迁移容易失败
+
+  必做：锁定版本标签 + 挂出 /var/lib/rancher     必做：域名可解析 + TLS 证书被下游信任
+```
+
+图解说明：
+
+- 单容器方式最大的风险是**「容器即数据」**：不挂 `-v /var/lib/rancher`，容器一删所有集群注册信息、用户、权限全丢。
+- `--privileged` 等价于把宿主机 root 交给容器，只适合测试环境；生产应走 Helm，并限制谁能登录承载 Rancher 的机器。
+- 无论哪种方式，**都要锁定版本标签**：`stable` 是滚动标签，会随厂商发布变化，升级行为不可预测。
+- Helm 方式的状态落在**两份**里——etcd（含 CRD）与 `cattle-system` 的 Secret（集群注册 token、证书），备份必须覆盖两者。
 
 ### 3.1 单容器快速体验（Docker 方式）
 
@@ -226,6 +356,33 @@ docker start <容器名>
 
 **恢复顺序**也很关键：先恢复 Rancher Server 并确认它正常启动，再观察下游集群的 Agent 是否自动重连；若长时间重连不上，可以删除下游集群里旧的 `cattle-cluster-agent`，再从 UI 重新生成导入清单执行一次。
 
+```mermaid
+flowchart TD
+    A[备份 Rancher] --> B{部署方式}
+    B -->|Docker 单容器| C["① docker stop 容器<br/>② tar 打包 /opt/rancher/data<br/>③ docker start 容器"]
+    B -->|Helm / 高可用| D["① etcdctl snapshot save<br/>② 导出 cattle-system 的 Secret<br/>③ 记录当前 chart 版本与 values"]
+    C --> E[备份产物: 一个 tar 包]
+    D --> F["备份产物: etcd 快照 + Secret yaml + 版本记录"]
+    E --> G[恢复]
+    F --> G
+    G --> H{恢复方式}
+    H -->|Docker| H1["停容器 → 清空数据目录 → 解压 → 启动"]
+    H -->|Helm| H2["恢复 etcd 快照<br/>→ 重装同版本 chart<br/>→ 恢复 cattle-system Secret"]
+    H1 --> I["确认 Rancher Server 正常启动<br/>UI 可登录、集群列表还在"]
+    H2 --> I
+    I --> J{下游 Agent 自动重连了吗?}
+    J -->|是| K[✅ 恢复完成]
+    J -->|否| L["删除下游旧的 cattle-cluster-agent<br/>→ UI 重新生成导入清单<br/>→ 在下游执行一次 kubectl apply"]
+    L --> K
+```
+
+图解说明：
+
+- 备份前要先**确认备份了哪两份状态**：Helm 方式的 etcd 快照与 `cattle-system` Secret 缺一不可，只有其一会导致恢复后集群列表或认证全丢。
+- **版本记录很重要**：恢复时必须重装**与备份时相同版本**的 chart，跨版本恢复会因数据库迁移脚本不连续而失败。
+- 恢复顺序不能颠倒：先让 Server 起来，再看 Agent——Agent 是主动回连的，Server 不健康时它们会一直重试。
+- 「删掉旧 Agent 重新导入」是最后手段，因为会丢失 Agent 侧缓存的集群凭据，但通常比重建整个 Rancher 便宜得多。
+
 ### 7.3 升级
 
 升级是 Rancher 运维里最容易出事故的环节，原则有三条：
@@ -249,6 +406,38 @@ helm upgrade rancher rancher-stable/rancher \
 ```
 
 升级完成后重点确认：local 集群状态为 Active、所有下游集群仍为 Active、`cattle-cluster-agent` 无反复重启、UI 可正常登录。
+
+```mermaid
+flowchart TD
+    A[想升级 Rancher] --> B["① 查升级矩阵<br/>当前版本 → 目标版本是否直连可达?"]
+    B --> C{支持跳版本吗?}
+    C -->|否| D["② 拆成逐版本路径<br/>2.5 → 2.6 → 2.7"]
+    C -->|是| E
+    D --> E["③ 全量备份<br/>etcd 快照 + cattle-system Secret<br/>+ 记录当前 chart 版本与 values"]
+    E --> F{目标 K8s 版本<br/>在支持范围内?}
+    F -->|否| G["先升 Rancher 或先升 K8s<br/>按官方矩阵顺序"]
+    F -->|是| H["④ helm repo update<br/>helm search repo ... --versions"]
+    H --> I["⑤ helm upgrade --version &lt;目标&gt; --reuse-values"]
+    I --> J{升级成功?}
+    J -->|失败| K["helm rollback 或用备份恢复<br/>（务必先备份）"]
+    J -->|成功| L["⑥ 验收清单"]
+    L --> L1[local 集群 Active]
+    L --> L2[所有下游集群 Active]
+    L --> L3[cattle-cluster-agent 无反复重启]
+    L --> L4[UI 可登录 / kubeconfig 可用]
+    L1 --> M[✅ 完成]
+    L2 --> M
+    L3 --> M
+    L4 --> M
+    G --> E
+```
+
+图解说明：
+
+- 升级是 Rancher 运维里**最容易出事故**的环节，三条铁律：看矩阵、不跳版本、先备份。
+- 「不跳版本」的原因在数据库迁移脚本：每个版本的迁移只覆盖相邻版本，直接跳会因脚本不连续而失败且难以回滚。
+- 升级 Rancher 与升级 Kubernetes 是**两件事**，要按官方矩阵确认顺序——Rancher 版本决定它能管哪些版本的 K8s。
+- 验收不要只看 UI 能登录：下游集群的 Agent 是否稳定、kubeconfig 是否还能用，才是真正影响业务的地方。
 
 ### 7.4 多租户与命名空间组织
 

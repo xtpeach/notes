@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Git常用命令
 
+> **一句话**：先看清（status / diff / log），再落库（add / commit），撤销时分清「改写历史」和「追加反向提交」。
+
 ## 一、使用说明
 
 这份笔记是一份**按场景分组的 Git 命令速查表**。原始记录只列出了命令与一句话注释，这里在保留全部命令的基础上，为每条命令补充了准确的语义、常见变体、输出示例与注意事项。
@@ -24,6 +26,75 @@ Workspace                Index                 HEAD / refs             Remote
 - **远程仓库（Remote）**：托管平台上的另一份仓库，默认名叫 `origin`。
 
 速查原则：**不确定参数时，先 `git <命令> -h`；想看详细文档用 `git help <命令>`**。不同 Git 版本参数有差异，**以具体版本为准**。
+
+### 1.1 命令全景脑图
+
+```mermaid
+mindmap
+  root((git 命令族))
+    建库
+      init
+      clone
+    看清
+      status
+      diff
+      log
+      blame
+      show
+    落库
+      add
+      commit
+      mv / rm
+    撤销
+      restore / checkout -- file
+      reset
+      revert
+      reflog
+    分支与标签
+      branch
+      switch / checkout
+      tag
+      stash
+    合流
+      merge
+      rebase
+      cherry-pick
+    远端
+      remote
+      fetch
+      pull
+      push
+```
+
+图解说明：
+
+- 日常 90% 的操作只落在三组：**看清**（status/diff/log）、**落库**（add/commit）、**远端**（fetch/pull/push）。
+- 「撤销」这一组最危险，因为它们分布在三个不同层次（工作区 / 暂存区 / 历史），用错一个参数就可能丢改动。
+- 脑图里的每一条都可以展开成一串变体参数，**先记住主干，再查 `git <命令> -h`**。
+
+### 1.2 每条命令作用在哪一层
+
+```text
+                    ┌──────────┐   ┌──────────┐   ┌──────────┐   ┌──────────┐
+                    │ 工作区   │   │ 暂存区   │   │ 本地仓库 │   │ 远程仓库 │
+                    │ 磁盘文件 │   │  index   │   │  HEAD    │   │  origin  │
+                    └────┬─────┘   └────┬─────┘   └────┬─────┘   └────┬─────┘
+  status / diff         │              │              │              │
+  ─────────────────────►│─────────────►│─────────────►│              │
+  add                   │─────────────►│              │              │
+  commit                │              │─────────────►│              │
+  restore / checkout -- │◄─────────────│              │              │
+  reset --hard          │◄─────────────│◄─────────────│              │
+  fetch                 │              │              │◄─────────────│  (只更新 origin/*)
+  pull                  │◄─────────────│◄─────────────│◄─────────────│  (fetch + merge)
+  push                  │              │              │─────────────►│
+```
+
+图解说明：
+
+- 箭头方向就是**数据流向**：正向（add → commit → push）逐层前进，逆向（restore → reset → fetch）逐层回退。
+- 「危险的命令」几乎都是**向左回退跨度大**的：`reset --hard` 一次跨三层，`push --force` 直接覆盖远端。
+- `fetch` 是个特例：它看起来是「从远端拿数据」，但**只更新 `origin/*` 引用**，你的工作区与当前分支一根汗毛都不动。
 
 ---
 
@@ -292,6 +363,28 @@ git revert <a>..<b>              # 撤销一段提交
 - `revert` **追加一个新提交**，历史完整保留，适合**已推送到公共分支**的提交。
 - 团队协作中，公共分支上要撤销提交，**优先用 revert**。
 
+### 5.4 撤销命令怎么选
+
+```mermaid
+flowchart TD
+    A[我要撤销] --> B{撤销什么?}
+    B -->|某个文件的未提交改动| C{改动已暂存了吗?}
+    C -->|未暂存| D[git restore file<br/>或 git checkout -- file]
+    C -->|已暂存| E[git restore --staged file<br/>先撤回暂存区]
+    B -->|某次提交| F{提交推送给别人了吗?}
+    F -->|没有，只在本地| G{改动要留着吗?}
+    G -->|留| H[git reset --soft / --mixed]
+    G -->|不留| I[git reset --hard<br/>危险]
+    F -->|推了，或不确定| J[git revert commit<br/>追加反向提交]
+    B -->|误操作后想找回| K[git reflog<br/>+ git reset --hard 哈希]
+```
+
+图解说明：
+
+- 第一刀切在**「撤销的是文件还是提交」**，第二刀切在**「别人见过没有」**——这两个判断决定了一切。
+- 三个「破坏性开关」是 `--hard`、`-D`、`--force`，它们分别丢弃工作区改动、分支、远端历史，执行前都该 `git status` / `git branch -vv` 确认。
+- `git reflog` 是唯一的兜底，但它只记 HEAD 的移动，**救不回从未提交过的工作区内容**。
+
 ---
 
 ## 六、分支与标签
@@ -352,6 +445,27 @@ git push origin --delete v1.0  # 删除远程标签（旧写法：git push origi
 
 > 检出标签后处于 **detached HEAD** 状态：在此状态下提交不属于任何分支，切换分支后可能“丢失”。需要基于标签开发时请 `git checkout -b <new-branch> v1.0`。
 
+```text
+正常状态（HEAD 指向分支，分支指向提交）
+        HEAD ──▶ master ──▶ C3 ── C2 ── C1
+   提交后：master 跟着往前走，提交永远可达
+
+detached HEAD（HEAD 直接指向某个提交，例如检出 v1.0）
+        HEAD ──▶ C3 ◀── v1.0
+        master ──────▶ C1
+   提交后：新提交 C4 只被 HEAD 指着，没有任何分支引用它
+        HEAD ──▶ C4 ── C3
+        master ──────▶ C1
+   一旦切走（git switch master），C4 立刻变成不可达，
+   只能靠 git reflog 短期找回 → 所以要先 git checkout -b <new-branch> v1.0
+```
+
+图解说明：
+
+- 「丢失」不是删除，而是**没有任何引用指向它**，等 `git gc` 时被回收。
+- 检出标签、检出远程跟踪分支（`origin/x`）、检出任意历史哈希，都会进入 detached HEAD。
+- 安全习惯：任何「打算在上面提交」的场景，先用 `-b` 建一个分支把 HEAD 挂住。
+
 ---
 
 ## 七、合并与衍合
@@ -400,6 +514,22 @@ git rebase --skip                  # 跳过当前补丁
 | 是否改写提交哈希 | 否 | 是 |
 | 冲突处理 | 一次性解决 | 可能逐个解决 |
 | 适用 | 公共分支、保留完整历史 | 本地未推送的提交、整理历史 |
+
+```text
+同一组提交的三种结局（起点：master 在 C，feature 有 D、E）
+
+  merge --no-ff              merge（fast-forward）        rebase master
+  A─B─C─────M               A─B─C─D─E                  A─B─C─D'─E'
+     ╲     ╱                      ▲                          ▲
+      D──E                    master                     feature
+      保留分支痕迹              痕迹消失，提交不变           线性，但 D/E 哈希已变
+```
+
+图解说明：
+
+- 三种结果**文件内容完全一样**，差别只在历史图长什么样、以及提交哈希是否改变。
+- fast-forward 之所以会丢痕迹，是因为它只是把 `master` 指针往前挪，没有任何节点记录「这里曾有个分支」。
+- rebase 改变哈希意味着**已推送的分支强推后别人会看到重复提交**，所以它只适合本地未共享的提交。
 
 ---
 
@@ -487,6 +617,32 @@ hint: Updates were rejected because the remote contains work that you do not hav
 
 处理：`git pull`（或 `git fetch` + `git merge`）→ 解决冲突 → 再 `git push`。**不要习惯性用 `--force` 绕过**。
 
+### 8.5 fetch / pull / push 到底动了谁
+
+```mermaid
+sequenceDiagram
+    participant W as 工作区 + 暂存区
+    participant L as 本地分支 master
+    participant RT as origin/master（远程跟踪）
+    participant O as 远端 origin
+    Note over W,O: git fetch origin
+    O->>RT: 下载新对象并更新引用
+    Note over W,L: 工作区、本地分支完全不动（最安全）
+    Note over W,O: git pull
+    O->>RT: fetch
+    RT->>L: merge（或 rebase）进本地分支
+    L->>W: 检出合并后的文件
+    Note over W,O: git push
+    L->>O: 上传本地分支上远端没有的提交
+    O-->>L: 若远端领先则 rejected (fetch first)
+```
+
+图解说明：
+
+- `fetch` 只写 `refs/remotes/origin/*`，`master`、暂存区、工作区一律不动——所以它永远安全，可以放心多次执行。
+- `pull` = `fetch` + `merge`（或 `rebase`），**副作用出现在第二段**：它可能产生合并提交，也可能把冲突带进你的工作区。
+- `push` 被拒时远端是「领先」而不是「错误」，正确出路是 `fetch` 看清差异后再 `merge`/`rebase`，而不是 `--force`。
+
 ---
 
 ## 九、典型示例：一次完整的日常提交与协作
@@ -530,6 +686,33 @@ git push origin v1.1.0
 git branch -d feature-login
 git push origin --delete feature-login
 ```
+
+```mermaid
+flowchart LR
+    A[master 拉最新<br/>pull --ff-only] --> B[开特性分支<br/>checkout -b]
+    B --> C[改代码]
+    C --> D[status / diff 看清楚]
+    D --> E[add -p 逐块暂存]
+    E --> F[commit]
+    F --> G[push -u origin]
+    G --> H{期间远端有更新?}
+    H -->|是| I[fetch origin<br/>看清差异]
+    I --> J[merge 或 rebase]
+    J --> K{有冲突?}
+    K -->|是| L[手改 → add → commit]
+    K -->|否| M[push]
+    L --> M
+    H -->|否| M
+    M --> N[合回主干<br/>merge --no-ff]
+    N --> O[打标签发布<br/>tag + push tag]
+    O --> P[清理分支<br/>branch -d + push --delete]
+```
+
+图解说明：
+
+- 这张图就是日常开发的完整闭环，**每一步都对应前面某一节的命令**，可以当作复习路线。
+- 三个「回看」动作（status / diff / fetch）被刻意放在危险动作之前，先看清再动手是避免丢数据的关键。
+- 冲突是循环里的一个分支而非终点：解决后照常 `add` + `commit`，流程继续往前走。
 
 ---
 

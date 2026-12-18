@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # 首次提交
 
+> **一句话**：六条命令走完「建库 → 暂存 → 提交 → 关联远端 → 推送」，这条链路就是 Git 日常工作的全部骨架。
+
 首次提交
 
 ## 一、背景与前置准备
@@ -73,7 +75,64 @@ Windows 上装好 Git 后会得到几个入口：
 - **commit（提交）**：一次快照。每个提交有唯一 SHA-1 哈希、父提交指针、作者、时间戳和提交信息。它是只读的，改历史只能通过新增提交（或 rebase / reset 重写）实现。
 - **remote（远端别名）**：`origin` 只是远端地址的别名。可以用 `git remote add <别名> <URL>` 任意起名，`origin` 是约定俗成的默认值。
 
+```text
+   首次提交的六步，落在四个区域上：
+
+   ┌──────────┐   ┌──────────┐   ┌──────────┐   ┌──────────┐
+   │  工作区  │   │  暂存区  │   │ 本地仓库 │   │ 远端仓库 │
+   │  磁盘文件│   │  index   │   │  HEAD    │   │  origin  │
+   └────┬─────┘   └────┬─────┘   └────┬─────┘   └────┬─────┘
+        │              │              │              │
+  ①git init ───────────┴──────────────▶│  生成 .git   │
+        │              │              │              │
+  ②git add . ─────────▶│              │              │
+        │              │              │              │
+  ③git commit ───────────────────────▶│  root-commit │
+        │              │              │              │
+  ④git remote add origin ────────────────────────────▶│  只记地址，不传数据
+        │              │              │              │
+  ⑤git push -u origin master ────────────────────────▶│  上传对象 + 建立跟踪
+```
+
+图解说明：
+
+- `git init` 不搬数据，它只是**造出本地仓库这个容器**；`git remote add` 同样只记地址，不产生任何网络传输。
+- 真正搬运数据的是 `add`（工作区→暂存区）、`commit`（暂存区→本地仓库）、`push`（本地→远端）这三条。
+- 首次提交之所以只有六步，是因为还没有分支、没有冲突、没有历史；后面所有日常操作都是这张图的变体。
+
 ## 三、详细步骤
+
+```mermaid
+flowchart TD
+    A[cd 进入项目目录] --> B[git init<br/>生成 .git]
+    B --> C[先写好 .gitignore<br/>再 add，否则会提交产物]
+    C --> D[git add .]
+    D --> E[git commit -m first commit]
+    E --> F{提示 Author identity unknown?}
+    F -->|是| G[git config --global user.name / user.email<br/>再重新 commit]
+    F -->|否| H[git remote add origin URL]
+    G --> H
+    H --> I{提示 remote origin already exists?}
+    I -->|是| J[git remote set-url origin URL]
+    I -->|否| K[git push -u origin master]
+    J --> K
+    K --> L{提示 src refspec master does not match any?}
+    L -->|是| M[检查是否忘了 commit<br/>或分支其实叫 main]
+    L -->|否| N{提示 rejected fetch first?}
+    N -->|是| O[远端建仓时勾了 README<br/>pull --allow-unrelated-histories]
+    N -->|否| P{要求输入密码?}
+    P -->|是| Q[填 Personal Access Token<br/>不是账号密码]
+    P -->|否| R[推送成功 ✅]
+    Q --> R
+    M --> K
+    O --> K
+```
+
+图解说明：
+
+- 这张图是六步命令加上**每个岔路口的典型报错**，照着走可以一次跑通而不必来回搜索。
+- 最关键的两条「先做」是：**先写 `.gitignore` 再 add**、**先确认远端是空仓库再 push**。
+- 报错不是失败而是提示：Git 把下一步该做什么都写在 `hint:` 里，读提示比背命令更省事。
 
 ### 第一步：进入项目目录
 
@@ -108,6 +167,34 @@ Initialized empty Git repository in D:/MYFILE/graduation/study/项目程序/.git
 ```
 
 `.git` 目录里就是 Git 的全部「大脑」：`config`（本仓库配置）、`HEAD`（当前分支指针）、`objects/`（对象库）、`refs/`（分支与标签指针）、`index`（暂存区）。**整个目录删掉就等于放弃版本控制**，但文件本身不受影响；备份仓库时要连同它一起备份。
+
+```text
+   项目目录/
+   ├── .git/                     ← 删掉它 = 放弃版本控制，文件本身不受影响
+   │   ├── config                ← 本仓库配置（user、remote origin 等）
+   │   ├── HEAD                  ← 当前分支指针，内容如 ref: refs/heads/master
+   │   ├── index                 ← 暂存区：下一次提交要包含哪些文件与版本
+   │   ├── objects/              ← 对象库：blob / tree / commit / tag
+   │   │   ├── 3f/2a9d1...       （按哈希前两位分目录）
+   │   │   └── pack/             （压缩后的 pack 文件）
+   │   ├── refs/
+   │   │   ├── heads/master      ← 本地分支
+   │   │   ├── remotes/origin/…  ← 远程跟踪分支
+   │   │   └── tags/             ← 标签
+   │   ├── logs/                 ← reflog 的文本日志
+   │   └── hooks/                ← 钩子脚本（pre-commit 等）
+   ├── .gitignore                ← 必须在 add 之前写好
+   ├── README.md
+   └── src/…
+
+   提交一次之后：objects/ 里多了 1 个 commit + 1 个 tree + N 个 blob
+```
+
+图解说明：
+
+- `.git` 是**仓库本体**，工作区只是它的「检出视图」；所以备份要连 `.git` 一起备份。
+- 五个关键文件各司其职：`HEAD` 指分支、`refs/` 指提交、`index` 是暂存区、`objects/` 是内容、`config` 是设置。
+- 手动改 `.git` 内部文件几乎必出问题（尤其是 `objects/` 与 `index`），要改配置请用 `git config` 而不是直接编辑。
 
 如果希望指定默认分支名，可以这样写：
 
@@ -216,6 +303,45 @@ git config --global user.email "you@example.com"
 
 括号里的 `root-commit` 表示这是没有父提交的第一个提交。
 
+```text
+   首次提交产生了什么（对象模型）
+
+   refs/heads/master
+          │
+          ▼
+   ┌──────────────────────────────┐
+   │ commit 1a2b3c4  (root-commit)│
+   │  tree    : 8f3c2d1           │──┐
+   │  parent  : （无，这是首个）   │  │
+   │  author  : Vivian …          │  │
+   │  date    : …                 │  │
+   │  message : "first commit"    │  │
+   └──────────────────────────────┘  │
+                                     ▼
+                        ┌────────────────────────┐
+                        │ tree 根目录            │
+                        │  100644 README.md  → a1│──┐
+                        │  040000 src       → b2│──┼─┐
+                        └────────────────────────┘  │ │
+                                     │              │ │
+                        ┌────────────┘              │ │
+                        ▼                           ▼ ▼
+                  ┌──────────────┐          ┌──────────────┐
+                  │ blob a1      │          │ tree b2 src/ │
+                  │ "…README…"   │          │  main.py → c3│
+                  └──────────────┘          └──────┬───────┘
+                                                   ▼
+                                            ┌──────────────┐
+                                            │ blob c3      │
+                                            └──────────────┘
+```
+
+图解说明：
+
+- `commit` 只记录「元信息 + 指向哪个 tree」，真正的文件内容存在 `blob` 里；`tree` 负责把文件名映射到 blob。
+- **首次提交没有 parent**，所以输出里带 `root-commit`；之后每次提交都会指向前一个 commit，形成链条。
+- 提交一旦生成就是不可变的；要「改」只能新增提交，或者用 reset / rebase 造出新的提交替换它。
+
 ### 第五步：关联远端
 
 ```bash
@@ -291,6 +417,34 @@ ssh -T git@github.com          # 验证连通
 git config --global credential.helper manager   # Windows
 git config --global credential.helper store     # 明文存 ~/.git-credentials，不推荐
 ```
+
+```mermaid
+sequenceDiagram
+    participant G as git push（HTTPS）
+    participant C as 凭据助手
+    participant S as GitHub
+    Note over G,S: 方案 1：Credential Manager（推荐）
+    G->>C: 需要凭据
+    C->>S: 弹出浏览器做设备授权（OAuth）
+    S-->>C: 令牌存入系统凭据库
+    C-->>G: 提供令牌
+    G->>S: 携带令牌推送 ✅
+    Note over G,S: 方案 2：Personal Access Token
+    G->>S: 首次推送，要求用户名/密码
+    S-->>G: 401（账号密码已不被接受）
+    Note over G: 密码框里粘贴 PAT（建议 fine-grained + 最短有效期）
+    G->>S: 携带 PAT 推送 ✅
+    Note over G,S: 方案 3：SSH
+    Note over G: 先 ssh-keygen 生成密钥对<br/>公钥贴到 Settings → SSH and GPG keys
+    G->>S: SSH 握手 + 私钥签名
+    S-->>G: 认证通过，长期免密 ✅
+```
+
+图解说明：
+
+- 三种方案的差别在于**凭据存在哪、怎么续期**：Credential Manager 交给系统凭据库最省心，PAT 需要自己管有效期，SSH 配一次长期有效。
+- 无论哪种，**都不要把令牌/私钥提交进仓库**；一旦误提交，先撤销凭据本身，再谈清理历史。
+- `credential.helper = store` 是明文落盘（`~/.git-credentials`），只适合个人机器；公共构建机上应使用内存缓存或系统凭据库。
 
 ## 五、完整流程示例（带输出）
 
@@ -431,6 +585,50 @@ git push -u origin master     # 本地仓库 → 远端仓库，并建立跟踪�
 其中「分区」的思想（工作区 / 暂存区 / 本地 / 远端）比命令本身更重要：理解了数据在这四个位置之间怎么流动，后面的撤销（`restore` / `reset` / `revert`）、分支、合并、变基都只是在同一张图上移动指针而已。
 
 实践上还要额外记住三件事：提交前先写好 `.gitignore`；HTTPS 推送要用令牌而不是账号密码；远端仓库不要预先勾选 README，以免首次推送多出合并历史这一步。
+
+```mermaid
+mindmap
+  root((首次提交))
+    前置
+      注册 GitHub 账号
+      开启 2FA
+      装当前稳定版 Git
+      创建空仓库不要勾 README
+    六步
+      cd 进入目录
+      git init
+      git add .
+      git commit -m
+      git remote add origin URL
+      git push -u origin master
+    核心概念
+      四个区域
+      commit 是不可变快照
+      origin 只是别名
+      -u 建立跟踪关系
+    必做配置
+      user.name / user.email
+      提交前写好 gitignore
+      core.autocrlf
+      core.quotepath false
+    认证
+      密码已被废弃
+      Credential Manager
+      Personal Access Token
+      SSH 密钥对
+    常见报错
+      src refspec 不匹配
+      remote origin already exists
+      rejected fetch first
+      大文件超限用 LFS
+      中文文件名八进制转义
+```
+
+图解说明：
+
+- 六步是骨架，其余五支都是围绕它「少走弯路」的注意事项。
+- 「前置」里最容易被忽略的是**创建空仓库不勾 README**——勾了就会在首次推送时多出一次无关历史合并。
+- 「认证」分支说明今天的首次提交与旧教程的最大差异：密码推送已经不存在了，必须准备令牌或 SSH。
 
 ## 相关笔记
 

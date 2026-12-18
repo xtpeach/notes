@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Python<Linux 环境升级>
 
+> **一句话**：源码升级 Python 的骨架只有四步——**装 `-devel` 依赖 → 解包 → `./configure --prefix` + `make && make install` → 建软链接**；其中 `--prefix` 与 `ln -s` 的路径必须严格一致，否则得到一个指向不存在文件的悬空链接，而覆盖 `/usr/bin/python` 还会连带把 yum 等系统工具打挂。
+
 ## 一、背景与适用场景
 
 Linux 发行版（尤其是 CentOS 7 这类生命周期较长的企业级系统）自带的 Python 通常是 2.7 或较老的 3.x 版本，版本落后会带来两个现实问题：
@@ -28,6 +30,38 @@ ln -s /usr/local/python3/bin/pip3.10 /usr/bin/pip
 ```
 
 这六行里藏着本次升级的完整骨架：装编译依赖 → 解包源码 → 指定安装前缀编译安装 → 备份系统 Python → 用软链接把新版本「顶」到系统路径上。下面逐条展开。
+
+```mermaid
+flowchart TD
+    subgraph 阶段一 准备
+        A1[yum install gcc gcc-c++ openssl-devel zlib*]
+        A2[python -V / which python<br/>确认起点与被 mv 的对象]
+    end
+    subgraph 阶段二 编译安装
+        B1[tar -xf 源码包]
+        B2[./configure --prefix=/usr/local/python]
+        B3[make && make install]
+        B4[体检 import ssl zlib bz2 lzma sqlite3]
+    end
+    subgraph 阶段三 切换
+        C1[mv /usr/bin/python<br/>/usr/bin/python_old]
+        C2[ln -s 新 python3.10<br/>到 /usr/bin/python]
+        C3[ln -s 新 pip3.10<br/>到 /usr/bin/pip]
+    end
+    subgraph 阶段四 收尾
+        D1[python -V / pip -V / which python]
+        D2[修 yum 的 shebang 或整体回滚]
+    end
+    A1 --> A2 --> B1 --> B2 --> B3 --> B4 --> C1 --> C2 --> C3 --> D1 --> D2
+    B4 -.体检不通过.-> A1
+    D1 -.系统工具异常.-> D2
+```
+
+图解说明：
+
+- 四个阶段之间是**严格串行**的，但只有阶段二存在「回头路」——体检失败可以回到阶段一补依赖重编，其余阶段一旦执行就难以无损撤销。
+- 阶段三的两步顺序不能颠倒：先 `mv` 备份再 `ln -s`，反了会把新链接直接覆盖掉或者建出一个指向自己的循环链接。
+- 虚线是两条最常见的返工路径：**体检不过回补依赖**、**系统工具异常走修复或回滚**。原文只记录了成功路径，返工路径才是实际耗时的大头。
 
 ## 二、核心概念
 
@@ -62,6 +96,32 @@ gcc --version
 make --version
 ```
 
+「隐性缺失」的时间线值得单独画出来——它解释了为什么问题总在很久以后才暴露：
+
+```mermaid
+sequenceDiagram
+    participant S as 系统
+    participant C as configure
+    participant M as make / make install
+    participant R as 运行期（业务代码）
+    Note over S,R: 缺 openssl-devel 的情况
+    S->>C: 环境里没有 openssl 头文件
+    C->>C: 探测失败，_ssl 标记为「跳过」
+    C-->>M: 生成 Makefile（不含 _ssl）
+    M->>M: 编译其余模块
+    M-->>R: 安装完成，python -V 一切正常
+    Note over R: 此时看起来完全成功
+    R->>R: import ssl
+    R-->>S: ModuleNotFoundError（几天后才发现）
+    Note over R: 或者 pip 联网时报证书错误
+```
+
+图解说明：
+
+- 整条链路上**没有任何一步会主动报错**：configure 只是「跳过」，make 只是「不编译」，install 只是「装了个残缺品」。
+- 唯一暴露时机是运行期 `import`，而那通常发生在业务代码里，因此「装的时候好好的，跑起来挂了」是源码安装最典型的体验。
+- 破解办法只有一个：**装完立刻自检**（`import ssl, zlib, bz2, lzma, sqlite3`），把问题挡在交付之前，而不是等到线上。
+
 ### 2.2 源码包与解包
 
 Python 官方源码包有两种常见压缩格式：`Python-x.y.z.tgz`（gzip）和 `Python-x.y.z.tar.xz`（xz）。原文只写了 `tar -xf`，没有给出具体参数，这是最安全也最通用的写法——`tar` 会根据文件后缀自动选择解压器（前提是系统已安装 `xz-utils` / `bzip2`）。
@@ -90,6 +150,36 @@ tar xvf Python-3.10.x.tar.xz    # xz 格式
 
 **关键点：`--prefix` 一旦指定，`make install` 就不会往 `/usr/bin`、`/usr/lib` 这些系统目录写任何东西**，新 Python 与系统 Python 互不干扰。
 
+`--prefix` 决定的一棵目录树，以及它与系统目录的关系：
+
+```text
+--prefix=/usr/local/python3
+        │
+        ├── bin/          python3.10  python3  pip3.10  pip3  pip
+        │                    ▲           ▲      ▲
+        │                    │           │      └── ln -s 建的同目录链接
+        │                    │           └───────── 同上
+        │                    └───────────────────── 真实二进制（带小版本号）
+        ├── lib/python3.10/          标准库
+        │        └── site-packages/  第三方包落点（pip install 写这里）
+        └── include/python3.10/      头文件（编译 C 扩展时用）
+
+系统目录（完全不受影响）
+  /usr/bin/python      ← 系统原版 Python 2.7.5（本次不覆盖）
+  /usr/lib/python2.7/  ← 系统包与 yum 依赖的模块
+
+        ┌──────────────────────────────────────────────┐
+        │ 只有显式执行 ln -s 才会跨目录建立指向关系      │
+        │ /usr/bin/python ──► /usr/local/python3/bin/… │
+        └──────────────────────────────────────────────┘
+```
+
+图解说明：
+
+- `--prefix` 的作用边界非常清晰：**装的东西全在树里，一行都不写进系统目录**。这正是「源码安装不破坏系统」的根本原因。
+- 真正把两个世界连起来的是后面手工执行的 `ln -s`，也就是风险全部来自这一步，而不是编译本身。
+- 注意编译产物的真实文件名带小版本号（`python3.10`），`python3`、`pip` 之类的通用名都是链接。`ln -s` 时写错目标名就会得到悬空链接。
+
 之后通过软链接让系统在命令行敲 `python` 时找到新版本：
 
 ```bash
@@ -105,6 +195,42 @@ ln -s /usr/local/python3/bin/pip3.10 /usr/bin/pip
 
 > **原文中的路径不一致需要注意**：`configure` 阶段写的是 `--prefix=/usr/local/python`，而软链接阶段引用的是 `/usr/local/python3/bin/python3.10`。这两处前缀不同，说明原文是两次不同操作的记录拼接。要么把 `configure` 改成 `--prefix=/usr/local/python3`，要么把软链接改成 `/usr/local/python/bin/python3.10`，**两者必须保持一致**，否则 `ln -s` 会创建一个指向不存在路径的「悬空链接」，此时执行 `python` 会报 `No such file or directory`。
 
+悬空链接是怎么产生的：
+
+```text
+情况 A：前缀不一致（原文的问题）
+  configure --prefix=/usr/local/python      → 真实文件在 /usr/local/python/bin/python3.10
+  ln -s /usr/local/python3/bin/python3.10   → 指向一个不存在的路径
+        │
+        ▼
+  /usr/bin/python ──► /usr/local/python3/bin/python3.10   ✗ 不存在
+        │
+        ▼
+  $ python
+  bash: /usr/bin/python: No such file or directory
+
+情况 B：前缀一致（正确）
+  configure --prefix=/usr/local/python3     → 真实文件在 /usr/local/python3/bin/python3.10
+  ln -s /usr/local/python3/bin/python3.10   → 指向真实存在的文件
+        │
+        ▼
+  /usr/bin/python ──► /usr/local/python3/bin/python3.10   ✓ 存在
+        │
+        ▼
+  $ python -V
+  Python 3.10.x
+
+情况 C：文件名写错（同样悬空）
+  真实文件名是 python3.10，却写成 ln -s .../bin/python  →  ✗
+  或目标本该是 bin/python3.10，却写成 bin/python3.1      →  ✗
+```
+
+图解说明：
+
+- `ln -s` **不会校验目标是否存在**——它只负责把箭头画上去，所以命令执行成功不代表链接可用，这是最容易误判的一点。
+- 报错信息 `No such file or directory` 出现在 `/usr/bin/python` 上，而不是链接指向的路径，容易让人以为 `/usr/bin` 出问题；实际要 `ls -l /usr/bin/python` 看箭头、再 `ls /usr/local/python3/bin/` 核对真实文件名。
+- 预防办法：建链接前先执行一次 `ls /usr/local/python3/bin/`，把真实文件名复制粘贴进 `ln -s`，不要凭记忆敲。
+
 ### 2.4 为什么不推荐直接覆盖系统 Python
 
 `/usr/bin/python` 在不少发行版上是被系统工具硬编码引用的，例如：
@@ -119,6 +245,35 @@ ln -s /usr/local/python3/bin/pip3.10 /usr/bin/pip
 - 或者干脆用 `pyenv`、`conda` 等版本管理工具，把版本选择权交给项目。
 
 原文的 `mv + ln -s` 方案属于「简单粗暴但有效」的类型，**适合能接受系统工具失效、且知道如何手工修复的测试环境**，生产环境请优先考虑非侵入式方案。
+
+```mermaid
+flowchart LR
+    subgraph 侵入式
+        I1[mv /usr/bin/python 备份] --> I2[ln -s 到 /usr/bin/python]
+        I2 --> I3[系统工具全部改走新解释器]
+        I3 --> I4[yum / firewalld / ansible<br/>可能 SyntaxError]
+        I4 --> I5[手工改 shebang 或回滚]
+    end
+    subgraph 非侵入式
+        N1[不动 /usr/bin/python] --> N2[ln -sf 新版本<br/>到 /usr/local/bin/python3.10]
+        N2 --> N3[显式用 python3.10 调用]
+        N3 --> N4[yum 等系统工具完全不受影响]
+    end
+    subgraph 版本管理
+        P1[alternatives 注册多版本] --> P2[update-alternatives 切换]
+        P2 --> P3[可随时切回<br/>切换有全局影响]
+    end
+    subgraph 虚拟环境
+        V1[python3.10 -m venv .venv] --> V2[项目内 PATH 前置]
+        V2 --> V3[只影响当前项目<br/>最推荐的日常方案]
+    end
+```
+
+图解说明：
+
+- 四种方案的影响面从大到小：**覆盖系统 python > alternatives 全局切换 > /usr/local/bin 便捷链接 > 项目级 venv**。生产环境应尽量往右选。
+- 非侵入式之所以安全，是因为 `/usr/local/bin` 虽在 `PATH` 中优先，但只要不建名为 `python` 的链接，系统脚本写死的 `/usr/bin/python` 就永远指向原版。
+- venv 是日常开发的默认答案：它连「哪个 python」这个问题都交给项目自己回答，彻底消除多版本打架。
 
 ## 三、详细操作流程
 
@@ -189,6 +344,28 @@ ls /usr/local/python3/bin/
 ```
 
 第二条命令是一次有效的「完整性体检」：能成功 `import` 说明 `openssl-devel`、`zlib-devel`、`bzip2-devel`、`xz-devel`、`sqlite-devel` 都已生效。任何一个报 `ModuleNotFoundError`，都说明对应依赖缺失，应当补装后重编译，而不是将就使用。
+
+体检命令与其覆盖面的对照：
+
+```text
+import ssl       ← openssl-devel     缺失 → pip 无法联网（TLS）、hashlib 不完整
+import zlib      ← zlib-devel        缺失 → zipimport 报错、pip 无法引导
+import bz2       ← bzip2-devel       缺失 → 无法解压 .tar.bz2 类归档
+import lzma      ← xz-devel          缺失 → 无法处理 .tar.xz（源码包常用格式）
+import sqlite3   ← sqlite-devel      缺失 → Django/Flask 默认内置库不可用
+import readline  ← readline-devel    缺失 → 交互式解释器没有方向键历史
+import ctypes    ← libffi-devel      缺失 → 部分 C 绑定库安装/运行失败
+import _tkinter  ← tk-devel          缺失 → GUI 相关脚本报错
+
+输出 "deps ok"  →  上面这些依赖全部就位
+任何一条 ModuleNotFoundError  →  记下模块名，补对应 -devel 后重走 configure
+```
+
+图解说明：
+
+- 这条命令的价值在于**一次覆盖多个扩展**，避免「装完以为成功、线上逐个爆雷」。加进部署脚本配合 `set -e` 效果最好。
+- 顺序上建议把 `ssl`、`zlib` 放最前，它们影响 `pip` 本身——缺了它们连补依赖都做不到。
+- `readline`、`_tkinter` 属于「不影响服务端运行但影响开发体验」的扩展，是否必须取决于用途；`ssl`、`zlib`、`sqlite3` 则基本是刚需。
 
 ### 3.6 备份旧版本并建立软链接
 
@@ -281,6 +458,36 @@ vi /usr/bin/yum
 同时检查 `/usr/bin/yum-config-manager`、`/usr/libexec/urlgrabber-*` 等相关脚本是否也需要同样处理。
 
 ## 五、常见问题与注意事项
+
+先给一张按症状定位的决策树：
+
+```mermaid
+flowchart TD
+    A[升级后出问题] --> B{执行的命令报什么?}
+    B -->|python: No such file or directory| C[ls -l /usr/bin/python<br/>看箭头指向]
+    C --> C1[指向不存在路径<br/>= 悬空链接]
+    C1 --> C2[核对 --prefix 与 ln -s<br/>核对真实文件名是否带版本号]
+    B -->|configure 报找不到 openssl| D[只装了 openssl<br/>没装 openssl-devel]
+    D --> D1[补 -devel 后重新 configure]
+    B -->|ZipImportError zlib not available| E[缺 zlib-devel]
+    E --> E1[补装后必须重新 configure<br/>只重跑 make install 无效]
+    B -->|pip 报 SSL 证书错误| F[_ssl 缺失或 OpenSSL 版本过低]
+    F --> F1[补 openssl-devel 后重编译]
+    B -->|yum 报 SyntaxError| G[系统 python 被换成 3.x]
+    G --> G1[改 /usr/bin/yum 首行 shebang<br/>或直接回滚]
+    B -->|装包权限不足| H[非 root 执行 make install / ln -s]
+    H --> H1[加 sudo 或改用用户级方案]
+    B -->|敲 python 跑的不是预期版本| I[which -a python<br/>看 PATH 中所有候选]
+    I --> I1[调整 PATH 顺序<br/>或改用显式版本名]
+```
+
+图解说明：
+
+- 每个分支都对应「**一条命令就能验证**」的判据：`ls -l` 看链接、`which -a` 看候选、`php -m` 式的 `import` 体检看扩展。
+- 悬空链接与 PATH 抢占是两类「命令成功了但结果不对」的问题，最需要先建立「用 `ls -l` / `which -a` 追指针」的排查习惯。
+- 编译期问题几乎全部归到「`-devel` 没装齐」，而**补完之后必须重新 configure**，这一点是源码安装里最容易做错的动作。
+
+
 
 1. **`ln -s` 之后执行 `python` 报 `No such file or directory`**。这是典型的悬空链接：源路径不存在。用 `ls -l /usr/bin/python` 看箭头指向，再 `ls /usr/local/python3/bin/` 核对真实文件名。注意**编译安装出的二进制名是带版本号的**（`python3.10`），不是 `python`。
 2. **`configure` 报找不到 `openssl`**。多半是只装了 `openssl` 而没装 `openssl-devel`，后者提供头文件。

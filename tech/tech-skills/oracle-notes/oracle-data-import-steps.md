@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Oracle<导数据操作步骤>
 
+> **一句话**：Oracle 导数据就是「建表空间 → 建用户授权 → EXP 导出 → IMP 导入 → 锁杀删」五步，最容易翻车的三处是**目录权限与配额、OWNER/TABLES 参数互斥、源目字符集不一致**。
+
 ## 一、背景与整体流程
 
 在 Oracle 上「导数据」（把一套库的结构和数据搬到另一套库）通常按四步走：
@@ -17,6 +19,50 @@ source: OneNote 本地全文索引导出
 4. **清理**——删掉临时用户、临时表空间。
 
 本篇按这个顺序记录一次真实操作里用到的全部命令，并补充每一步的原理、预期输出与常见坑。
+
+### 1.1 整体流程全景
+
+```mermaid
+flowchart TD
+    A[源库: 业务数据在线] --> B[EXP 导出 dmp<br/>加 LOG 参数]
+    B --> C[拷贝 dmp 到目标机器]
+    C --> D[目标库: 建表空间<br/>datafile 目录权限就绪]
+    D --> E[建用户 + 授权<br/>DBA / ANY / 配额]
+    E --> F[IMP 导入 dmp<br/>加 LOG 参数]
+    F --> G{抽查数据量与内容}
+    G -->|不一致| H[查字符集 / 约束冲突 / 日志]
+    H --> F
+    G -->|一致| I[锁账号 → 杀会话 → drop user cascade]
+    I --> J[drop tablespace including contents and datafiles]
+    J --> K[迁移完成]
+```
+
+图解说明：
+
+- 顺序不可颠倒：表空间必须先于用户（用户要指定默认表空间），用户必须先于导入（dmp 要有地方落）。
+- 导出与导入两端各留一份 `LOG`，是事后唯一能追溯「哪张表没导进去」的线索。
+- 最后两步是**不可逆**的，务必在抽查数据量一致之后执行。
+
+### 1.2 exp/imp 与数据泵的位置关系
+
+```text
+                客户端工具                          服务端作业
+        ┌────────────────────────┐        ┌────────────────────────┐
+        │  EXP / IMP             │        │  EXPDP / IMPDP         │
+        │  客户端进程直接读写     │        │  由数据库后台作业执行   │
+        │  dmp 文件在客户端本地   │        │  dmp 文件在 DIRECTORY  │
+        │  无并行、无断点续传     │        │  支持并行、STOP_JOB    │
+        │  存量脚本与历史 dmp     │        │  新项目的推荐方案       │
+        └────────────────────────┘        └────────────────────────┘
+                    ▲                                  ▲
+                    └──── 同一份 dmp 生态，11g 起两者并存 ────┘
+```
+
+图解说明：
+
+- 关键差别是**文件落在哪一端**：exp/imp 的 dmp 在执行命令的客户端机器上；数据泵的 dmp 在数据库服务器上，由 `DIRECTORY` 对象指向的目录决定。
+- 数据泵能并行、能中断续跑、能只导元数据；exp/imp 唯一的优势是兼容历史 dmp 文件。
+- 两者**不能互相读取**对方的 dmp 文件（exp 导出的不能 impdp 导入），选型时先确认手头 dmp 是谁导的。
 
 先说明一个格式问题：原文里命令写作 `$EXP`、`$IMP`，前面的 `$` 是 **shell 提示符**（PowerShell/bash 会把 `$` 画在行首），真正要敲的命令是 `EXP` / `IMP`。另外 `EXP`/`IMP` 是**客户端工具**（`exp.exe` / `imp.exe`，Linux 下是 `exp` / `imp`，大小写不敏感），必须在装好 Oracle 客户端的机器上执行，而不是在 SQL*Plus 里敲。
 
@@ -112,6 +158,36 @@ GRANT SELECT ANY DICTIONARY TO bdcdj_platform;
 alter user bdcdj_platform quota unlimited on bdcdj_platform;
 ```
 
+### 3.4 表空间、数据文件、用户三者的关系
+
+```text
+   逻辑层                物理层                    权限层
+ ┌──────────┐        ┌──────────────┐        ┌───────────────┐
+ │ 表空间    │ 1 ───► │ 数据文件 .dbf │        │ 用户/角色      │
+ │ BDCDJ_   │  n     │ D:\app\...dbf│        │ bdcdj_platform│
+ │ PLATFORM │        │ size 500M    │        │  · CONNECT     │
+ └──────────┘        │ autoextend   │        │  · RESOURCE    │
+      ▲              └──────────────┘        │  · DBA          │
+      │ default tablespace                   │  · ANY 权限     │
+      │                                      └───────────────┘
+ ┌──────────┐                                      ▲
+ │ 用户      │ ────────────── quota ────────────────┘
+ │ bdcdj_   │   （有 RESOURCE 也不等于有配额！）
+ │ platform │
+ └──────────┘
+
+ 三个独立卡点，缺一个都导入失败：
+   ① OS 目录权限  →  oracle 用户对 dbf 所在目录可写   （否则 ORA-01119）
+   ② 表空间空间  →  autoextend / maxsize 是否够       （否则 ORA-01536）
+   ③ 用户配额    →  quota unlimited on 表空间         （否则 ORA-01950）
+```
+
+图解说明：
+
+- 三层是**独立**的：建了表空间不等于用户能写，有 `RESOURCE` 角色也不等于有配额，目录权限更是 OS 层的问题。
+- 报错能直接定位层级：`ORA-01119` 是 OS 目录权限，`ORA-01950` 是配额，`ORA-01536` 是表空间空间不足。
+- 生产环境别用 `maxsize unlimited`——磁盘被撑满后连实例都可能挂起，建议设上限并配监控。
+
 ## 四、第三步：导出、导入 dmp 数据文件（即数据备份）
 
 ### 4.1 EXP 导出
@@ -149,6 +225,32 @@ $EXP bdcdj_typt/bdcdj_typt@orcl tables=(ba_rzjl) file=E:\ba_rzjl.dmp owner=(gaof
 ```
 
 关于 `tables=(xxx%)` 里的通配符：原始 exp/imp 的 `TABLES` 参数是否支持 `%` 通配与具体版本有关，**以具体版本工具文档为准**；稳妥做法是显式列出表名，或改用数据泵（`EXPDP` 的 `TABLES`/`INCLUDE` 对通配支持更明确）。
+
+#### EXP 导出范围怎么选
+
+```mermaid
+flowchart TD
+    A[要导出什么范围?] --> B{整个库?}
+    B -->|是| C["FULL=Y<br/>需 EXP_FULL_DATABASE 角色"]
+    B -->|否| D{整个 schema?}
+    D -->|是| E["OWNER=(schema1,schema2)"]
+    D -->|否| F{指定若干表?}
+    F -->|是| G["TABLES=(t1,t2)"]
+    F -->|否| H[先用 SQL 查表名<br/>再显式列进 TABLES]
+    E --> X{只要结构?}
+    G --> X
+    C --> X
+    X -->|是| Y["ROWS=N"]
+    X -->|否| Z[默认导结构+数据]
+    E -.->|✗ 互斥| G
+    G -.->|✗ 互斥| E
+```
+
+图解说明：
+
+- `OWNER` 与 `TABLES` 描述的是两种正交的范围维度，工具不接受同时出现，图中虚线表示互斥关系。
+- 无论选哪条分支，都建议同时加 `LOG=`；没有日志时「导出成功」只能靠最后一行输出判断，失败原因无处可查。
+- `FULL=Y` 需要 `EXP_FULL_DATABASE` 角色，普通账号用不了，这也是「先建账号再导」的另一个理由。
 
 导出成功的典型输出（节选）：
 
@@ -224,6 +326,58 @@ Import terminated successfully with warnings.
 
 `with warnings` 在导入里很常见——多数是「索引已存在」「约束已存在」这类无害提示，但也要逐条确认。
 
+#### 导入过程的对象创建顺序
+
+```mermaid
+sequenceDiagram
+    participant C as 客户端 imp 进程
+    participant S as 目标库实例
+    participant T as 表空间/数据文件
+    C->>S: 连接目标库（用户名/口令@连接串）
+    S-->>C: 认证通过，输出字符集信息
+    C->>S: 创建用户对象定义（同义词、类型、序列）
+    S-->>C: . importing XXX's objects into YYY
+    C->>T: 建表 + 分配区（需 quota 与空间）
+    T-->>C: 空间不足 → ORA-01536 / 无配额 → ORA-01950
+    C->>S: 批量插入数据（Conventional Path）
+    S-->>C: N rows imported
+    C->>S: 建索引、约束、触发器
+    S-->>C: 已存在 → IMP-00015 / 唯一冲突 → ORA-00001
+    C-->>S: Import terminated successfully with warnings
+```
+
+图解说明：
+
+- 导入是「先结构、后数据、再索引约束」的三段式，**索引在数据之后建**——这也是导数据比逐表 insert 快的原因之一。
+- 中途任何一步失败都不会整体回滚：imp 默认逐对象提交，失败点之前的数据已经落库，重跑会撞上「对象已存在」。
+- `with warnings` 出现在最后一行是常态，但必须逐条看 LOG：结构类警告无害，数据类警告（如唯一约束冲突）意味着有行被丢弃。
+
+#### 导入失败的定位决策树
+
+```mermaid
+flowchart TD
+    A[导入报错或数据不对] --> B{报错发生在哪一步?}
+    B -->|建表空间/建用户阶段| C{具体错误?}
+    C -->|ORA-01119| C1[OS 目录权限<br/>chown oracle:oinstall 目录]
+    C -->|ORA-01950| C2[用户无配额<br/>alter user quota unlimited]
+    B -->|建对象阶段| D{具体错误?}
+    D -->|IMP-00015 对象已存在| D1{要覆盖还是追加?}
+    D1 -->|追加| D2[IGNORE=Y<br/>注意可能产生重复行]
+    D1 -->|覆盖| D3[先 drop 目标对象再导]
+    B -->|插数据阶段| E{具体错误?}
+    E -->|ORA-00001 唯一冲突| E1[重复导入<br/>清理目标表或去重]
+    E -->|ORA-12899 值太大| E2[字符集不一致<br/>查 nls_database_parameters]
+    E -->|ORA-01536 空间超限| E3[表空间不足<br/>查 autoextensible]
+    B -->|无报错但内容乱码| F[源目字符集不同<br/>ZHS16GBK vs AL32UTF8]
+    F --> G[评估转换方案<br/>不可直接忽略]
+```
+
+图解说明：
+
+- 按「报错发生在哪个阶段」分流是最快的定位方式：建表空间阶段的错与数据库无关（OS/权限），建对象阶段的错与目标库现状有关，插数据阶段的错才是数据本身的问题。
+- `ORA-12899` 与「无报错但乱码」同源，都是字符集问题，区别只是导出/导入时是否触发了长度校验。
+- `IGNORE=Y` 是最危险的参数：它跳过建对象语句直接导数据，**结果是追加而不是覆盖**，重复跑两次数据就翻倍了。
+
 ## 五、第四步：删除用户（与清理表空间）
 
 导入验证无误后，临时账号和表空间应当清掉。直接 `drop user` 往往因为对方还有会话而失败，标准做法是「先锁、再杀会话、后删」。
@@ -284,6 +438,53 @@ drop tablespace LYK including contents and datafiles cascade constraint;
 预期输出：`User dropped.` / `Tablespace dropped.`
 
 > **这是不可逆操作**。执行前请确认：备份已就绪、用户确实不再使用、数据文件路径无误。删表空间后 dbf 文件会从磁盘上消失，`DBA_DATA_FILES` 里也会少掉对应行。
+
+### 5.4 清理阶段的状态流转
+
+```mermaid
+stateDiagram-v2
+    [*] --> 在线: 导入完成，数据已抽查
+    在线 --> 已锁定: alter user XXX account lock
+    已锁定 --> 已锁定: 新连接被拒绝<br/>存量会话仍在
+    已锁定 --> 会话已清理: alter system kill session 'sid,serial#'
+    会话已清理 --> 用户已删除: drop user XXX cascade
+    用户已删除 --> 表空间已删除: drop tablespace XXX<br/>including contents and datafiles<br/>cascade constraints
+    表空间已删除 --> [*]: dbf 文件从磁盘消失
+
+    note right of 在线
+        顺序不能跳：
+        有会话时 drop user 会失败
+        有对象时不加 cascade 会报 ORA-01922
+    end note
+```
+
+图解说明：
+
+- 三步是严格串行的：`account lock` 只挡新连接，不影响已建立的会话；`kill session` 之后 `drop user` 才不会因会话占用失败。
+- `cascade` 与 `including contents and datafiles` 是两个独立的必选项：前者删用户下所有对象，后者删表空间并**物理删除 dbf 文件**（只删元数据的话文件会变成磁盘上的孤儿）。
+- `cascade constraints` 负责清理其他表空间里指向本表空间的外键，不加的话删除可能因依赖而失败。
+
+### 5.5 清理前后对比
+
+```text
+清理前                              清理后
+┌───────────────────────────┐    ┌───────────────────────────┐
+│ dba_users                 │    │ dba_users                 │
+│  ... BDCDJ_PLATFORM  OPEN │    │  （无该行）                │
+├───────────────────────────┤    ├───────────────────────────┤
+│ dba_data_files            │    │ dba_data_files            │
+│  D:\...\bdcdj_platform.dbf│    │  （无该行）                │
+├───────────────────────────┤    ├───────────────────────────┤
+│ 磁盘                      │    │ 磁盘                      │
+│  bdcdj_platform.dbf 500M+ │    │  文件已消失，空间立即释放   │
+└───────────────────────────┘    └───────────────────────────┘
+```
+
+图解说明：
+
+- 判断清理是否干净的唯一标准是**两处同时为空**：`dba_users` 无该用户、`dba_data_files` 无该数据文件，且 OS 上 dbf 文件确实不见了。
+- 只删用户不删表空间，磁盘空间不会释放；只删表空间不删用户，用户会变成「指向已不存在表空间」的悬空账号。
+- 执行前务必把 `select * from dba_data_files;` 的结果存档，误删后至少知道删的是哪个文件。
 
 ## 六、常见问题与注意事项
 

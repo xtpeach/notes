@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # 删除远程标签
 
+> **一句话**：删远程标签本质是「推送一个空引用」——本地 `git tag -d` 和远程 `git push origin :refs/tags/x` 是两步，缺一不可。
+
 ## 一、背景与问题
 
 **标签（tag）**是 Git 里用来给某个特定提交打上「有意义的别名」的东西，最常见的用途是**标记发版点**，例如 `v1.0.0`、`v1.0.1`。与分支不同，标签一旦创建通常**不随新提交移动**（轻量标签与附注标签指向的那个提交是固定的）。
@@ -63,6 +65,29 @@ git push origin -d v1.0.1
 
 两种写法效果一致，后者可读性更好，前者是「通用语法」，在所有版本上都可用。
 
+```text
+refspec 语法：  <src> : <dst>
+                │       └── 远端要更新成什么引用
+                └── 本地拿哪个引用去推
+
+   git push origin  v1.0.1 : refs/tags/v1.0.1
+                     ▲          ▲
+                   本地标签   远端标签      →  正常推送（远端多了这个标签）
+
+   git push origin  （空）  : refs/tags/v1.0.1
+                     ▲          ▲
+                  什么都没有  远端标签      →  远端这个引用被删除
+
+   同理：git push origin : refs/heads/feature/old   → 删远程分支
+         （分支在 refs/heads/，标签在 refs/tags/，别写错）
+```
+
+图解说明：
+
+- 冒号左侧为空是「删除」的标志；Git 无法推送一个不存在的引用，于是语义就变成了「让远端这个引用消失」。
+- 这条语法对**分支和标签都成立**，区别只在 `refs/` 下的路径：`heads` 是分支，`tags` 是标签。
+- 省略 `refs/tags/` 的简写（`git push origin :v1.0.1`）在存在同名分支时会有歧义，**稳妥写法一律写全路径**。
+
 同理，`--delete` 也可用于删除远程**分支**：
 
 ```bash
@@ -87,6 +112,30 @@ Git 的设计里，本地仓库与远程仓库是**对等**的，各自维护一
 | 无 | 无 | 都不存在 |
 
 只有第二种和第三种需要额外操作。
+
+```mermaid
+stateDiagram-v2
+    [*] --> 本地有远程有: 正常同步
+    本地有远程有 --> 本地无远程有: git tag -d v1.0.1
+    本地有远程有 --> 本地有远程无: git push origin :refs/tags/v1.0.1
+    本地无远程有 --> 本地无远程无: git push origin :refs/tags/v1.0.1
+    本地有远程无 --> 本地无远程无: git tag -d v1.0.1
+    本地无远程有 --> 本地有远程有: git fetch origin tag v1.0.1
+    本地有远程无 --> 本地有远程有: git push origin v1.0.1
+    本地无远程无 --> 本地有远程无: git tag -a v1.0.1 -m 注释
+    本地无远程无 --> [*]
+
+    note right of 本地无远程有
+        最常见误区：
+        以为 git tag -d 已经删掉了远程
+    end note
+```
+
+图解说明：
+
+- 四个状态由两条独立命令分别驱动：`git tag -d` 只动本地，`git push origin :refs/tags/x` 只动远端。
+- 「本地有 + 远端无」和「本地无 + 远端有」都是**不一致**状态，需要再补一条命令才能对齐。
+- 别人删了远端标签时，你处于「本地有 + 远端无」，此时 `git fetch` 不会清理，必须 `git tag -d` 或 `--prune-tags`。
 
 ### 2.4 标签默认不随 push 上传
 
@@ -153,6 +202,30 @@ git tag -a v1.0.1 -m "修复订单金额精度问题"
 # 4. 推送新标签
 git push origin v1.0.1
 ```
+
+```mermaid
+flowchart TD
+    A[发现标签打错了] --> B[git tag -l / git show<br/>确认标签指向哪个提交]
+    B --> C[git ls-remote --tags origin<br/>确认远端确实有这个标签]
+    C --> D{标签已触发发布/CI 了吗?}
+    D -->|是| E[优先发新版本号<br/>而不是删旧重打]
+    D -->|否| F[git tag -d v1.0.1<br/>删本地]
+    F --> G[git push origin :refs/tags/v1.0.1<br/>删远端]
+    G --> H{被保护规则拒绝?}
+    H -->|是| I[走团队流程申请权限<br/>不要绕过]
+    H -->|否| J[git tag -a v1.0.1 -m 注释<br/>在正确提交上重打]
+    J --> K[git push origin v1.0.1]
+    K --> L[通知已拉过该标签的同事清理]
+    E --> M[结束]
+    I --> M
+    L --> M
+```
+
+图解说明：
+
+- 动手前先做两件确认：**标签指向哪**、**远端有没有**；否则可能删错或白删。
+- 流程里唯一的岔路口是「是否已触发发布」——已发布的标签，删掉也撤不回产物，发新版本更划算。
+- 删完要通知同事：他们本地仍留着旧标签，不清理就会在下一次操作里造成困惑。
 
 ### 3.3 批量删除标签
 
@@ -221,6 +294,29 @@ git push origin --prune --tags
 git push origin --prune --tags --dry-run
 ```
 
+### 3.5.1 删除操作风险对比
+
+| 操作 | 影响范围 | 可撤销性 | 建议前置动作 |
+| --- | --- | --- | --- |
+| `git tag -d v1.0.1` | 仅本地 | 可（远端还在就 `fetch` 回来；否则靠 reflog/fsck） | `git tag -l` 记下清单 |
+| `git push origin :refs/tags/v1.0.1` | 仅远端该标签 | 难（本地标签还在就重新 push；都没了就找不回来） | 确认无人依赖该标签 |
+| `git fetch --prune --prune-tags` | 仅本地，会连带删掉未推送的本地标签 | 难（本地标签直接消失） | `git tag -l > tags-backup.txt` |
+| `git push origin --prune --tags` | **远端**，会删掉远端没有的本地标签 | 很难 | **必须先 `--dry-run`** |
+| `git push origin --delete $(git tag -l)` | **远端全部标签** | 极难 | 极危险，仅在确认要清空时用 |
+| 平台网页端删除 | 远端 + 可能连带 Release | 难 | 区分 Tag 与 Release 的生命周期 |
+
+```text
+危险度：  ★          ★★            ★★★              ★★★★
+        tag -d   push :refs/   fetch --prune-tags   push --prune --tags
+        （本地）   （单个远端）    （本地批量）        （远端批量）
+```
+
+图解说明：
+
+- 判断风险看两点：**动的是本地还是远端**、**影响单个还是全部**；远端批量永远最危险。
+- 本地操作虽然「可撤销」，但 `--prune-tags` 会把你**尚未推送**的标签一起删掉，这是最容易被忽略的坑。
+- 所有批量与 prune 类操作都支持 `--dry-run`（或先用 `echo` 预演），**先看清单再执行**是唯一可靠的保险。
+
 ### 3.6 通过 GitHub / GitLab 网页端删除
 
 多数托管平台提供了 Web UI 入口，路径大致是「仓库 → Releases / Tags → 找到对应标签 → Delete」。在 Web 上删标签后，**本地标签不会自动消失**，仍需 `git tag -d` 手动清理（除非你用了 `--prune-tags`）。
@@ -281,6 +377,30 @@ To https://github.com/example/shop.git
 ```
 
 输出与 `:refs/tags/v1.0.1` 完全一致。
+
+```mermaid
+sequenceDiagram
+    participant L as 本地 refs/tags/v1.0.1
+    participant O as 远端 refs/tags/v1.0.1
+    participant P as 托管平台 / CI
+    Note over L,O: 初始：本地与远端都有 v1.0.1 → 9c8b7a6
+    L->>L: git tag -d v1.0.1
+    Note over L: Deleted tag 'v1.0.1' (was 9c8b7a6)
+    Note over O: 远端毫发无损 —— 这就是误区来源
+    L->>O: git push origin :refs/tags/v1.0.1
+    O-->>L: - [deleted] v1.0.1
+    Note over O: 远端引用消失，提交 9c8b7a6 本身仍在
+    O->>P: 若平台缓存了 Release / 制品，需要单独处理
+    L->>L: git tag -a v1.1.0 -m 注释（在新提交上）
+    L->>O: git push origin v1.1.0
+    O-->>L: * [new tag] v1.1.0 -> v1.1.0
+```
+
+图解说明：
+
+- 第一条命令执行完，远端状态**完全没变**，这正是「以为删掉了」误区的根源。
+- 远端引用被删后，**提交对象仍在**，只是暂时不可达；是否被回收取决于是否还有分支或其他标签指向它。
+- 平台侧往往还留着 Release 页面、制品、CI 记录，这些不会因为标签消失而自动清理。
 
 ### 示例 3：确认远端标签确实没了
 
@@ -483,6 +603,32 @@ git tag -l "v0.9.*" | sed 's|^|:refs/tags/|' | xargs git push origin
 
 理解这层差异很重要：删除标签不会破坏任何提交，只是「这个名字不再指向那个提交」；如果那些提交没有别的引用，它们会变成不可达对象，最终被 `git gc` 回收。
 
+```text
+【删除远程标签】只摘掉一个名字
+
+   C1 ── C2 ── C3 ── C4          提交图完好无损
+                ▲
+                ╎ v1.0.1          ← 只是这个标签被摘掉
+   （若没有分支或其他标签指向 C3，它会变成不可达对象，等 gc 回收）
+
+【撤回已推送提交】动的是分支指向
+
+   reset + 强推： C1 ── C2 ── C3 ── C4      C4 从分支上消失（改写历史）
+                              ╎
+                              master ──▶ C3
+
+   revert：     C1 ── C2 ── C3 ── C4 ── C4'
+                                            ▲
+                                       master
+                              （C4' 是反向提交，历史向前追加，不改写）
+```
+
+图解说明：
+
+- 删标签动的是 `refs/tags/*`，提交图一个节点都不少；撤回提交动的是 `refs/heads/*`，会影响所有基于它的人。
+- 因此删标签**不需要强推**（推送空引用本身就是一次普通 push），撤回提交走 reset 路线则必须强推。
+- 两者的共同点是「对象仍在，只是不再可达」——所以 `git gc` 之前都还有找回的机会。
+
 ## 七、小结
 
 - 标签是**指向提交的固定引用**，常用 `vX.Y.Z` 标记发版；轻量标签只是一个指针，附注标签（`-a`）带作者、日期和说明。
@@ -497,6 +643,42 @@ git tag -l "v0.9.*" | sed 's|^|:refs/tags/|' | xargs git push origin
 - 清理本地残留的已删远程标签用 `git fetch --prune --prune-tags`（Git 2.17+），属破坏性操作，先备份清单、先 `--dry-run`。
 - 危险操作（批量删除、`--prune --tags`、删除已发布版本标签）前务必评估影响、预演、与团队沟通；受保护标签被拒时走正规流程，不要绕过。
 - 各平台对标签的保护规则、Release 与 Tag 的关联行为会随版本变化，**以具体平台和版本为准**。
+
+```mermaid
+mindmap
+  root((删除远程标签))
+    核心两步
+      git tag -d 删本地
+      git push origin :refs/tags/x 删远端
+      两条都要执行顺序无所谓
+    等价写法
+      git push origin --delete x
+      git push origin -d x
+      分支用 refs/heads
+    原理
+      refspec 冒号左侧为空
+      本地与远端引用相互独立
+      标签默认不随 push 上传
+    清理残留
+      git fetch --prune --prune-tags
+      别人删了远端你本地还在
+      先备份 git tag -l
+    危险操作
+      push --prune --tags
+      批量 --delete
+      先 dry-run 再执行
+    注意
+      同名分支有歧义写全路径
+      保护规则会拒绝
+      删标签不删提交
+      已发布优先发新版本
+```
+
+图解说明：
+
+- 全篇的主干只有**两条命令**，其余都是围绕它们的等价写法、清理手段与风险控制。
+- 「原理」分支解释的是为什么必须两步、为什么不会自动同步——理解了它，剩下的都是记忆问题。
+- 「注意」分支里最容易踩的是**同名分支歧义**和**保护规则拒绝**，前者写全路径可解决，后者只能走流程。
 
 ## 相关笔记
 

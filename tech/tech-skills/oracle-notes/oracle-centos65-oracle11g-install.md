@@ -7,11 +7,42 @@ source: OneNote 本地全文索引导出
 
 # Oracle<Centos6.5安装oracle11g>
 
+> **一句话**：Oracle 11g 在 CentOS 上装不装得上，七成取决于**主机名与 /etc/hosts**、**用户组与目录权限**、**内核参数与资源限制**这三件事；装完之后连不上，则按「主机名 → listener.ora/tnsnames.ora → 监听器 → 1521 端口」这条链逐环排查。
+
 ## 一、这篇笔记要解决什么
 
 这是一份「从零装到能用」的完整实录，路径选择是 **家目录 /home/oracle、软件目录 /home/oracle/app**，并且把重点放在**装完之后马上会遇到的排错与运维操作**上：主机映射、TNS 配置、`netca` 崩溃、1521 端口不通、建表空间与用户。与另一篇「/opt/oracle + FTP 传包」的记录相比，本篇更偏「问题驱动」。
 
 先列三条最容易被忽略、却直接决定成败的前置条件：
+
+### 1.0 安装链路全景
+
+```mermaid
+flowchart TD
+    A[定主机名 + 写 /etc/hosts] --> B[装依赖包 yum]
+    B --> C[建 oinstall / dba 组与 oracle 用户]
+    C --> D[改 limits.conf + pam.d/login]
+    D --> E[改 sysctl.conf 并 sysctl -p]
+    E --> F[建目录 + chown oracle:oinstall]
+    F --> G[配 .bash_profile 环境变量]
+    G --> H[关防火墙 + 关 SELinux]
+    H --> I[图形环境: GNOME + xrdp]
+    I --> J[解压安装包 → ./runInstaller]
+    J --> K[补装缺失 rpm]
+    K --> L[netca 配置监听]
+    L --> M[dbca 建实例]
+    M --> N[lsnrctl start + startup]
+    N --> O[放通 1521 端口]
+    O --> P[客户端连接验证]
+    A -.->|跳过会在 netca 处崩溃| L
+    L -.->|监听未启动则 dbca 报错| M
+```
+
+图解说明：
+
+- 实线是必经步骤，顺序基本不可调换：没有组与用户就没有目录属主，没有目录与环境变量 OUI 就找不到落点，没有监听 dbca 建不了库。
+- 虚线标出两条最常见的「前面偷懒、后面爆雷」路径：主机名没定好会一路炸到 `netca`，监听没启动会让 `dbca` 直接失败。
+- 整条链的终点不是「装完」，而是**客户端能连上 1521**；端口放通这一步漏了，前面的努力全部体现不出来。
 
 ### 1.1 /etc/hosts 必须添加主机映射
 
@@ -44,6 +75,39 @@ ORCL =
     )
   )
 ```
+
+### 名字解析与两个 ora 文件的分工
+
+```text
+客户端                                            服务端
+┌──────────────────────┐                        ┌──────────────────────┐
+│ tnsnames.ora         │                        │ listener.ora         │
+│  ORCL =              │                        │  LISTENER =          │
+│   (DESCRIPTION=      │                        │   (ADDRESS=(PROTOCOL │
+│    (ADDRESS=...1521) │                        │    =TCP)(HOST=...)(PORT=1521))│
+│    (CONNECT_DATA=    │                        │  SID_LIST_LISTENER = │
+│     (SERVICE_NAME=   │                        │   (SID_DESC=(SID_NAME│
+│      orcl))))        │                        │    =orcl)(ORACLE_HOME│
+│  「名字 → 连接描述符」│                        │    =...)))           │
+└──────────┬───────────┘                        │  「听哪个端口、给谁服务」│
+           │                                    └──────────▲───────────┘
+           │ 1) 取出 HOST/PORT                                  │
+           ▼                                                    │ 4) 注册实例
+   ┌───────────────┐                                            │
+   │ 主机名解析    │─── 2) 查 /etc/hosts 或 DNS ───► IP          │
+   │ (getaddrinfo) │─── 3) 解析失败 → netca SIGSEGV /            │
+   └───────────────┘        lsnrctl TNS-12545/12560             │
+                                                                 │
+                                                    ┌────────────┴───────────┐
+                                                    │ 实例 orcl（PMON 动态注册）│
+                                                    └────────────────────────┘
+```
+
+图解说明：
+
+- 一次连接要过两关：**名字解析**（主机名→IP）和**监听注册**（实例是否把自己的服务登记到监听器上）。
+- `tnsnames.ora` 是客户端的「电话簿」，`listener.ora` 是服务端的「接线员配置」，两者常被混写——判断依据是文件里写的是 `DESCRIPTION`（客户端）还是 `SID_LIST`（服务端）。
+- `netca` 崩溃栈顶的 `snlinGetAddrInfo` 正是图中的第 2 步，它崩在解析主机名而不是 Java 本身，所以修法是改主机名与 `/etc/hosts`，不是重装 JVM。
 
 ### 1.3 安装之前先添加依赖包
 
@@ -95,6 +159,43 @@ OSDBA 组的成员可通过操作系统身份验证使用 SQL 以 SYSDBA 身份�
 c. **数据库操作员组（OSOPER，一般为 oper）**
 
 OSOPER 组的成员可通过操作系统身份验证使用 SQL 以 SYSOPER 身份连接到一个 Oracle 实例。这个可选组的成员拥有一组有限的数据库管理权限，如管理和运行备份。该组的默认名称为 oper。SYSOPER 系统权限甚至在数据库未打开时也允许访问数据库实例。对此权限的控制完全超出了数据库本身的范围。要使用该组，选择 Advanced 安装类型来安装 Oracle 数据库软件。
+
+#### 组、用户与目录的依赖关系
+
+```text
+                 /etc/oraInst.loc
+        （OUI 首次安装时生成，记录清单组与清单目录）
+                        │
+                        ▼
+        ┌───────────────────────────────┐
+        │ oinstall 组（清单组）          │
+        │  · oraInventory 写入权限       │
+        │  · 软件目录属主                │
+        └───────────────┬───────────────┘
+                        │ 主组 -g
+                        ▼
+        ┌───────────────────────────────┐
+        │ oracle 用户                    │
+        │  uid=1001  家目录 /home/oracle │
+        └───┬───────────────────────┬───┘
+            │ 附加组 -G              │ 属主
+            ▼                       ▼
+   ┌──────────────────┐   ┌──────────────────────────┐
+   │ dba 组（OSDBA）   │   │ /home/oracle/app          │
+   │  · SYSDBA 认证    │   │  ├─ oracle/product/11.2.0 │
+   │  · 建库/启停实例  │   │  │   └─ dbhome_1  ← HOME  │
+   │  · ≠ 数据库角色 DBA│   │  └─ oradata      ← 数据文件│
+   └──────────────────┘   └──────────────────────────┘
+            │
+            └─ 写成两个 -g 时 oracle 只属于一个组
+               → id 输出缺 oinstall → SYSDBA 认证可能失败
+```
+
+图解说明：
+
+- 三个组各管一件事：`oinstall` 管软件与清单、`dba` 管 SYSDBA 操作系统认证、`oper`（可选）管有限的运维权限。
+- 原文 `useradd -g oinstall -g dba` 写成两个 `-g`，后一个覆盖前一个，oracle 只落在 `dba` 组里，`id` 输出能直接印证这一点。
+- 目录链是 `ORACLE_BASE → ORACLE_HOME → 数据文件目录` 三层，环境变量、OUI 向导默认值、实际落盘路径三者必须逐字一致，否则装完会出现「能连上但工具找不到库」。
 
 ### 2.2 修改操作系统核心参数
 
@@ -177,6 +278,39 @@ net.core.rmem_max = 4194304
 net.core.wmem_default = 262144
 net.core.wmem_max = 1048576
 ```
+
+#### 三处资源限制各自管什么
+
+```text
+                 ┌──────────────────────────────────────┐
+                 │            Oracle 实例                 │
+                 │  SGA（共享内存段） + 每个会话的后台进程  │
+                 └──────────────────────────────────────┘
+                    ▲              ▲              ▲
+        共享内存上限│              │句柄/进程数   │端口与网络缓冲
+                    │              │              │
+   ┌────────────────┴───┐  ┌───────┴────────┐  ┌──┴──────────────────┐
+   │ /etc/sysctl.conf   │  │ limits.conf    │  │ /etc/sysctl.conf     │
+   │  shmall（总页数）   │  │  nproc  进程数  │  │ ip_local_port_range │
+   │  shmmax（单段上限） │  │  nofile 句柄数  │  │ rmem_*/wmem_*       │
+   │  shmmni（段数量）   │  │  soft/hard      │  │ aio-max-nr          │
+   └─────────┬──────────┘  └───────┬────────┘  └──────────┬──────────┘
+             │ sysctl -p           │ pam_limits.so         │ sysctl -p
+             │ 立即生效            │ 登录时生效           │ 立即生效
+             ▼                     ▼                      ▼
+        内核全局参数          登录会话资源上限         内核网络/IO 参数
+
+   三者生效方式不同：
+     sysctl  → 改完执行 sysctl -p 即可，不需重启
+     limits  → 靠 PAM 在「登录时」套用，所以改完要「重新登录」
+     SELinux → 改配置文件要「重启」，临时可用 setenforce 0
+```
+
+图解说明：
+
+- 三类限制**互相独立**：`sysctl` 管内核全局（共享内存、句柄总数、端口范围），`limits.conf` 管单个登录用户能占多少（进程数、文件句柄）。
+- `limits.conf` 必须配合 `pam.d/login` 里的 `pam_limits.so` 才生效，且是登录时套用——改完要**注销重登**，在当前会话里验证只会看到旧值。
+- 参数不满足的症状往往不在启动阶段，而是运行期随机报 `ORA-04031`（共享内存不足）、`ORA-00064`（进程数超限）这类间接错误，容易被误判成 SQL 问题。
 
 **5）编辑 /etc/profile**
 
@@ -452,6 +586,36 @@ HOSTNAME=odb-sonny
 
 > 崩溃点在 `snlinGetAddrInfo`——这是 Oracle 做地址解析的函数，说明问题出在“解析主机名”这一步，而不是 Java 本身。经验：**装 Oracle 前先给主机起个像样的名字并写进 /etc/hosts**，能省掉一大半灵异问题。
 
+#### netca 崩溃的排查路径
+
+```mermaid
+flowchart TD
+    A[netca 启动即崩溃<br/>SIGSEGV in snlinGetAddrInfo] --> B[看 hs_err_pid 日志的 Problematic frame]
+    B --> C{栈顶是什么?}
+    C -->|snlinGetAddrInfo| D[主机名解析问题<br/>不是 JVM 问题]
+    C -->|其他 .so| E[查缺库 / LD_LIBRARY_PATH / 依赖包]
+    D --> F[hostname 看当前主机名]
+    F --> G{与 /etc/hosts 一致?}
+    G -->|hosts 里没有该名字| H[vi /etc/hosts 补 IP 主机名]
+    G -->|一致但仍崩溃| I[ping 主机名 看是否解析到本机]
+    I -->|解析失败| H
+    I -->|解析到别的 IP| J[改成真实网卡 IP]
+    H --> K[vi /etc/sysconfig/network 加 HOSTNAME]
+    J --> K
+    K --> L[hostname 新名字 使当前会话生效]
+    L --> M[注销 oracle 用户并重新登录]
+    M --> N[再跑 netca]
+    N --> O{正常打开?}
+    O -->|是| P[继续配监听]
+    O -->|否| Q[检查 DISPLAY / X 授权 / 依赖包]
+```
+
+图解说明：
+
+- 判断分支的起点是 `hs_err_pid*.log` 里的 `Problematic frame`：`snlinGetAddrInfo` 直接指向主机名解析，其他 `.so` 则指向缺库或依赖不全，方向完全不同。
+- 修完之后必须**注销并重新登录**：环境变量与主机名都在登录时确定，只在当前 shell 里 `hostname` 一下是不够的。
+- `ping 主机名` 是最便宜的验证手段——能解析且指向本机真实 IP，才算真的修好。
+
 **（5）创建 Oracle 数据实例 Orcl**
 
 执行 `dbca` 命令，启动 oracle 实例安装界面，剩下的与 Windows 上安装一样，不废话了。
@@ -596,6 +760,59 @@ grant select any sequence,create materialized view to scs;
 ```
 
 补充：`startup` 等价于 `startup open`（nomount → mount → open）。其他常用形态：`startup nomount`（只分配内存、启动后台进程）、`startup mount`（挂载控制文件）、`startup restrict`（限制模式，仅 DBA 可连）、`shutdown immediate`（最常用的干净关机）、`shutdown abort`（强制终止，非必要不用）。
+
+### 4.7 实例启动三阶段与监听的关系
+
+```mermaid
+sequenceDiagram
+    participant OS as 操作系统
+    participant L as 监听器 lsnrctl
+    participant I as 实例 orcl
+    participant C as 客户端
+    OS->>L: lsnrctl start（读 listener.ora）
+    L-->>OS: 监听 1521 端口，等待注册
+    OS->>I: sqlplus / as sysdba → startup
+    I->>I: NOMOUNT：读参数文件，分配 SGA，起后台进程
+    I->>I: MOUNT：打开控制文件
+    I->>I: OPEN：打开数据文件与日志，库可读写
+    I->>L: PMON 动态注册服务（service orcl）
+    L-->>I: lsnrctl status 可见 orcl 服务
+    C->>L: 按 tnsnames.ora 发起连接
+    L->>I: 转发/派生会话进程
+    I-->>C: 连接建立，返回 SQL*Plus 提示符
+    Note over L,I: 顺序颠倒（先实例后监听）也能连上<br/>但 dbca 建库时监听必须先在运行
+```
+
+图解说明：
+
+- `startup` 的三个阶段各自只多做一件事：NOMOUNT 有内存无文件、MOUNT 有控制文件无数据、OPEN 才是真正可用；卡在哪一阶段，错误信息直接指出该阶段缺什么。
+- 监听与实例是**两个独立进程**，靠 PMON 动态注册把服务名报给监听；`lsnrctl status` 看不到服务，多半是实例没起或注册没完成。
+- 建库时监听必须先启动，是因为 dbca 建库过程中要通过监听做网络配置与验证；运行期则没有这个硬性顺序要求。
+
+### 4.8 连不上时的分层排查
+
+```mermaid
+flowchart TD
+    A[客户端连不上] --> B{ping 主机通?}
+    B -->|不通| B1[网络/路由/安全组问题]
+    B -->|通| C{telnet IP 1521 通?}
+    C -->|不通| C1[防火墙 / 安全组未放通 1521]
+    C1 --> C2[iptables 加规则 或 firewall-cmd 放行]
+    C -->|通| D{lsnrctl status 有服务?}
+    D -->|监听没起| D1[su - oracle 后 lsnrctl start]
+    D -->|监听起了但无服务| D2[实例未起或未注册<br/>startup 后等 PMON 注册]
+    D -->|有服务| E{报 TNS-12545/12560?}
+    E -->|是| E1[主机名解析问题<br/>查 /etc/hosts]
+    E -->|否| F{tnsnames.ora 配置对?}
+    F -->|HOST/PORT/SERVICE_NAME 错| F2[按 lsnrctl status 的服务名修正]
+    F -->|对| G[客户端 listener.ora / sqlnet.ora 干扰<br/>或服务端 pg 权限]
+```
+
+图解说明：
+
+- 排查顺序必须由外到内：**网络 → 端口 → 监听 → 实例 → 名字解析 → 连接串配置**，跳层排查会走大量弯路。
+- `ORA-12170 连接超时` 与 `TNS-12545/12560` 是两个不同层次的信号：前者通常是端口被拦或监听没起，后者明确指向主机名解析。
+- `lsnrctl status` 输出里的服务名与端口是「标准答案」，拿它去核 `tnsnames.ora` 的 `SERVICE_NAME`，能一次解决大部分配置错位。
 
 ## 五、常见问题与注意事项
 

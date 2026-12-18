@@ -7,7 +7,51 @@ source: OneNote 本地全文索引导出
 
 # 常用命令
 
+> **一句话**：PostgreSQL 日常运维就三板斧——`psql` 登录、`ALTER TABLE` 改结构、`psql -f` 跑脚本；本篇把这三者连同巡检、备份、排错串成可复用的一页速查。
+
 常用命令
+
+## 零、命令地图
+
+```mermaid
+mindmap
+  root((PostgreSQL 常用命令))
+    连接
+      psql -h -p -U -d
+      PGPASSWORD
+      pgpass 文件
+      连接串
+    元命令
+      列表与结构
+      执行与编辑
+      显示与计时
+    DDL 变更
+      ADD COLUMN
+      CREATE INDEX CONCURRENTLY
+      COMMENT
+      DEFAULT PRIVILEGES
+    脚本执行
+      psql -f
+      ON_ERROR_STOP
+      single-transaction
+    备份恢复
+      pg_dump
+      pg_restore
+    监控排错
+      pg_stat_activity
+      pg_stat_user_tables
+      pg_locks
+      pg_stat_statements
+    空间管理
+      VACUUM
+      REINDEX
+```
+
+图解说明：
+
+- 这张图是全篇的索引：连接 → 元命令 → 变更 → 脚本 → 备份 → 监控 → 空间，七条线正好对应后面各章。
+- 左边三条（连接、元命令、脚本）属于「怎么把活干完」，右边两条（监控排错、空间管理）属于「干完怎么确认没搞坏」。
+- 遇到新问题先在这张图上定位到分支，再翻对应小节，比全文搜索更快。
 
 ## 一、背景
 
@@ -71,6 +115,32 @@ psql "host=dbhost port=5432 user=app dbname=appdb"
 
 `\d 表名` 是排查「这表里到底有没有这个字段/索引」的第一工具，比查 `information_schema` 快。
 
+### 2.3 psql 使用流程
+
+```mermaid
+flowchart TD
+    A[明确目的] --> B{要做什么}
+    B -->|看结构/元信息| C["psql 交互模式<br/>\d \l \di \dt"]
+    B -->|跑一条 SQL| D["psql -Atc 'SQL'"]
+    B -->|跑一整份脚本| E["psql -f file.sql"]
+    B -->|批量生成 SQL| F["psql -c 'SELECT ... \gexec'"]
+    C --> G{结果是否满意?}
+    D --> G
+    E --> H{脚本是否中途报错?}
+    F --> G
+    H -->|是| I[ON_ERROR_STOP=1 复跑<br/>定位第几条语句]
+    H -->|否| J[归档脚本与输出]
+    G -->|否| C
+    G -->|是| J
+    I --> E
+```
+
+图解说明：
+
+- 四种进入方式对应四种心智模型：交互模式是「看」，`-c` 是「点」，`-f` 是「批量」，`\gexec` 是「让数据库自己生成并执行」。
+- 交互模式适合探索，但绝不要在交互窗口里敲 `ALTER`——它没有 `ON_ERROR_STOP` 保护，误操作即刻落库且不留脚本。
+- 脚本一旦报错，最有效的动作是带 `-a` 重跑一次，让失败语句和它的上下文一起打印出来。
+
 ## 三、给表加字段（ALTER TABLE ADD COLUMN）
 
 ### 3.1 原文示例
@@ -101,7 +171,37 @@ ALTER TABLE mon_warn_log ADD COLUMN notify_type varchar(32) NOT NULL DEFAULT 'no
 COMMENT ON COLUMN mon_warn_log.notify_type IS '通知类型：1-邮件 2-短信 3-Webhook';
 ```
 
-### 3.3 注意事项
+### 3.3 加列对表与索引的影响
+
+```text
+ALTER TABLE t ADD COLUMN c varchar(32);
+
+  改前磁盘布局（页）
+  +----------------------------------------+
+  | PageHeader | Tuple | Tuple | Tuple |Free |   ← 每行末尾有 NULL 位图
+  +----------------------------------------+
+
+  改后磁盘布局（页）
+  +----------------------------------------+
+  | PageHeader | Tuple | Tuple | Tuple |Free |
+  +----------------------------------------+
+       ↑
+  物理数据一个字节没动！
+  只是 pg_attribute 里多了一行：新列对老行一律视为 NULL
+
+  系统目录变化：
+  pg_attribute      +1 行（c 列的类型/默认值/是否可空）
+  pg_class.relnatts +1
+  物理 relfilenode 不变，堆文件不重写
+```
+
+图解说明：
+
+- 默认值的新增列在旧版本需要重写全表；较新版本（PG 11 起）对**常量默认值**允许只写系统目录，避免大表重写，但具体行为随版本变化，实测为准。
+- 加列之后新写入的行会真正占用该列的空间，老行仍然是 NULL，所以表会缓慢「变胖」，这是正常的。
+- 唯一例外是 `NOT NULL` 且没有默认值——此时新列对老行无法用 NULL 表示，PG 必须回填并逐行校验，等价于一次全表重写。
+
+### 3.4 注意事项
 
 - **重复加列**：列已存在时报 `column "notify_type" of relation "..." already exists`；先 `\d 表名` 确认，或用 `ADD COLUMN IF NOT EXISTS ...`（PG 9.6+，幂等脚本可用）。
 - **NOT NULL 无默认值**：会校验并重写全表，大表长时间锁表；此类变更改用「加可空列 → 分批回填 → 加 NOT NULL 约束」的流程。
@@ -138,7 +238,31 @@ psql -U postgres -d dbname -Atc "select count(*) from mon_warn_log;"
 
 `-v ON_ERROR_STOP=1` 是跑 DDL 脚本的标准配置：否则脚本中间某条失败，后面的语句照常执行，最后得到一个「改了一半」的中间态，回滚都无从谈起。
 
-### 4.3 与备份恢复的配套
+### 4.3 脚本执行流程与失败处理
+
+```mermaid
+flowchart TD
+    A[psql -f db.sql] --> B{ON_ERROR_STOP?}
+    B -->|未设置| C[遇错打印错误<br/>但继续执行后续语句]
+    C --> D[脚本跑完<br/>留下改了一半的中间态]
+    B -->|已设置| E{当前语句执行}
+    E -->|成功| F[提交并继续下一条]
+    E -->|失败| G[立刻中止脚本<br/>退出码非 0]
+    F --> H{是否单事务模式}
+    G --> I[已提交部分保留<br/>需人工订正]
+    H -->|是| J[整个脚本同一事务<br/>失败整体回滚]
+    H -->|否| K[逐条独立提交<br/>前面的成功无法自动撤销]
+    J --> L[库结构回到脚本执行前]
+    K --> I
+```
+
+图解说明：
+
+- `ON_ERROR_STOP` 管的是「要不要继续往下跑」，`--single-transaction` 管的是「已跑的部分要不要撤销」，两个参数解决的是不同问题。
+- 生产 DDL 脚本的推荐组合是二者同用：要么整体成功，要么整体不动。
+- 只加 `ON_ERROR_STOP` 不加 `--single-transaction` 时，脚本中止但已成功的语句已提交，需要人工写回滚脚本——所以变更单里永远要附回滚 SQL。
+
+### 4.4 与备份恢复的配套
 
 ```bash
 # 导出整个库为纯 SQL
@@ -241,6 +365,33 @@ psql -U app -d appdb -c "\dp 表名"     # 查看表授权
 
 把「网络 → 服务 → 认证 → 授权」四层拆开逐步排，绝大多数「连不上数据库」的问题十分钟内可以定位。
 
+```mermaid
+flowchart TD
+    A[psql 连不上] --> B{ping 通吗?}
+    B -->|不通| B1[网络/DNS/防火墙<br/>换 IP、telnet 5432]
+    B -->|通| C{端口有服务吗?}
+    C -->|Connection refused| C1[PG 没起或端口不对<br/>pg_ctl status / SHOW port]
+    C -->|通| D{报 role/database 不存在?}
+    D -->|是| D1["名字写错<br/>\du / \l 核对"]
+    D -->|否| E{password authentication failed?}
+    E -->|是| E1[口令错或 pg_hba 认证方式不匹配]
+    E -->|否| F{连上了但没权限?}
+    F -->|是| F1["\dp 看授权<br/>GRANT 补齐"]
+    F -->|否| G[正常，检查其他维度]
+    B1 --> R[重测]
+    C1 --> R
+    D1 --> R
+    E1 --> R
+    F1 --> R
+    R --> B
+```
+
+图解说明：
+
+- 这条链是严格串行的：前一层不通，后一层的验证结果没有意义，先排除网络再谈权限。
+- `Connection refused` 与 `timeout` 含义不同——refused 是没人监听，timeout 是包被丢在路上（防火墙最常见）。
+- `password authentication failed` 说明网络与服务都没问题，口令或 `pg_hba.conf` 有问题；不要再去查网络。
+
 ### 6.5 一页速查（打印友好）
 
 ```text
@@ -254,6 +405,30 @@ psql -U app -d appdb -c "\dp 表名"     # 查看表授权
 杀会话：    SELECT pg_terminate_backend(pid);
 看版本：    SELECT version();   /   show server_version;
 ```
+
+### 6.6 常用命令速查表
+
+| 场景 | 命令 | 说明 |
+|---|---|---|
+| 登录 | `psql -h host -p 5432 -U user -d db` | 缺省走本地 socket，Windows 走 localhost |
+| 免交互 | `PGPASSWORD='xxx' psql ...` / `~/.pgpass` | 口令不进历史与仓库，`.pgpass` 权限 600 |
+| 跑脚本 | `psql -d db -v ON_ERROR_STOP=1 -f x.sql` | 出错即停，变更脚本标配 |
+| 原子执行 | `psql -d db -v ON_ERROR_STOP=1 --single-transaction -f x.sql` | 失败整体回滚 |
+| 单条取值 | `psql -d db -Atc "SQL"` | `-A` 不对齐、`-t` 只输出数据行 |
+| 看表结构 | `\d 表名` | 列、类型、约束、外键一次看全 |
+| 看对象 | `\l \dt \di \dv \ds \df \du \dx` | 库/表/索引/视图/序列/函数/角色/扩展 |
+| 加字段 | `ALTER TABLE t ADD COLUMN c varchar(32);` | 主表与历史表同步改 |
+| 幂等加字段 | `ALTER TABLE t ADD COLUMN IF NOT EXISTS c varchar(32);` | PG 9.6+，可重入脚本 |
+| 加索引 | `CREATE INDEX CONCURRENTLY idx ON t(col);` | 不阻塞写，但不能在事务块内执行 |
+| 批量生成 SQL | `SELECT format(...) ... \gexec` | 让数据库生成并执行 DDL |
+| 看表大小 | `SELECT pg_size_pretty(pg_total_relation_size('t'));` | 含索引与附带头部 |
+| 看会话 | `SELECT pid, state, query FROM pg_stat_activity;` | 谁在跑、跑多久 |
+| 看锁等待 | `SELECT * FROM pg_locks WHERE NOT granted;` | 定位 DDL 卡住的原因 |
+| 杀会话 | `SELECT pg_terminate_backend(pid);` | 暴力手段，先确认 PID |
+| 回收空间 | `VACUUM (ANALYZE) t;` / `VACUUM FULL t;` | 前者日常，后者锁表重写 |
+| 导数据 | `\copy t TO 'f.csv' CSV HEADER` / `\copy t FROM 'f.csv' CSV HEADER` | 客户端侧读写，不碰服务端文件权限 |
+| 备份恢复 | `pg_dump` → `psql -f`；`pg_dump -Fc` → `pg_restore` | 纯 SQL 与自定义格式不可混用 |
+| 看版本 | `SELECT version();` / `SHOW server_version;` | 写通用脚本前先确认 |
 
 ## 七、实战剧本：一次完整的表结构变更
 

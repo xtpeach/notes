@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # 修改最大连接数
 
+> **一句话**：`max_connections` 是资源闸门不是性能旋钮——先用 `pg_stat_activity` 定位是谁占满了连接，改参数只是**重启生效**的兜底手段，长期靠连接池收敛与中间件。
+
 修改最大连接数
 
 ## 一、背景
@@ -33,6 +35,35 @@ FATAL: sorry, too many clients already
 
 所以 `max_connections` 不是越大越好：它约束的是「资源上限」，而不是「性能开关」。盲目调到几千，连接洪峰时会先 OOM 再宕库。
 
+```text
+PostgreSQL 进程模型（一条连接 = 一个进程）
+
+        ┌─────────────────────────────┐
+        │  postmaster（主进程，1 个）   │  ← 监听端口、fork 子进程
+        └──────────┬──────────────────┘
+     ┌───────────┼───────────┬────────────┐
+     ▼           ▼           ▼            ▼
+  backend1   backend2   backend3    backendN   ← 每连接一个进程
+  ~5MB 私有   ~5MB 私有   ~5MB 私有    ~5MB 私有
+     │           │           │            │
+     └───────────┴───────────┴────────────┘
+                     │
+        ┌────────────┴────────────┐
+        ▼                         ▼
+  shared_buffers              work_mem
+  （共享，固定大小）        （每连接，按算子临时申请）
+  例：8GB                     例：32MB × 算子数
+
+  进程总量还受 OS 限制：ulimit -n / ulimit -u
+  → 连接数上限 = min(max_connections, OS 允许的进程数, 内存能撑住的数)
+```
+
+图解说明：
+
+- 私有内存部分随连接数**线性增长**，这就是「调大 `max_connections` 有内存代价」的物理原因。
+- `shared_buffers` 是共享的、不随连接数增长，但它和私有内存抢的是同一块物理内存，OOM 时一起完蛋。
+- 最后一行是真正的天花板：`max_connections` 设 5000 但 `ulimit -u` 只有 1024 时，多出来的连接根本 fork 不出来。
+
 ### 2.2 相关参数
 
 - **`max_connections`**：允许的最大并发连接数，默认 100（各发行版打包默认可能不同，以具体版本为准）。
@@ -50,6 +81,30 @@ systemctl restart postgresql
 # 或
 pg_ctl restart -D /data/pgdata
 ```
+
+### 2.4 参数生效范围
+
+```mermaid
+flowchart TD
+    A[修改一个 GUC 参数] --> B{pg_settings.context 是什么?}
+    B -->|user| C[会话内 SET 即可<br/>如 SET work_mem]
+    B -->|superuser| D[超级用户本会话可改<br/>如 SET idle_in_transaction_session_timeout]
+    B -->|sighup| E["reload 生效<br/>pg_reload_conf() / SELECT pg_reload_conf"]
+    B -->|postmaster| F[必须重启实例<br/>max_connections<br/>superuser_reserved_connections]
+    C --> G[立即生效]
+    D --> G
+    E --> H[新会话采用新值]
+    F --> I[重启窗口 + 回滚预案<br/>且需核对内存预算]
+    G --> J["确认: SHOW 参数名"]
+    H --> J
+    I --> J
+```
+
+图解说明：
+
+- 四档生效范围里，只有 `postmaster` 档需要重启，而 `max_connections` 恰好在最重的那一档——所以调它必须走变更窗口。
+- `reload` 只影响**新建立**的会话，已有的连接仍用旧值，这一点常被误认为「reload 没生效」。
+- 判断某参数属于哪一档，标准动作是查 `pg_settings.context`，不要凭记忆。
 
 ## 三、用法：先诊断、再修改
 
@@ -144,6 +199,35 @@ SELECT pg_cancel_backend(12346);
 7. **版本差异**：不同 PG 大版本的 `pg_stat_activity` 字段（`backend_type`、等待事件 `wait_event` 等）与默认参数存在差异，写诊断脚本前先 `SHOW server_version;` 对照该版本文档。
 8. **监控前置**：把「连接使用率 = 当前连接数 / max_connections」纳入监控（阈值如 80% 告警），在报 `too many clients already` 之前介入。
 
+### 4.1 超限报错排查决策树
+
+```mermaid
+flowchart TD
+    A["报错: sorry, too many clients already"] --> B{还能用超级用户连上吗?}
+    B -->|能| C[走保留槽登录<br/>查 pg_stat_activity]
+    B -->|不能| B1[确认 superuser_reserved_connections > 0<br/>否则重启实例用本地 socket 救]
+    B1 --> C
+    C --> D{按 state 分组的结果}
+    D -->|idle 占绝大多数| D1[连接池常驻空闲<br/>调小 maximumPoolSize 或上 PgBouncer]
+    D -->|idle in transaction 多| D2[事务悬挂/泄漏<br/>pg_terminate_backend + 修代码]
+    D -->|active 占多数| D3[慢查询堆积<br/>pg_stat_statements 找 TOP SQL]
+    D -->|按 usename 集中在一两个账号| D4[某应用池配大或连接泄漏<br/>按 application_name/client_addr 定位到实例]
+    D1 --> E[应急清理<br/>pg_terminate_backend]
+    D2 --> E
+    D3 --> E
+    D4 --> E
+    E --> F[根因修复后再评估是否需要调大 max_connections]
+    F --> G{内存预算够吗?}
+    G -->|不够| G1[优先池化/中间件<br/>不调上限]
+    G -->|够| G2[ALTER SYSTEM SET + 走重启窗口]
+```
+
+图解说明：
+
+- 第一步永远是「能不能用超级用户连上」：保留槽存在与否，决定了你是否只能重启救火。
+- 按 `state` 分组是分水岭：`idle` 多是池配置问题，`active` 多是 SQL 与并发设计问题，两条路的治理手段完全不同。
+- 清理只是应急，`pg_terminate_backend` 之后必须回到根因，否则重启后很快再次打满。
+
 ## 五、延伸：参数体系、连接状态与池化模式
 
 ### 5.1 pg_settings 与参数生效级别
@@ -170,6 +254,37 @@ WHERE name IN ('max_connections',
 - `idle in transaction`：开着事务但不在执行——**最危险的状态**，它持有的锁不释放、阻塞 VACUUM 推进（xid 老化），多半对应代码里「开了事务不提交/忘记提交」；
 - `idle in transaction (aborted)`：事务内语句报错后未回滚。
 
+```mermaid
+stateDiagram-v2
+    state "已连接" as Conn
+    state "active 执行 SQL" as Active
+    state "idle 空闲（已提交）" as Idle
+    state "active in transaction 事务中执行" as InTx
+    state "idle in transaction 空闲但事务未提交" as IdleTx
+    state "idle in transaction (aborted) 出错未回滚" as IdleTxErr
+    [*] --> Conn
+    Conn --> Active: 收到查询
+    Active --> Idle: 语句结束且事务已提交
+    Active --> InTx: 语句开启事务
+    InTx --> IdleTx: 空闲但事务未提交
+    IdleTx --> Active: 继续执行
+    IdleTx --> IdleTxErr: 事务内语句报错
+    IdleTxErr --> Active: 应用回滚后继续
+    InTx --> Idle: COMMIT
+    Idle --> [*]: 断开
+    IdleTx --> [*]: 断开（事务回滚）
+    note right of IdleTx
+        最危险状态：持锁不放、阻塞 VACUUM
+        通常是代码漏了 commit/rollback
+    end note
+```
+
+图解说明：
+
+- 状态机里 `idle` 与 `idle in transaction` 的分界点就是「事务有没有提交」，这一个布尔差别带来了完全不同的资源占用。
+- `idle in transaction` 会持有锁并让事务 ID 变老，从而阻塞 VACUUM 回收，是连接类事故中最容易拖垮全库的一种。
+- `idle in transaction (aborted)` 表示事务里出过错而应用没回滚，它比前者更糟，因为错误已经发生却没人收拾。
+
 对第二类空闲连接可配置保护超时（参数按版本支持情况使用）：
 
 ```sql
@@ -186,6 +301,32 @@ SELECT pg_reload_conf();   -- 该参数为 sighup 级，reload 即可生效
 - 峰值 ≈ 6 GB 上下，再加 shared_buffers、OS 页缓存与备份进程余量，机器 16 GB 内存就比较紧张。
 
 结论：连接数与 work_mem 不能同时拉满；上调 `max_connections` 前先把这套账算一遍，或者干脆用连接中间件把数据库侧连接压到几百以内。
+
+```text
+连接预算分配（max_connections = N 的槽位怎么分）
+
+  ┌─────────────────────────────────────────────┐
+  │  N = 500                                  │
+  ├─────────────────────────────────────────────┤
+  │  业务连接（Σ 各实例 maximumPoolSize）        │  ~360
+  ├─────────────────────────────────────────────┤
+  │  superuser_reserved_connections（自救槽）    │  ~3
+  ├─────────────────────────────────────────────┤
+  │  复制 / walsender / 逻辑订阅                 │  ~20
+  ├─────────────────────────────────────────────┤
+  │  备份、监控采集、运维脚本                     │  ~17
+  ├─────────────────────────────────────────────┤
+  │  预留缓冲（突发、发布期翻倍）                │  ~100
+  └─────────────────────────────────────────────┘
+  规则：业务那一份必须远小于 N，
+        监控与备份有专用额度，不与业务抢槽
+```
+
+图解说明：
+
+- 预算表是「连接治理」的最小单位：每一个占槽的东西都要在这张表上有一行，看不见的行就是隐患。
+- 预留缓冲不能省——发布期新旧实例并存，连接需求瞬时翻倍，没有缓冲就会直接见 `too many clients`。
+- 监控与备份给专用额度（PG 16+ 用 `reserved_connections`），可以避免「业务把监控挤下线后没人发现」这种次生故障。
 
 ### 5.4 PgBouncer 的三种池化模式
 

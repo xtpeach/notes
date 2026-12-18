@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Docker仓库操作
 
+> **一句话**：仓库操作只有三步——`docker tag` 改名（不复制数据）、`docker login` 认证、`docker push` 只传远端缺失的层；镜像名里的主机部分决定推到哪，tag 只是可变指针，层是内容寻址的。
+
 Docker仓库操作
 
 ## 一、背景与是什么
@@ -30,6 +32,34 @@ Docker仓库操作
 
 关键点：**主机名里出现「点」或「冒号」才会被当成仓库地址**，否则一律视为 Docker Hub。所以 `redis:latest` 实际展开是 `docker.io/library/redis:latest`；而 `docker.insecure.registry:55000/redis:latest` 因为带了冒号端口，Docker 会把它当作一个自建仓库的主机。
 
+Docker 是怎么判断「这一段是不是仓库地址」的：
+
+```mermaid
+flowchart TD
+    A[输入镜像名，如 redis:latest] --> B{第一段含 . 或 :<br/>或等于 localhost?}
+    B -->|是| C[第一段 = registry-host<br/>其余按 namespace/repo:tag 解析]
+    B -->|否| D[整串补全为<br/>docker.io/... ]
+    D --> E{含 / 吗?}
+    E -->|含，如 myuser/app| F[docker.io/myuser/app<br/>第一段是 namespace]
+    E -->|不含，如 redis| G[docker.io/library/redis<br/>官方镜像补 library]
+    C --> H{tag 省略?}
+    G --> H
+    F --> H
+    H -->|是| I[补 latest]
+    H -->|否| J[按给定 tag]
+    I --> K{带 @sha256:... ?}
+    J --> K
+    K -->|是| L[按摘要定位，忽略 tag 的可变性]
+    K -->|否| M[按名字 + tag 定位]
+```
+
+图解说明：
+
+- 判断「是不是仓库地址」只看第一段里有没有 `.` 或 `:`（`localhost` 是特例），这是最容易踩坑的一条隐式规则。
+- `redis:latest` 展开成 `docker.io/library/redis:latest`；写 `myuser/app` 则展开成 `docker.io/myuser/app`，两者权限要求完全不同。
+- 省略 tag 时补的是 `latest`，而 `latest` 只是**默认名字**，不含任何「最新」语义。
+- 加了 `@sha256:` 之后，引用就变成不可变的，tag 指向被改动也不影响你拉到的内容。
+
 这套规则直接决定了两条命令的用途：本地镜像想推到另一个仓库，必须先「打标签」把它的名字改成目标仓库的完整引用，推送时 Docker 才会认得该往哪发。
 
 ## 二、核心概念与原理
@@ -49,6 +79,43 @@ docker.insecure.registry:55000/redis          latest    0f1e6a1c8f2a   2 weeks a
 ```
 
 如果那个目标名字已经存在，`docker tag` 会直接覆盖它，不会报错。
+
+```text
+多个 tag → 同一个镜像 ID → 同一堆只读层（docker tag 不复制任何层数据）
+
+  本地镜像表（docker images）
+  ┌───────────────────────────────────────┬─────────┬──────────────┐
+  │ REPOSITORY                            │ TAG     │ IMAGE ID     │
+  ├───────────────────────────────────────┼─────────┼──────────────┤
+  │ redis                                 │ latest  │ 0f1e6a1c8f2a │
+  │ docker.insecure.registry:55000/redis   │ latest  │ 0f1e6a1c8f2a │  ← 同一个 ID
+  │ registry.example.com:5000/team/redis  │ v1      │ 0f1e6a1c8f2a │  ← 同一个 ID
+  └───────────────────────────────────────┴─────────┴──────┬───────┘
+                                                          │
+                                                          ▼
+                                            镜像 ID 0f1e6a1c8f2a
+                                            ┌─────────────────────┐
+                                            │ manifest（清单）     │
+                                            │  - config blob      │
+                                            │  - layer 5f70bf18   │
+                                            │  - layer b5d0a2e2   │
+                                            └──────────┬──────────┘
+                                                       │
+                        ┌──────────────────────────────┼──────────────────────────────┐
+                        ▼                              ▼                              ▼
+                 layer b5d0a2e2d3a1             layer 5f70bf18a086              config blob
+                 sha256 = 内容摘要              sha256 = 内容摘要              sha256 = 内容摘要
+                 （基础层，Hub 上已有）         （本次新增层）               （镜像配置）
+
+  推送时：HEAD 逐层询问远端 → 远端已有的层回「Layer already exists」→ 只传缺失的层
+```
+
+图解说明：
+
+- `docker tag` 只是往本地镜像表里加一行指向同一个 IMAGE ID 的记录，**零数据拷贝**，所以打多少个 tag 都不占空间。
+- 层的 ID 就是内容的 SHA256，因此内容相同就必然同 ID，这是「远端已有就不重传」能成立的前提。
+- 推送是**按层增量**的：同一 base 镜像的多个业务镜像第二次推送几乎瞬间完成，因为基础层远端早就有了。
+- 也正因为层按内容寻址，删掉一个 tag 不会释放任何层数据——层还被别的 manifest 引用着。
 
 ### 2. 镜像层与推送的增量特性
 
@@ -71,6 +138,40 @@ latest: digest: sha256:3b1e... size: 1582
 ### 3. Registry API 与 Docker 的交互
 
 推送走的是 Registry HTTP API V2：Docker 先尝试 `GET /v2/` 探测是否支持 V2 协议并完成认证，再 `HEAD /v2/<name>/blobs/<digest>` 逐层询问远端是否已有该层，缺失的层用 `POST` 拿上传地址后 `PUT` 上传，最后 `PUT /v2/<name>/manifests/<tag>` 提交清单（manifest）。理解这一点有助于排查「认证通过但某层 404」之类的怪问题——那通常说明远端已有同名层摘要不匹配或分片上传被中断。
+
+```mermaid
+sequenceDiagram
+    participant D as Docker CLI / dockerd
+    participant R as Registry (API V2)
+    Note over D,R: ---------- push ----------
+    D->>R: GET /v2/  （探测协议版本）
+    R-->>D: 401 Unauthorized + WWW-Authenticate
+    D->>R: 凭据换 token / 直接 Basic 认证
+    R-->>D: 200 OK
+    D->>R: HEAD /v2/team/app/blobs/sha256:b5d0...
+    R-->>D: 200 已存在 → Layer already exists
+    D->>R: HEAD /v2/team/app/blobs/sha256:5f70...
+    R-->>D: 404 不存在
+    D->>R: POST /v2/team/app/blobs/uploads/ （申请上传会话）
+    R-->>D: 202 + Location
+    D->>R: PUT <Location> （上传层数据）
+    R-->>D: 201 Created
+    D->>R: PUT /v2/team/app/manifests/1.2.0 （提交清单）
+    R-->>D: 201 + Docker-Content-Digest
+    Note over D,R: ---------- pull ----------
+    D->>R: GET /v2/team/app/manifests/1.2.0
+    R-->>D: manifest（含各层 digest）
+    D->>D: 对比本地已有层，只下载缺失的层
+    D->>R: GET /v2/team/app/blobs/sha256:5f70...
+    R-->>D: 层数据
+```
+
+图解说明：
+
+- 推送是「**先问后传**」：每层先 `HEAD` 问远端有没有，404 才走 `POST` + `PUT` 上传，这就是增量同步的机制来源。
+- manifest 最后提交，且返回值带 `Docker-Content-Digest`——**只有 manifest 提交成功，这个 tag 才算真正生效**，之前传的层只是「无主 blob」。
+- 拉取是「先取清单、再按需取层」：manifest 里写着各层摘要，Docker 比对本地已有层后只下载缺的。
+- 理解这个顺序能解释一类怪问题：认证通过了、层也传完了，但 manifest 提交失败时，仓库里会有层却没有 tag。
 
 ## 三、详细用法
 
@@ -264,6 +365,33 @@ latest: digest: sha256:9c4a... size: 1201
 
 ## 五、常见问题与注意事项
 
+报错归类速查：
+
+```mermaid
+flowchart TD
+    A[push / pull 失败] --> B{报错文本关键词?}
+    B -->|denied: requested access<br/>to the resource is denied| C[认证 / 权限 / namespace 写错]
+    C --> C1[cat ~/.docker/config.json 核对 registry 地址]
+    C --> C2[注意 localhost:5000 与 127.0.0.1:5000 是两个仓库]
+    B -->|http: server gave HTTP response<br/>to HTTPS client| D[insecure registry 问题]
+    D --> D1[配证书，或写 insecure-registries 后重启 daemon]
+    B -->|manifest invalid / unknown| E[清单格式不兼容]
+    E --> E1[升级客户端 / 开启旧格式兼容选项]
+    B -->|413 Request Entity Too Large| F[前面有 nginx 反代]
+    F --> F1[调大 client_max_body_size 与读超时]
+    B -->|推送卡住不动| G[层太大 / 磁盘满 / _uploads 堆积]
+    G --> G1[查磁盘使用率与 _uploads 目录大小]
+    B -->|push 成功但 pull 找不到| H[名字逐字符不一致]
+    H --> H1[curl /v2/_catalog 与 tags/list 核对]
+```
+
+图解说明：
+
+- 每条报错都指向一个固定的原因类别，先按关键词分流，能省掉大量猜测。
+- `denied` 与 `HTTPS client` 两类占实际问题的绝大多数，且都跟「名字写对没有」直接相关。
+- 「推送卡住」最容易被误判为网络问题，实际常常是磁盘满——Registry 写满时报错并不友好。
+- `push` 成功但 `pull` 找不到，几乎总是名字（含端口、tag）没对齐，用 API 直接查最可靠。
+
 **1. `denied: requested access to the resource is denied`**
 
 三种可能：没登录、登录的账号对该命名空间无写权限、镜像名里的 namespace 写错。检查 `docker login` 状态用 `cat ~/.docker/config.json`，注意凭据里存的 registry 地址必须与推送名字里的主机**完全一致**（`localhost:5000` 与 `127.0.0.1:5000` 被视为两个不同的仓库）。
@@ -304,6 +432,38 @@ latest: digest: sha256:9c4a... size: 1201
 
 - **blob**：按摘要存放的层数据与配置文件，路径形如 `docker/registry/v2/blobs/sha256/ab/abcd.../data`。目录按摘要前两位做一级散列，避免单目录文件过多。
 - **manifest 与 tag 链接**：`docker/registry/v2/repositories/<名字>/_manifests/tags/<tag>/current/link` 只是一个指向某个摘要的小文件。
+
+```text
+Registry 磁盘布局（关键部分）
+
+  /var/lib/registry/
+  └── docker/registry/v2/
+      ├── blobs/sha256/                     ← 层与配置，按摘要前两位散列
+      │   ├── ab/
+      │   │   └── abcd1234.../data          ← 一个 blob = 一份层内容
+      │   └── 5f/
+      │       └── 5f70bf18a086.../data
+      ├── repositories/
+      │   └── team/app/
+      │       ├── _layers/sha256/.../link   ← 「这个仓库引用了哪些层」
+      │       └── _manifests/
+      │           ├── revisions/sha256/.../link
+      │           └── tags/1.2.0/
+      │               ├── current/link      ← tag 只是一个指向摘要的小文件
+      │               └── index/link
+      └── _uploads/                         ← 分块上传的临时分片，中断会堆积
+
+  删 tag  = 删掉 tags/1.2.0/current/link 这一个小文件
+            → blob 仍被 _layers 引用，磁盘不降
+  跑 GC   = 扫描所有 manifest 引用，删除「没被任何 manifest 引用」的 blob
+```
+
+图解说明：
+
+- `blobs/` 按摘要前两位分目录，是为了避免单个目录下文件过多导致文件系统性能劣化。
+- tag 在磁盘上**只是一个 link 小文件**，指向某个 manifest 摘要——所以 tag 可以被静默覆盖，代价极低。
+- 删 tag 不等于删数据：blob 仍被 `_layers` 引用，必须再跑垃圾回收才真正释放空间。
+- `_uploads/` 是监控盲区：中断的分片占空间却对外不可见，磁盘写满时推送表现为「卡住」而不是明确报错。
 
 由此可以推导出几个结论：
 
@@ -372,6 +532,30 @@ done
 ```
 
 注意 `docker manifest inspect` 访问远端时**不会自动使用 `docker login` 的凭据**，遇到私有仓库可能需要额外处理认证；不同版本行为有差异，以具体版本为准。稳妥起见，校验也可以改在两台机器上分别执行 `docker pull` 后比对 IMAGE ID。
+
+```mermaid
+flowchart TD
+    A[需要在两个仓库之间搬镜像] --> B{网络是否互通?}
+    B -->|完全隔离| C[方法三: docker save / load<br/>离线 tar 搬运]
+    B -->|互通| D{规模与频率?}
+    D -->|一次性 / 少量 / 要完全可控| E[方法一: pull - tag - push 脚本]
+    D -->|大规模 / 持续同步| F{仓库产品是否自带复制?}
+    F -->|Harbor 等内置| G[方法二: 仓库侧复制规则]
+    F -->|裸 Registry| E
+    E --> E1[逐个镜像 pull 源 tag]
+    E1 --> E2[docker tag 改成目标仓库完整引用]
+    E2 --> E3[docker push 只传目标缺失的层]
+    E3 --> E4[比对两端 digest 一致性]
+    C --> C1[体积大 / 每次人工搬运 / 只适合一次性交付]
+    G --> G1[无需中转机器<br/>但排查依赖具体产品]
+```
+
+图解说明：
+
+- 三种方法的选择依据只有两条：**网络是否互通**和**同步规模/频率**，先问这两点再选方案。
+- 方法一（pull-tag-push）复用本文三条命令，最可控，代价是要有一台能同时访问两端的中转机器。
+- 无论用哪种方法，**比对两端 digest** 都是必要步骤，否则可能因为 tag 被覆盖而搬过去一个内容不同的镜像。
+- 离线 tar 搬运在网络隔离环境是唯一选择，但体积大且无法自动化，只适合一次性交付。
 
 **方法二：仓库复制功能**。部分仓库实现自带复制 / 同步机制（Docker Registry 的镜像同步功能需要额外组件，Harbor 等商业/开源方案内置复制规则）。这种方式在仓库服务端完成，不需要中转机器，适合大规模、跨网络的持续同步，但配置与故障排查依赖具体产品。
 

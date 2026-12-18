@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Php<AppServ安装>
 
+> **一句话**：AppServ 把 Apache + PHP + MySQL + phpMyAdmin 打成一路 `Next` 的安装包，安装本身不难，真正的坑全在**装到非 C 盘后脚本与注册表里写死的路径**。
+
 ## 一、背景：AppServ 是什么
 
 在 Windows 上做 PHP 开发，最原始的做法是分别下载 Apache、PHP、MySQL 三个安装包，逐个安装，再手工改 `httpd.conf`、`php.ini`、`my.ini`，把三者串起来。这套流程对新手非常不友好：版本配对、模块加载路径、环境变量、端口冲突，任何一步错了都可能出现「Apache 起不来」「PHP 找不到 mysqli 扩展」这类问题，排查成本很高。
@@ -35,6 +37,36 @@ AppServ 所包含的软件有：
 
 由此可得一条重要的排查思路：**Web 层面报错要先分清是 Apache 层、PHP 层还是 MySQL 层**。页面完全打不开，多半是 Apache/端口/防火墙；页面能开但 PHP 报 500，多半是 PHP 扩展或语法；只有数据库相关操作报错，才是 MySQL 层的问题。
 
+### 2.1 Apache + PHP + MySQL 请求链路
+
+```mermaid
+sequenceDiagram
+    participant B as 浏览器
+    participant A as Apache (httpd)
+    participant P as PHP 解释器
+    participant M as MySQL 服务
+    participant D as 磁盘上的数据目录
+
+    B->>A: GET http://127.0.0.1:8080/phpmyadmin/
+    A->>A: 查 httpd.conf 定位 DocumentRoot
+    A->>A: 请求是 .php → 交给 php_module
+    A->>P: 解析脚本并执行
+    P->>M: mysqli / pdo_mysql 连接（TCP 或 socket）
+    M->>D: 读 data/ 下的表文件
+    D-->>M: 数据页
+    M-->>P: 查询结果集
+    P->>P: 生成 HTML
+    P-->>A: 返回输出
+    A-->>B: HTTP 响应（HTML）
+    Note over B,M: 链路中任一环断了，页面就以不同形态报错
+```
+
+图解说明：
+
+- 三层各管一段：Apache 管「请求找到谁、怎么交给 PHP」，PHP 管「业务逻辑与 SQL」，MySQL 管「数据本身」。
+- 请求从 `.php` 后缀开始就切换到 PHP 解释器，`php_module` 没加载或版本不匹配，Apache 会直接返回 500。
+- MySQL 挂了时 Apache 与 PHP 仍然正常响应，页面上只有「数据库相关操作」失败——这正是分层排查的依据。
+
 ## 三、安装前准备
 
 - 操作系统：Windows（AppServ 8.0 及之前版本主要为 Windows 平台产品，后续是否提供其他平台以官网为准）。
@@ -43,6 +75,37 @@ AppServ 所包含的软件有：
 - **不要安装在系统盘（C 盘）**：C 盘重装系统或做系统还原时会清空该目录，届时集成环境和 MySQL 数据都会丢失。
 
 ## 四、详细安装步骤
+
+### 0. 安装流程图
+
+```mermaid
+flowchart TD
+    A[下载 AppServ 安装包] --> B["启动向导: Next → I Agree"]
+    B --> C["选择安装目录<br/>建议 D:\AppServ，不要 C 盘"]
+    C --> D[选择组件<br/>Apache + MySQL + PHP + phpMyAdmin]
+    D --> E[配置 Apache<br/>Server Name / Email / 端口 8080]
+    E --> F[配置 MySQL<br/>root 密码 / 字符集 UTF-8]
+    F --> G[Install 开始安装<br/>写配置文件、注册服务]
+    G --> H[Finish 自动启动<br/>Apache 与 MySQL 服务]
+    H --> I{"浏览器打开 localhost:8080"}
+    I -->|有欢迎页| J[Web 环境 OK<br/>建 info.php 再验证一次]
+    I -->|打不开| K[查 Apache 端口占用<br/>error.log]
+    J --> L[打开 phpMyAdmin<br/>root + 步骤 6 设的密码]
+    L --> M{能登录?}
+    M -->|能| N[环境完全可用<br/>建 testDB 测试]
+    M -->|错误 2002| N1[MySQL 服务没起<br/>改注册表 ImagePath]
+    M -->|错误 1045| N2[密码不对<br/>跑 resetpwd.php 提权重置]
+    M -->|错误 1862| N3[密码过期<br/>命令行 SET PASSWORD]
+    N1 --> L
+    N2 --> L
+    N3 --> L
+```
+
+图解说明：
+
+- 前 8 步是安装向导，之后全是**验证与救火**；真正花时间的永远是右半边那三条错误分支。
+- 三个错误码对应三个不同层次的根因：服务没起（路径）、密码不对（脚本路径）、密码过期（策略）。
+- 端口改成 8080 是有意的：避开 IIS 的 80，减少一类与 PHP 无关的干扰。
 
 ### 1. 下载安装包
 
@@ -127,6 +190,50 @@ D:\AppServ\
 - Apache 访问日志与错误日志：`Apache24\logs\access.log`、`Apache24\logs\error.log`
 - Apache 配置：`Apache24\conf\httpd.conf`（改端口、改 DocumentRoot 都在这里）
 - PHP 配置：`php\php.ini`（改上传大小、时区、扩展开关）
+
+### 5.1 目录结构与「写死路径」分布
+
+```text
+D:\AppServ\
+│
+├── Apache24\
+│   ├── bin\httpd.exe          ← Apache 主程序
+│   ├── conf\httpd.conf        ← ★ Listen 端口、ServerName、DocumentRoot
+│   ├── modules\mod_php.so     ← ★ php_module，DLL 方式加载 PHP
+│   └── logs\
+│       ├── access.log          ← 访问日志（看请求有没有到 Apache）
+│       └── error.log           ← ★ 错误日志（端口冲突/模块加载失败都在这）
+│
+├── php7\
+│   ├── php.ini                 ← ★ 扩展开关、上传大小、时区
+│   ├── php.exe                 ← 命令行执行 PHP 脚本
+│   └── ext\php_mysqli.dll      ← ★ 扩展目录，缺失则 PHP 无法连 MySQL
+│
+├── MySQL\
+│   ├── bin\mysqld.exe          ← ★ 服务实际启动的二进制（路径写死的重灾区）
+│   ├── bin\mysql.exe           ← 命令行客户端（改 root 密码用）
+│   ├── my.ini                   ← ★ 端口、字符集、data 目录、密码过期策略
+│   ├── data\                    ← ★ 数据库文件所在（备份重点）
+│   └── scripts\resetpwd.php     ← ★ 密码重置脚本，里面 mysqld 路径写死
+│
+├── www\                         ← ★ 站点根目录 DocumentRoot
+│   ├── index.php
+│   ├── info.php                 ← 验证用，验完即删
+│   └── phpmyadmin\              ← phpMyAdmin，本身就是个 PHP 应用
+│
+└── Uninstall.exe
+
+注册表（系统级，同样指向安装目录）
+HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\mysql57
+    ImagePath = "...\bin\mysqld --defaults-file=...\my.ini"
+    ★ 装到 D 盘时这里若还写着 C:\AppServ，服务就起不来 → #2002
+```
+
+图解说明：
+
+- 目录结构里带 ★ 的位置就是「非默认安装路径」时最容易出问题的地方：配置文件、模块路径、注册表 ImagePath、脚本内硬编码路径。
+- 报 `#2002` 时先看注册表 `ImagePath` 与 `MySQL\bin\mysqld.exe` 实际位置是否一致；报 `#1045` 时看 `scripts\resetpwd.php` 里 exec 那行的盘符。
+- `www\` 是唯一需要备份的业务目录，`MySQL\data\` 是唯一需要单独备份的数据目录，其余都是可再生的程序文件。
 
 ## 六、常见问题与排查（重点）
 
@@ -233,6 +340,37 @@ $link = mysqli_connect('127.0.0.1', 'root', 'rootpassword', 'testDB');
 mysqli_set_charset($link, 'utf8mb4');
 ```
 
+### 6.1 报错分诊决策树
+
+```mermaid
+flowchart TD
+    A["打开 http://127.0.0.1:8080 异常"] --> B{页面完全打不开?}
+    B -->|是| B1["Apache 层<br/>查 error.log: 端口占用?<br/>netstat -ano 查 8080 端口"]
+    B -->|否, 页面能开| C{phpMyAdmin 能打开吗?}
+    C -->|打不开, 500| C1[PHP 层<br/>php_module 未加载 / PHP 版本不匹配<br/>查 error.log 与 httpd.conf]
+    C -->|能打开| D{登录时报什么码?}
+    D -->|2002 服务器没有响应| D1[MySQL 服务没起<br/>查 services.msc 与注册表 ImagePath]
+    D -->|1045 Access denied| D2[密码不对<br/>跑 AppServ → Reset MySQL Root Password<br/>注意脚本内盘符]
+    D -->|1862 password expired| D3["密码过期<br/>MySQL Command Line Client 里<br/>SET PASSWORD = PASSWORD('xxx')"]
+    D -->|登录成功| E[环境可用]
+    B1 --> Z[修复后重测]
+    C1 --> Z
+    D1 --> Z
+    D2 --> Z
+    D3 --> Z
+    E --> F{页面中文乱码?}
+    F -->|是| F1["三处字符集对齐<br/>文件 UTF-8 无 BOM、页面 meta charset、<br/>连接时 mysqli_set_charset utf8mb4"]
+    F -->|否| G[完成]
+    F1 --> G
+    Z --> B
+```
+
+图解说明：
+
+- 分诊的第一刀是「页面打不开」还是「页面打得开但登录失败」——前者是 Apache 端口/服务问题，后者是 PHP 或 MySQL 问题。
+- 三个 phpMyAdmin 错误码按 `2002 → 1045 → 1862` 是**排查的自然顺序**：先确认服务在跑，再确认密码对，最后才轮到密码策略。
+- 乱码问题不在错误码里而是另一个分支：它是编码三方不一致，不是权限或路径问题。
+
 ## 七、注意事项
 
 - **路径不要用中文和空格**：集成环境的部分脚本写死了路径，含空格或中文时容易出现难以定位的故障。
@@ -250,6 +388,35 @@ AppServ 把 Apache + PHP + MySQL + phpMyAdmin 打成一个安装包，让 Window
 3. MySQL 5.7 密码过期策略 → `#1862`，需要用命令行 `SET PASSWORD` 重新设置。
 
 把这三个坑的原理（**路径写死**、**skip-grant-tables 提权重置**、**密码生命周期**）理解清楚，之后换到 XAMPP、WampServer 乃至 Linux 手动搭建时，思路是相通的。
+
+```text
+「装到 D 盘」这一件事引发的连锁故障
+
+  前提：安装目录选了 D:\AppServ，但部分脚本/注册表仍写 C:\AppServ
+     │
+     ├──► Windows 服务 ImagePath 指向 C:\AppServ\...\mysqld.exe
+     │      └─► 服务起不来（文件不存在）
+     │            └─► phpMyAdmin: #2002 服务器没有响应
+     │                  └─► 改注册表 Services\mysql57 的 ImagePath
+     │
+     ├──► scripts\resetpwd.php 里 exec 的 mysqld 路径写死 C:\
+     │      └─► 重置密码工具无效果
+     │            └─► 改脚本里的盘符为 D:\  → 再执行重置
+     │
+     └──► MySQL 5.7+ default_password_lifetime 密码过期策略
+            └─► #1862 Your password has expired
+                  └─► MySQL Command Line Client 里 SET PASSWORD 改密
+
+  共同根因：安装程序假定默认路径 C:\AppServ
+  一劳永逸的做法：要么装在 C:\AppServ（放弃重装系统时的数据保全），
+                   要么安装后全局搜索并修正所有写死的 C:\AppServ
+```
+
+图解说明：
+
+- 三个看似独立的报错码，追到底是同一个前提造成的：安装程序把路径写死了，而安装时改了目录。
+- 每个故障都发生在「前一环已修好」之后才会暴露，所以排查必须按 `2002 → 1045 → 1862` 顺序推进，不能跳步。
+- 「全局搜索 `C:\AppServ` 逐个替换」是修复这类问题的通用手法，注册表与脚本文件都要过一遍。
 
 经历过这么多错误，终于配置完成，真是不容易。我们可以创建一个数据库测试一下：点「新建」，数据库名填写 `testDB`，点「创建」按钮。
 

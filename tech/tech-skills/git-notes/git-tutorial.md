@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Git使用教程
 
+> **一句话**：Git 的一切操作，都是在「工作区 / 暂存区 / 本地仓库 / 远程仓库」这四个区域之间搬运数据，并在提交图上移动指针。
+
 ## 一、Git 是什么？
 
 Git 是目前世界上最先进的**分布式版本控制系统**（Distributed Version Control System）。
@@ -24,6 +26,62 @@ Git 是目前世界上最先进的**分布式版本控制系统**（Distributed 
 - **Index / Stage（暂存区）**：存放在 `.git/index`，是“下一次提交的候选清单”。
 - **Repository（仓库区 / 本地仓库）**：`.git` 目录里的对象库与引用，保存全部历史。
 - **Remote（远程仓库）**：托管在 GitHub / GitLab / Gitee 等平台上的另一份完整仓库。
+
+### 1.1 四个区域之间的数据流
+
+```mermaid
+flowchart LR
+    W[工作区<br/>Workspace] -->|git add| I[暂存区<br/>Index]
+    I -->|git commit| R[本地仓库<br/>.git/objects + refs]
+    R -->|git push| O[远程仓库<br/>origin]
+    O -->|git fetch| RT[远程跟踪分支<br/>origin/master]
+    RT -->|git merge / rebase| R
+    O -->|git pull| R
+    R -->|git checkout / restore| W
+    I -->|git checkout -- file| W
+    W -.->|git stash| S[(stash 栈)]
+    S -.->|git stash pop| W
+```
+
+图解说明：
+
+- 正向流动是「add → commit → push」，每一步都只前进一层；逆向流动（fetch / pull / restore / checkout）则是把数据往回搬。
+- `git pull` = `git fetch` + `git merge`（或 rebase），所以它会同时跨越两层；`git fetch` 只更新 `origin/*`，不碰你的工作区。
+- `git stash` 是工作区的「旁路停车场」：不产生提交，也不进版本库历史，随时可以 pop 回来。
+
+### 1.2 Git 的对象模型：一次提交到底存了什么
+
+```text
+                    refs/heads/master
+                            │
+                            ▼
+                    ┌───────────────┐
+                    │ commit 2b1e7c4│  ← 作者、时间、提交信息、parent
+                    └───────┬───────┘
+                            │ tree
+                            ▼
+                    ┌───────────────┐
+                    │  tree 根目录   │
+                    └───┬───────┬───┘
+                        │       │
+              ┌─────────▼──┐  ┌─▼──────────┐
+              │ blob       │  │ tree 子目录│
+              │ readme.txt │  │  src/      │
+              │ "11111111" │  └─────┬──────┘
+              └────────────┘        │
+                                    ▼
+                             ┌──────────────┐
+                             │ blob a.java  │
+                             └──────────────┘
+
+        tag v1.0 ──▶ commit（附注标签则先指向一个 tag 对象，再指向 commit）
+```
+
+图解说明：
+
+- **blob** 存文件内容（不含文件名）；**tree** 存「文件名 → blob/tree」的目录结构；**commit** 存「tree + parent + 作者 + 信息」；**tag** 是给 commit 起的固定别名。
+- 相同的文件内容在 Git 里只存一份 blob，所以「改一行」只新增一个 blob + 一个 tree + 一个 commit，而不是整份副本。
+- 分支（`refs/heads/*`）只是指向 commit 的指针，HEAD 又指向分支——这就是为什么创建分支是「秒级」的。
 
 （另有一个容易混淆的概念 **stash**：用来临时“藏起”未提交的工作现场，见第八节。）
 
@@ -45,6 +103,30 @@ Git 是目前世界上最先进的**分布式版本控制系统**（Distributed 
 | 历史 | 线性，依赖服务器 | 本地完整历史，可任意回退 |
 | 风险 | 服务器损坏可能丢历史 | 任意一份克隆都可作为备份 |
 | 协作 | 依赖中央服务器在线 | 可通过远程仓库同步，也可点对点 |
+
+```text
+SVN（集中式）                       Git（分布式）
+
+      ┌──────────────┐                   ┌──────────────┐
+      │  中央服务器   │                   │   origin     │
+      │ 版本库(唯一)  │                   │ (远端副本)    │
+      └──┬───┬───┬───┘                   └──┬────────┬──┘
+         │   │   │                          │        │
+    ┌────▼┐┌─▼──┐┌▼────┐              ┌────▼───┐┌───▼────┐
+    │开发A││开发B││开发C│              │ 克隆A  ││ 克隆B  │
+    │只有 ││只有 ││只有 │              │完整历史 ││完整历史 │
+    │工作区││工作区││工作区│              │+工作区 ││+工作区 │
+    └─────┘└────┘└─────┘              └────────┘└────────┘
+
+  断网 = 不能提交/看历史              断网 = 提交、看历史、开分支全都可以
+  服务器挂 = 历史可能丢               任意一份克隆 = 完整备份
+```
+
+图解说明：
+
+- SVN 客户端本地只有「工作副本」，历史只存在于服务器；Git 的每次克隆都把 `.git` 完整带走。
+- 这直接决定了两个能力：**离线提交**和**任意克隆都是备份**，也解释了为什么 Git 分支可以随便开。
+- 也正因为历史人人都有，「改写已推送历史」在 Git 里才格外危险——别人手里都有一份你的旧历史。
 
 ---
 
@@ -243,6 +325,31 @@ git reset --hard 6fcfc89
 
 **要点**：`git reflog` 记录的是**本地 HEAD 的移动历史**，是“后悔药”。它只能救回本地操作过的提交，且受 `gc.reflogExpire`（默认 90 天）限制，**以具体版本与配置为准**。
 
+### 5.3 回退时指针是怎么动的
+
+```text
+回退前：
+  6fcfc89 ── a30d1ee ── 2b1e7c4
+                             ▲
+                     master ─┘   HEAD → master
+
+git reset --hard HEAD^   （把 master 往左挪一格）
+  6fcfc89 ── a30d1ee ── 2b1e7c4
+                 ▲           ╎
+         master ─┘           ╎ 提交还在对象库里，只是没人引用了
+                             ╎ （reflog 里仍能找到它）
+回退后：
+  HEAD → master → a30d1ee
+
+再 git reset --hard 2b1e7c4   （指针挪回去，提交原样复活）
+```
+
+图解说明：
+
+- `reset` **从不删除提交**，它只是移动分支指针；被丢下的提交变成「不可达对象」，要等 `git gc` 才会真正回收。
+- 这就是为什么 `git reflog` 能当后悔药——它记的是「指针每一步移到哪」，与提交是否可达无关。
+- `--hard` 会连工作区一起重置，所以**未提交**的改动才是真正丢失的东西，reflog 救不回它们。
+
 ---
 
 ## 六、理解工作区与暂存区的区别
@@ -293,6 +400,28 @@ $ git commit -m "添加 test.txt 与 readme.txt 第四行"
 ```
 
 **关键区分**：`git diff` 看的是“工作区 vs 暂存区”，`git diff --cached`（或 `--staged`）看的是“暂存区 vs HEAD”。搞清这三个层次（HEAD / index / working tree），Git 的绝大部分行为都能解释得通。
+
+```text
+        工作区            暂存区            HEAD（最近一次提交）
+      working tree        index              commit
+     ┌───────────┐     ┌───────────┐     ┌───────────┐
+     │ readme: 4行│     │ readme: 3行│     │ readme: 3行│
+     │ +test.txt │     │           │     │           │
+     └─────┬─────┘     └─────┬─────┘     └─────┬─────┘
+           │                 │                 │
+           └── git diff ─────►│                 │
+           │      （未暂存的改动）             │
+                             └── git diff --cached ──►│
+                                   （已暂存、待提交的改动）
+           └─────────── git diff HEAD ───────────────►
+                        （工作区与最近提交的全部差异）
+```
+
+图解说明：
+
+- 三个区域是三份快照，**两两相减**就得到三种 `git diff`；搞混它们是新手最常见的困惑来源。
+- `git status` 里的 `Changes not staged` 对应第一段差异，`Changes to be committed` 对应第二段。
+- 只要记住「add 是把改动从工作区搬进暂存区」，`git restore` / `git reset` / `git checkout --` 这些撤销命令谁动哪一层就一目了然。
 
 ---
 
@@ -548,6 +677,35 @@ git branch -D name     # 强制删除未合并的分支
 git branch -m old new  # 重命名分支
 ```
 
+### 9.3.1 三种「合流」方式的历史形状
+
+```text
+起点：A ── B              master 在 B，dev 从 B 分出去后有 C、D
+
+① Fast-forward（master 无独有提交）
+   A ── B ── C ── D
+                     ▲
+                master ┘          没有合并提交，只是指针前移
+
+② --no-ff（强制留合并记录）
+   A ── B ── C ── D
+          \          ╱
+           ── M ────             master → M（两个父提交：B 侧与 D）
+              ▲
+         master ┘
+
+③ rebase（把 dev 的提交重放到 master 之上）
+   A ── B ── X ── C' ── D'        C、D 被复制成 C'、D'（哈希已变）
+                             ▲
+                       dev/master ┘      历史是线性的，看不出曾有分叉
+```
+
+图解说明：
+
+- Fast-forward 最快但**抹掉了分支痕迹**，日后看历史不知道曾经有过 dev；`--no-ff` 用一条合并提交把边界留下来。
+- rebase 得到最干净的线性历史，代价是**提交哈希全部改变**，所以只能用于还没推给别人用的分支。
+- 团队里常见搭配：特性分支拉取主分支用 rebase，特性分支合回主分支用 merge（`--no-ff`）。
+
 ### 9.4 如何解决冲突
 
 一步一步来：
@@ -605,6 +763,28 @@ git log --graph --pretty=oneline --abbrev-commit
 ```
 
 > 冲突时 Git 会停在“合并进行中”的状态；想放弃这次合并可以 `git merge --abort`（或 `git reset --hard`），**注意后者会丢弃工作区改动**。
+
+```mermaid
+flowchart TD
+    A[git merge fenzhi1] --> B{有冲突?}
+    B -->|否| C[自动生成合并提交<br/>结束]
+    B -->|是| D[Git 停住<br/>工作区写入冲突标记]
+    D --> E[git status 查看 both modified 文件]
+    E --> F{想放弃?}
+    F -->|是| G[git merge --abort<br/>回到合并前]
+    F -->|否| H[手工编辑文件<br/>删掉 &lt;&lt;&lt;&lt; ==== &gt;&gt;&gt;&gt; 标记]
+    H --> I[git add 标记已解决]
+    I --> J[git commit 完成合并]
+    J --> K[git log --graph 核对历史]
+    G --> L[结束]
+    K --> L
+```
+
+图解说明：
+
+- 冲突不是报错，而是 Git 主动「停下来问你」——它不会替你猜业务意图。
+- **必须先 `git add` 再 `git commit`**：只改文件不 add，Git 仍认为冲突未解决，commit 会被拒绝。
+- `git merge --abort` 是安全出口，只在合并进行中有效；合并完成后再想反悔就要靠 `git reflog` 或 `git revert -m`。
 
 ### 9.5 分支管理策略
 
@@ -699,6 +879,29 @@ git stash apply stash@{1}# 恢复指定 stash
 git stash clear          # 清空所有 stash（不可恢复，谨慎）
 git stash branch <name>  # 基于 stash 创建分支（常用于恢复冲突）
 ```
+
+```mermaid
+stateDiagram-v2
+    [*] --> 工作中: dev 分支改到一半
+    工作中 --> 工作区干净: git stash
+    工作区干净 --> 修复中: git checkout -b issue-404
+    修复中 --> master已合并: 修复完 merge --no-ff 回 master
+    master已合并 --> 工作中: git checkout dev
+    工作中 --> 工作区干净: git stash pop / apply
+    工作区干净 --> [*]: 提交或丢弃
+
+    note right of 工作区干净
+        stash 栈里存着 WIP
+        apply = 恢复但保留
+        pop   = 恢复并删除
+    end note
+```
+
+图解说明：
+
+- stash 的本质是「把工作区与暂存区的改动打包成一个特殊的提交对象，挂到 `refs/stash` 上」，所以它不污染分支历史。
+- 关键约束是**切换分支前工作区必须干净**，stash 正是为「活没干完但必须切走」准备的。
+- `pop` 一旦成功就删掉了栈顶条目；`apply` + `drop` 分两步，更适合「不确定恢复后会不会冲突」的场景。
 
 ---
 
@@ -818,6 +1021,29 @@ git push origin dev
 1. 首先，可以试图用 `git push origin branch-name` 推送自己的修改。
 2. 如果推送失败，则因为远程分支比你的本地更新，需要先用 `git pull` 试图合并。
 3. 如果合并有冲突，则需要解决冲突，并在本地提交；再用 `git push origin branch-name` 推送。
+
+```mermaid
+sequenceDiagram
+    participant Me as 我（本地 dev）
+    participant O as origin/dev
+    participant C as 同事
+    Note over O: 同事先推送了 C1
+    C->>O: git push（C1）
+    Me->>Me: 本地提交 M1、M2
+    Me->>O: git push origin dev
+    O-->>Me: ! [rejected] fetch first
+    Me->>O: git pull（fetch + merge）
+    O-->>Me: 取回 C1
+    Me->>Me: 合并，若冲突则手改 + add + commit
+    Me->>O: git push origin dev ✅
+    Note over Me,O: 远端历史 = C1 + M1 + M2 + 合并提交
+```
+
+图解说明：
+
+- `push` 被拒**不是错误**，而是 Git 在保护别人的提交：远端有你没有的东西时，不允许你直接覆盖。
+- 正确出口永远是「先拉后推」，而不是 `--force`；强推只适用于确认该分支只有你一个人在用。
+- 冲突会在 `git pull` 之后的合并阶段暴露，处理方式和本地分支合并完全一样。
 
 ---
 

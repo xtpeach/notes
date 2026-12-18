@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # 撤销已经push的commit
 
+> **一句话**：本地提交随便撤（reset），已推送的提交要分清「别人有没有拉过」——拉过就 revert，没拉过才考虑 reset + 强推。
+
 ## 一、背景与问题
 
 写代码时常会遇到「提交错了，想撤回」的情况：
@@ -40,6 +42,26 @@ source: OneNote 本地全文索引导出
 
 撤回的本质是「让指针退回去」，但要决定**退回后改动留在哪一层**。
 
+```text
+   工作区          暂存区          本地仓库        远程仓库
+  ┌───────┐      ┌───────┐      ┌───────┐     ┌───────┐
+  │ 磁盘  │─add─▶│ index │─commit▶│ HEAD  │─push▶│origin │
+  │ 文件  │◀─────│       │◀──────│       │◀─────│       │
+  └───────┘      └───────┘      └───────┘     └───────┘
+     ▲              ▲              ▲             ▲
+     │              │              │             │
+  restore       reset --mixed   reset --soft   push / revert
+  （只动一层）   （动两层）      （动指针）    （动远端）
+
+  ── 撤回跨度越大，丢的东西越多 ─────────────────────▶
+```
+
+图解说明：
+
+- 撤回命令按「向左回退几层」排列：跨度越小越安全，`--hard` 直接回退三层，把未提交改动也一并抹掉。
+- **远端是独立的一层**：本地 reset 之后远端毫不知情，必须再 `push`（或强推）才会生效。
+- 判断某个操作危不危险，就看它一次动了多少层、有没有动到别人也看得到的那一层。
+
 ### 2.2 `git reset` 的四种类型
 
 | 类型 | 分支指针 | 暂存区 | 工作区 | 未提交改动 |
@@ -51,12 +73,72 @@ source: OneNote 本地全文索引导出
 
 IDEA 的 `Reset Current Branch to Here` / `Reset HEAD` 对话框里的 `Reset Type` 就是这四个。
 
+```text
+重置前：  C1 ── C2 ── C3 ── C4 ←HEAD   工作区里有 C3/C4 的改动
+
+         分支指针      暂存区        工作区         改动去哪了
+         ────────      ──────        ──────         ──────────
+ Soft      退到 C2      不变          不变          全在暂存区，直接可 commit
+ Mixed     退到 C2      重置          不变          回到工作区，需重新 add
+ Hard      退到 C2      重置          重置          全部消失（危险）
+ Keep      退到 C2      重置          保留无冲突的   与目标冲突的那部分丢失
+
+   ※ 四种模式移动指针的幅度完全一样，区别只在「改动被留在哪一层」
+   ※ 真正丢数据的只有 Hard（以及 Keep 里冲突的那部分）
+```
+
+图解说明：
+
+- 四个选项的**指针行为完全相同**，选哪个只决定「被撤回的改动留在暂存区、留在工作区，还是直接扔掉」。
+- 因此「想重新组织提交」选 Soft/Mixed，「确认不要这些改动」才选 Hard。
+- Keep 是折中：它会保护你工作区里与目标提交不冲突的改动，只丢掉会造成冲突的那部分。
+
 ### 2.3 `reset` 与 `revert` 的根本区别
 
 - **`reset`**：移动分支指针，**改写历史**。原来那条提交从分支上消失（但短期留在 reflog 里）。适合**本地、未推送**的提交。
 - **`revert`**：新增一条「反向提交」，**追加历史**。原提交还在，历史里能看到「提交 A」和「撤销 A」。适合**已推送、可能被他人拉取**的提交。
 
 已 push 的提交到底能不能 reset？**能，但需要强推（force push），属于改写公共历史**，只有在「该分支只有你在用、且你确认没人基于它工作」时才安全。如果分支是 `master`/`main` 这类公共分支，通常有保护规则禁止强推，只能用 revert。
+
+```text
+初始：   C1 ── C2 ── C3     master / origin/master 都在 C3
+                        ▲  ← 错误提交就是 C3
+
+【reset + 强推】改写历史
+         C1 ── C2 ── C3（不可达）
+                  ▲
+           master ─┘   ← 本地指针退到 C2
+           然后 git push -f → 远端也退到 C2
+         后果：别人手里的 C3 变成「孤儿」，下次 push 会被拒，需要重新对齐
+
+【revert】追加历史
+         C1 ── C2 ── C3 ── C3'
+                              ▲
+                        master ┘   ← C3' 是「撤销 C3」的反向提交
+         后果：别人 pull 后平滑前进，历史连续，谁都不会出问题
+```
+
+图解说明：
+
+- reset 是**擦除**（把提交从分支上摘掉），revert 是**追加**（新增一条抵消作用的提交）；历史长度一个变短一个变长。
+- 擦除必须强推，强推会让所有已拉取的人进入「远端比本地旧」的状态，需要人工对齐。
+- 追加只需要普通 push，代价是历史里永远留着「提交 A」和「撤销 A」两条记录。
+
+### 2.3.1 三种撤回方式的风险对比
+
+| 方式 | 是否改写历史 | 是否需要强推 | 对已拉取的同事 | 改动是否保留 |
+| --- | --- | --- | --- | --- |
+| `reset --soft` / `--mixed` | 是（本地） | 否（未推送时） | 无影响（还没推） | 保留 |
+| `reset --hard` | 是 | 已推送则需要 | 灾难（提交消失） | 全部丢弃 |
+| `revert` | 否 | 否 | 无影响 | 生成反向提交 |
+| `commit --amend` | 是（改写最后一条） | 已推送则需要 | 灾难（哈希变化） | 保留 |
+| `git rm --cached` + 重新提交 | 否（追加） | 否 | 无影响 | 仅停止跟踪，历史里仍在 |
+
+图解说明：
+
+- 表里唯一「既安全又适合公共分支」的是 `revert`，代价是历史里多一条反向提交。
+- `amend` 常被误认为无害，但它和 reset 一样会**改写哈希**，在公共分支上与强推是同一类风险。
+- `git rm --cached` 不是撤回而是「以后不再跟踪」，历史里的敏感内容仍在，必须配合撤销凭据本身。
 
 ### 2.4 强推的风险与 `--force-with-lease`
 
@@ -153,6 +235,35 @@ git push -f origin feature/order
 ```
 
 `(forced update)` 就是强推成功的标志。
+
+```mermaid
+sequenceDiagram
+    participant W as 工作区
+    participant L as 本地分支 feature/order
+    participant O as origin/feature/order
+    participant T as 同事
+    Note over L,O: 初始：本地与远端都在 f4e5d6c（错误提交）
+    L->>L: git branch backup-before-reset（先备份）
+    L->>L: git reset --hard 9c8b7a6
+    Note over L: HEAD is now at 9c8b7a6
+    Note over O: 远端仍是 f4e5d6c，此时本地落后于远端
+    L->>O: git push --force-with-lease
+    alt 远端没有别人的新提交
+        O-->>L: + f4e5d6c...9c8b7a6 (forced update) ✅
+    else 同事在此期间推过新提交
+        O-->>L: ! [rejected] (stale info) ❌
+        Note over L: 必须先 fetch 看清别人的提交再决定
+    end
+    T->>O: 同事下次 push
+    O-->>T: ! [rejected] non-fast-forward
+    Note over T: 需要 fetch + reset --hard origin/<branch> 对齐
+```
+
+图解说明：
+
+- 强推本质是「让远端指向一个更旧的提交」，所以本地状态从「落后」变成「强行覆盖」。
+- `--force-with-lease` 的保护点是「远端是否还停在我上次看到的位置」；有人插了提交就拒绝，避免误抹。
+- 强推成功后**同事一定会撞墙**：他们的本地还留着被撤掉的提交，需要手工对齐，务必提前通知。
 
 ### 3.3 更安全的做法：用 revert 撤销已推送的提交
 
@@ -266,6 +377,31 @@ git stash push -u -m "重置前备份"
 git diff > backup.patch
 git diff --staged >> backup.patch
 ```
+
+```mermaid
+flowchart TD
+    A[准备执行 Hard 重置 / 强推] --> B{要备份的是已提交内容还是未提交改动?}
+    B -->|已提交| C[git branch backup-before-reset<br/>最简单最可靠]
+    B -->|未提交| D{改动想留在仓库里还是导出?}
+    D -->|留在仓库| E[git stash push -u -m 备份<br/>之后可 pop]
+    D -->|导出成文件| F[git diff > backup.patch<br/>+ --staged 追加]
+    C --> G[执行危险操作]
+    E --> G
+    F --> G
+    G --> H{出问题了?}
+    H -->|提交找不回来| I[git reflog<br/>找哈希后 reset --hard / cherry-pick]
+    H -->|未提交改动丢了| J[reflog 救不回<br/>只能靠之前的 stash/patch]
+    H -->|reflog 也过期| K[git fsck --lost-found<br/>最后手段，不保证成功]
+    I --> L[恢复完成]
+    J --> L
+    K --> L
+```
+
+图解说明：
+
+- 备份分两类：**已提交内容**靠分支/标签留引用即可，**未提交改动**必须 stash 或导出补丁——这是唯一无法靠 reflog 找回的部分。
+- `git branch backup-before-reset` 成本为零（只是一个指针），是最推荐的「无悔操作」。
+- 一旦 `git gc` 清理了不可达对象，reflog 与 fsck 都可能失效，所以**备份永远比补救便宜**。
 
 已经 reset 之后如何抢救：
 
@@ -407,6 +543,32 @@ e5f6a7b (HEAD -> feature/order) feat: 新增订单列表
 
 ## 五、常见问题与注意事项
 
+```mermaid
+flowchart TD
+    A[我要撤回一个提交] --> B{提交推送到远端了吗?}
+    B -->|没有，只在本地| C{改动还要吗?}
+    C -->|要，重新组织后提交| D[reset --soft<br/>改动在暂存区]
+    C -->|要，重新挑选拆开| E[reset --mixed<br/>改动回工作区 + add -p]
+    C -->|不要| F[reset --hard<br/>先备份!]
+    B -->|推了| G{这个分支别人在用吗?}
+    G -->|不确定 / 是公共分支| H[revert<br/>追加反向提交]
+    G -->|确定只有我，且无保护规则| I[备份 → reset --hard → push --force-with-lease]
+    H --> J[git push 普通推送]
+    A2[只是提交信息写错] --> K[git commit --amend<br/>未推送时安全]
+    K --> L{已推送?}
+    L -->|是| M[必须强推<br/>风险同 reset]
+    L -->|否| N[安全]
+    A3[误提交了密钥] --> O[第一步永远是撤销凭据本身]
+    O --> P[git rm --cached + .gitignore]
+    P --> Q[必要时 filter-repo 清历史]
+```
+
+图解说明：
+
+- 主干只有两个判断：**推没推**、**别人用不用**；这两问决定是走 reset 还是 revert。
+- 「只改提交信息」看似无害，但已推送的 amend 同样要强推，风险与 reset 完全同级。
+- 敏感信息误提交是**唯一一个顺序不能颠倒**的场景：先撤销凭据，再谈清理历史。
+
 1. **该用 reset 还是 revert？** 判断标准只有一个：**这个提交有没有别人可能已经拉走**。没有 → reset；有或不确定 → revert。
 2. **`Hard` 之后代码丢了**——`--hard` 丢弃的是**未提交**的改动，无法用 reflog 找回。执行前先 `git branch backup` 或 `git stash -u`。已提交的内容可以用 reflog 找回。
 3. **强推把别人的提交冲掉了**——`git push -f` 的风险。用 `--force-with-lease` 可以在远端有新提交时拒绝你。
@@ -433,6 +595,52 @@ e5f6a7b (HEAD -> feature/order) feat: 新增订单列表
 - **敏感信息误提交**：先撤销凭据，再 `git rm --cached` + `.gitignore`，必要时用 `git filter-repo` 清历史。
 - **reflog 是最后一道保险**，但有时间窗口，且救不回未提交过的改动——**备份永远比补救便宜**。
 - 平台保护规则、IDEA 菜单文案、Git 选项可用性会随版本变化，**以具体版本为准**。
+
+```mermaid
+mindmap
+  root((撤销已推送提交))
+    本地撤回
+      IDEA Reset Current Branch to Here
+      选 Mixed 保留改动
+      命令行 reset --mixed HEAD~1
+      改完重新提交
+    已推送撤回
+      Copy Revision Number
+      Reset HEAD 选 Hard
+      git push -f
+      优先用 --force-with-lease
+    安全替代
+      revert 追加反向提交
+      公共分支首选
+      撤销合并要 -m 1
+      amend 只改信息
+    备份
+      git branch backup-before-reset
+      git tag
+      git stash push -u
+      git diff > patch
+    抢救
+      git reflog 找哈希
+      reset --hard / cherry-pick
+      fsck --lost-found 兜底
+      未提交改动救不回
+    敏感信息
+      先撤销凭据
+      git rm --cached
+      写进 gitignore
+      filter-repo 清历史
+    协作影响
+      强推后同事会被拒
+      需 fetch + reset --hard 对齐
+      提前通知
+      保护分支禁止强推
+```
+
+图解说明：
+
+- 七个分支覆盖全部场景，**判断顺序是「本地/已推送 → 安全替代 → 备份 → 抢救」**。
+- 「备份」与「抢救」是一对：备份做在前面成本几乎为零，抢救做在后面成功率随时间衰减。
+- 「协作影响」是最容易被忽略的一支——撤回不是单机操作，它会改变所有已拉取者的状态。
 
 ## 相关笔记
 

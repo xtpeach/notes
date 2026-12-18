@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # windows<svn 安装启动>
 
+> **一句话**：TortoiseSVN 只装客户端，svnserve 才是服务端；五步跑通一条 `svn://` 链路，真正容易翻车的是配置文件行首空格、`-r` 与 URL 的对应、以及匿名/认证权限的组合。
+
 在 Windows 上搭建一套能用的 Subversion（SVN）版本控制环境，最省事的组合是：**TortoiseSVN 客户端**（提供资源管理器右键菜单与图形界面）+ **Subversion 自带的 svnserve 服务端**（以独立进程方式提供 `svn://` 协议访问）。本篇记录的就是这条最基础的路径：下载安装 → 确认版本 → 创建版本库 → 配置认证 → 启动服务。
 
 需要先说明：Subversion 的 Windows 发行版由多个组件构成，TortoiseSVN 安装包默认只装**客户端**（TortoiseProc + 资源管理器外壳 + 命令行 `svn.exe`），**不含 svnserve 服务端**。要使用 `svnserve` 必须安装 Apache Subversion 官方的 Windows 安装包（或把其中的 `svnserve.exe` 所在目录加入 PATH）。具体某个版本是否随包附带 `svnserve.exe`，以具体版本与安装选项为准。
@@ -19,6 +21,64 @@ source: OneNote 本地全文索引导出
 2. **Apache + mod_dav_svn**：把 SVN 挂到 Apache HTTP Server 上，使用 `http://` 或 `https://` 协议。可以复用 Apache 的认证、SSL、访问日志、与 LDAP/AD 集成等能力，适合需要走公网或需要统一认证的中大型团队。配置复杂度明显更高。
 
 本笔记走的是第一种（svnserve）。
+
+```mermaid
+flowchart TD
+    A[下载安装包] --> B[TortoiseSVN<br/>客户端 + 右键菜单]
+    A --> C[Apache Subversion<br/>含 svnserve.exe]
+    B --> D[勾选 command line client tools<br/>得到 svn.exe]
+    C --> E[把 bin 目录加入 PATH]
+    D --> F[svn --version / svnadmin --version 验证]
+    E --> F
+    F --> G[svnadmin create E:\SVNProjectDemo\repository]
+    G --> H[配置 conf/svnserve.conf<br/>行首不能有空格]
+    H --> I[配置 conf/passwd 账号密码]
+    I --> J[配置 conf/authz 路径权限]
+    J --> K[svnserve -d -r 版本库路径]
+    K --> L{需要开机自启?}
+    L -->|是| M[sc create / nssm / VisualSVN Server]
+    L -->|否| N[保持窗口开着]
+    M --> O[svn info / svn checkout 验证]
+    N --> O
+```
+
+图解说明：
+
+- 两条安装线在 `svn --version` 那一格汇合：客户端线给的是 `svn.exe`，服务端线给的是 `svnserve.exe`/`svnadmin.exe`，只有两条都装齐，「本机既当客户端又当服务端」才成立。
+- 配置三件套（svnserve.conf → passwd → authz）是有依赖顺序的：`svnserve.conf` 是总开关，不先启用 `password-db` 和 `authz-db`，后面两个文件写了也不生效。
+- 最后的验证格（`svn info` / `svn checkout`）不能省：服务端起来了不等于权限配对了，只有端到端走一次才能暴露认证与 `-r` 路径问题。
+
+```text
+客户端与服务端的关系（本篇的部署形态）
+
+  ┌───────────────── 本机 / 内网 ─────────────────┐
+  │                                              │
+  │  [工作副本 E:\work\demo]                      │
+  │        ▲  ▲                                  │
+  │        │  │ svn.exe 命令行                    │
+  │        │  └── TortoiseSVN 右键菜单            │
+  │        │                                      │
+  │        │ svn://localhost:3690/                │
+  │        ▼                                      │
+  │  [svnserve 进程]  -d -r E:\SVNProjectDemo\repository
+  │        │  读 conf/svnserve.conf → passwd / authz
+  │        ▼                                      │
+  │  [版本库 repository/]                          │
+  │     conf/  配置与账号                          │
+  │     db/    FSFS 修订历史                       │
+  │     hooks/ 提交前后钩子                        │
+  │     locks/ 库级锁                              │
+  └──────────────────────────────────────────────┘
+
+  换一种部署：svnserve 换成 Apache + mod_dav_svn，
+  协议从 svn:// 变成 http(s)://，其余结构不变。
+```
+
+图解说明：
+
+- 客户端（svn.exe / TortoiseSVN）只负责发协议请求，真正的读写、历史、权限判定都在 `svnserve` 进程里完成，所以客户端装得再全也不会自带服务端。
+- `svnserve.conf` 在**每次认证时**被读取，这意味着改密码、改权限通常不需要重启服务——排查时不要一上来就重启。
+- 版本库是一个普通目录，里面最要紧的是 `db/`（历史数据）和 `conf/`（访问控制）；备份与迁移也是对整个目录（或 `svnadmin dump` 的产物）操作，而不是只备份某个文件。
 
 ## 二、步骤 1：下载 Subversion Windows 安装文件
 
@@ -181,6 +241,31 @@ dev = alice, bob
 
 注意：`authz-db` 必须在 `svnserve.conf` 中启用才会生效；`authz` 中路径写法与大小写敏感性、别名（alias）行为在不同版本间有细微差异，以具体版本为准。
 
+```mermaid
+flowchart TD
+    A[客户端发起 svn 请求] --> B{svnserve.conf<br/>anon-access 允许匿名?}
+    B -->|none| C[必须登录]
+    B -->|read / write| D[匿名先试]
+    D --> E{客户端带了用户名密码?}
+    E -->|否| F[按 anon-access 权限放行或拒绝]
+    E -->|是| C
+    C --> G[读 conf/passwd 校验账号密码]
+    G -->|密码错| H[认证失败 Authentication failed]
+    G -->|通过| I{authz-db 是否启用?}
+    I -->|未启用| J[按 auth-access 决定读写]
+    I -->|启用| K[查 conf/authz 对应路径规则]
+    K -->|用户名/组名拼写不匹配| L[视为无权限<br/>Authorization failed]
+    K -->|命中规则| M[按规则放行 r / rw / 空]
+    J --> N[执行操作]
+    M --> N
+```
+
+图解说明：
+
+- 认证与授权是**两个独立关卡**：先过 `passwd`（你是谁），再过 `authz`（你能碰哪条路径），任一关失败给出的报错不同，排查时据此定位。
+- 「认证通过但无法提交」几乎总是授权问题：要么 `auth-access` 没生效（行首空格），要么 `authz` 里用户名与 `passwd` 不完全一致。
+- `authz` 中 `* =` 表示「其他所有用户无权限」，它是把默认策略收紧的关键一行；漏写它会让未列出的用户行为变得难以预期。
+
 ## 六、步骤 5：启动服务
 
 ```bash
@@ -225,6 +310,29 @@ svnserve -d -r E:\SVNProjectDemo\repository --foreground
 
 如果 `-r` 指向了**父目录**，那么父目录下所有子目录都会被当作潜在版本库暴露出来，安全性与可控性都更差。建议按需选择，通常只暴露单个版本库。
 
+```text
+-r 指向版本库本身（推荐）
+
+  磁盘:  E:\SVNProjectDemo\repository\  ← -r 指这里
+                                   │
+        URL: svn://localhost/       ┘   根路径直接就是版本库
+
+-r 指向父目录（会把子目录全部暴露）
+
+  磁盘:  E:\SVNProjectDemo\          ← -r 指这里
+             ├── repository\  ← URL 里必须写出这一段：svn://localhost/repository
+             ├── projectA\    ← 也会被当作潜在版本库暴露出去
+             └── projectB\    ← 同上，安全性与可控性都更差
+
+记忆：URL 里出现的路径 = 版本库在磁盘上的相对位置（相对于 -r）
+```
+
+图解说明：
+
+- 判断口诀：**URL 里你要写多长的路径，取决于 `-r` 少指了多少层**；`-r` 指得越浅，URL 越长，暴露面也越大。
+- 客户端报「No repository found」时，先核对这张对应关系——路径配错是最常见的原因之一，而且报错信息通常不会提示是 `-r` 的问题。
+- 生产上建议 `-r` 直接指向单个版本库目录；若要托管多个版本库，则用父目录并配合防火墙/权限把不需要的子目录隔离。
+
 ### 6.3 客户端验证
 
 服务端起来之后，用命令行做一次端到端验证：
@@ -238,6 +346,30 @@ svn checkout svn://localhost/ E:\work\demo
 ```
 
 预期输出（`svn info`）会包含路径、URL、版本库根、修订号、节点类型等字段；若配置正确，`svn checkout` 会列出被检出的文件（新建的版本库通常是空的，只提示 `Checked out revision 0.`）。
+
+```mermaid
+sequenceDiagram
+    participant WC as 工作副本 E:\work\demo
+    participant C as svn.exe / TortoiseSVN
+    participant S as svnserve :3690
+    participant R as 版本库 db/
+    WC->>C: 右键 Checkout / 执行 svn checkout
+    C->>S: 连接 svn://localhost/
+    S-->>C: 提示认证 realm=SVNDemo
+    C->>S: 提交用户名密码
+    S->>S: 校验 passwd → 查 authz 路径权限
+    S->>R: 读取最新修订（如 revision 0）
+    R-->>S: 版本库树与文件内容
+    S-->>C: 返回条目列表
+    C-->>WC: 写入 .svn 元数据，Checked out revision 0
+    Note over WC,R: 之后每次 commit 都走同样链路：<br/>工作副本 → 服务端校验 → 写入新修订 → 递增版本号
+```
+
+图解说明：
+
+- 首次连接会询问是否保存认证信息；TortoiseSVN 会缓存它，调试权限问题时记得清空缓存，否则会一直用旧账号去试。
+- 权限判定发生在服务端：`authz` 是按「本次操作要访问的路径」逐次查询的，所以同一个用户在 `[/]` 与 `[/branches/secret]` 上能得到不同结果。
+- 每次成功提交都在 `db/` 下生成一个新的修订，修订号单调递增——这也是 SVN「全局版本号」语义的基础，回滚与对比历史都以它为坐标。
 
 ### 6.4 做成 Windows 服务（避免每次手动开窗口）
 
@@ -276,6 +408,28 @@ nssm start SvnServe
 
 如果只是想要「装完就能用」，VisualSVN Server 是 Windows 上的集成方案：安装包内置 Apache + Subversion，提供图形化的版本库管理、用户管理、权限配置，服务自动注册。代价是资源占用更高、配置自由度略低，但对不想碰配置文件的场景非常合适。
 
+```text
+三种常驻方式怎么选
+
+  方式            依赖            协议/形态      适合
+  ──────────────────────────────────────────────────────────
+  A sc create     Windows 自带    svn://         已有 svnserve.exe
+    + --service   无需额外工具    纯命令行         且它支持 --service
+  B NSSM/srvany   第三方包装器    svn://         svnserve 不支持
+    包装任意 exe  需要下载工具    参数完全可控     --service 时
+  C VisualSVN     一体化安装包    http(s)://     不想碰配置文件、
+    Server        自带 Apache     图形化管理       要统一认证/SSL
+  ──────────────────────────────────────────────────────────
+  共同点：都能开机自启，都比"每次手动开窗口"可靠；
+          区别只在是否换协议、是否图形化、以及依赖多少。
+```
+
+图解说明：
+
+- 先看 `svnserve.exe --help` 里有没有 `--service`：有就走方式 A（零依赖），没有就走方式 B（包装器能兜住几乎任意可执行文件）。
+- 方式 C 不是「更好的 svnserve」，而是把服务端换成了 Apache + mod_dav_svn：多出 HTTPS、LDAP/AD、访问日志等能力，也多出资源占用与配置复杂度。
+- 无论选哪种，备份策略不变：对 `repository` 做 `svnadmin hotcopy` 或冷备，并定期 `svnadmin verify` 校验完整性。
+
 ## 七、常见问题与注意事项
 
 **1. 命令行报「svnserve 不是内部或外部命令」**
@@ -290,6 +444,32 @@ nssm start SvnServe
 - 端口是否被占用或被防火墙拦截：`netstat -ano | findstr 3690`；Windows 防火墙需放行 `svnserve.exe` 或 TCP 3690。
 - URL 是否与 `-r` 的设定匹配（参见 6.2 的对照表）。
 - 路径是否含中文或空格导致解析异常。
+
+```text
+连不上时的分层排查（自下而上，先便宜后昂贵）
+
+  第 4 层  认证/授权   ← "Authorization failed" / 能读不能写
+           conf 行首空格？ passwd 账号？ authz 路径与用户名？
+  ───────────────────────────────────────────────
+  第 3 层  路径映射    ← "No repository found"
+           -r 指向哪一层？ URL 多写了还是少写了一段？
+  ───────────────────────────────────────────────
+  第 2 层  协议可达    ← 连接超时 / 被拒绝
+           netstat -ano | findstr 3690 有没有监听？
+           Windows 防火墙放行 svnserve.exe 或 TCP 3690？
+  ───────────────────────────────────────────────
+  第 1 层  进程存活    ← 服务窗口是不是被关掉了？
+           任务管理器里有没有 svnserve？ 重启它。
+  ───────────────────────────────────────────────
+  第 0 层  命令可用    ← "不是内部或外部命令"
+           bin 目录进 PATH 了吗？ 装的时候勾选命令行工具了吗？
+```
+
+图解说明：
+
+- 自下而上排查的收益最高：第 0~2 层是「服务根本没起来或不可达」，占实际故障的大多数，而且几秒钟就能验证。
+- 第 3 层与第 4 层的区别要看报错措辞：找不到版本库是路径映射问题，认证/授权失败才是配置文件问题，两者容易混淆。
+- 改完配置后先确认服务端是否需要重读：账号密码与 `authz` 在每次认证时读取，一般无需重启；而 `-r`、端口等启动参数必须重启服务才生效。
 
 **3. 提示「No authorization failed」或认证通过但无法提交**
 

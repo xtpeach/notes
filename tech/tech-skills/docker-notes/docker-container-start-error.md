@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Docker容器启动报错
 
+> **一句话**：镜像导入成功、容器记录也建好了，但 `docker start` 报 `OCI runtime create failed ... keycreate: permission denied`，根因几乎总是宿主机的 SELinux 拦住了容器 init 进程，而不是镜像本身有问题。
+
 Docker容器启动报错
 
 ## 1 问题描述
@@ -17,6 +19,39 @@ Docker容器启动报错
 docker: Error response from daemon: OCI runtime create failed: container_linux.go:449；
 container init caused "write /proc/self/attr/keycreate: permission denied"": unknown.
 ```
+
+这条报错读起来很绕，先看它落在 Docker 启动链路的哪一层：
+
+```text
+docker CLI                dockerd                 runc / shim            内核 LSM
+   │                        │                         │                     │
+   │ docker start           │                         │                     │
+   ├───────────────────────>│                         │                     │
+   │                        │ 调用 OCI runtime create │                     │
+   │                        ├────────────────────────>│                     │
+   │                        │                         │ 容器 init 进程      │
+   │                        │                         │ 写 /proc/self/attr/ │
+   │                        │                         │   keycreate         │
+   │                        │                         ├────────────────────>│
+   │                        │                         │                     │ SELinux 策略
+   │                        │                         │                     │ 判定 deny
+   │                        │                         │<────────────────────┤
+   │                        │                         │ init 进程启动失败   │
+   │                        │<────────────────────────┤                     │
+   │ Error response from    │                         │                     │
+   │ daemon: OCI runtime    │                         │                     │
+   │ create failed ...      │                         │                     │
+   │<───────────────────────┤                         │                     │
+   ▼                        ▼                         ▼                     ▼
+ 客户端层                 守护进程层               运行时层               安全模块层
+ （命令写法）           （镜像/容器对象）      （真正创建进程）      （真正拒绝的一方）
+```
+
+图解说明：
+
+- 报错里 `Error response from daemon` 说明是守护进程返回的；`OCI runtime create failed` 说明失败发生在运行时层；`keycreate: permission denied` 才是真正的原因，出在安全模块层。
+- 镜像层（`docker load`）和容器对象层（`docker ps -a` 里已有记录）都正常，所以问题不在镜像，也不在命令写法。
+- 定位方向因此非常明确：往 LSM / SELinux 查，而不是往 Dockerfile 或镜像内容查。
 
 ### 1.2 报错背景
 
@@ -105,11 +140,82 @@ docker start container-id
 3. 该写入在当前 SELinux 策略下不被允许（容器域的类型转换、策略缺少对应 allow 规则，或 `docker`/`containerd` 二进制与 SELinux 策略集版本不匹配）。
 4. 容器 init 进程因此在真正 exec 用户命令之前就失败退出。
 
+```mermaid
+sequenceDiagram
+    participant U as 用户
+    participant D as dockerd
+    participant R as runc
+    participant K as 内核 LSM/SELinux
+    U->>D: docker start <container-id>
+    D->>D: 容器对象已存在（Created）
+    D->>R: OCI runtime create
+    R->>R: fork 容器 init 进程
+    R->>K: write /proc/self/attr/keycreate
+    K-->>R: permission denied（策略无 allow 规则）
+    R-->>D: container init caused ...
+    D-->>U: OCI runtime create failed
+    Note over R,K: 失败发生在 exec 用户命令之前，<br/>所以业务日志里什么都看不到
+```
+
+图解说明：
+
+- 失败点在 `exec` 用户进程**之前**，因此容器里 `docker logs` 通常是空的——这也是「容器处于 Created、日志为空」的典型形态。
+- 策略之所以没有对应 allow 规则，常见原因是离线 tar 安装的二进制与系统策略包（`container-selinux`）版本不配套。
+- 这条链路是「必然失败」而不是「偶发」：只要策略不匹配，每次 start 都会在同一位置被拒。
+
 在无 SELinux 的发行版（Ubuntu、Debian 默认不开）上不会遇到；CentOS / RHEL / Rocky / openEuler 等默认启用 SELinux 的系统，以及**离线 tar 包手工安装 Docker** 的场景，最容易撞上——因为手工安装的二进制没有配套的系统策略包（如 `container-selinux`），策略与二进制版本对不上。
 
 ## 4 定位与验证步骤
 
 在动手改 SELinux 之前，先把确认工作做完，避免把别的问题误判成 SELinux。
+
+整体排查决策树：
+
+```mermaid
+flowchart TD
+    A[docker start 报 OCI runtime create failed] --> B{docker ps -a 里容器状态?}
+    B -->|Exited 有退出码| B1[查 docker logs 与退出码<br/>多半是镜像/ENTRYPOINT 问题]
+    B -->|Created 进程从未跑起来| C{getenforce 输出?}
+    C -->|Disabled| C1[与 SELinux 无关<br/>转查 seccomp / AppArmor / cgroup / overlay]
+    C -->|Enforcing 或 Permissive| D{ausearch -m AVC 是否有<br/>keycreate 拒绝记录?}
+    D -->|没有| D1[看 journalctl -u docker<br/>与 dmesg，找 mount / cgroup 类报错]
+    D -->|有| E[setenforce 0 临时验证]
+    E --> F{容器能起来吗?}
+    F -->|不能| F1[不是 SELinux 单一原因<br/>回头查其他 LSM 与内核模块]
+    F -->|能| G[根因确认 = SELinux]
+    G --> H[恢复 setenforce 1<br/>然后走方案 C 根治]
+```
+
+图解说明：
+
+- 先用 `docker ps -a` 的 STATUS 分流：`Exited` 说明进程跑过又退出（镜像/业务问题），`Created` 才是本文讨论的「runtime create 阶段失败」。
+- `getenforce` 是最便宜的一道分流：系统没开 SELinux 时，别在这条路上浪费时间。
+- `ausearch -m AVC` 提供的是**证据**而非猜测；没有拒绝记录就不要轻易改 SELinux。
+- `setenforce 0` 只是验证手段，验证完立刻 `setenforce 1` 恢复，根治走方案 C。
+
+容器生命周期状态机（用来判断失败发生在哪一步）：
+
+```mermaid
+stateDiagram-v2
+    [*] --> 不存在
+    不存在 --> Created: docker create / docker run
+    Created --> Running: docker start<br/>（OCI runtime create 在这一步）
+    Created --> Created: start 失败<br/>本文报错就卡在这里
+    Running --> Paused: docker pause
+    Paused --> Running: docker unpause
+    Running --> Exited: 进程退出 / docker stop
+    Exited --> Running: docker start
+    Exited --> 不存在: docker rm
+    Running --> Restarting: restart 策略触发
+    Restarting --> Running: 拉起成功
+    Restarting --> Exited: 拉起失败
+```
+
+图解说明：
+
+- 本笔记的报错卡在 `Created → Running` 这一条边上：容器对象建好了，运行时没把进程拉起来，所以状态原地不动。
+- 因此排查时不要去看 `docker logs`（进程没跑过，没有业务输出），而要看 `docker inspect` 的 `.State.Error` 与守护进程日志。
+- `Exited` 且有非 0 退出码是另一类问题，说明进程起来过又挂了，方向完全不同。
 
 ### 4.1 确认当前 SELinux 状态
 
@@ -193,6 +299,29 @@ sudo setenforce 1
 如果 `setenforce 0` 之后容器能正常起来，就基本锁定根因是 SELinux。
 
 ## 5 详细方案
+
+四个方案的影响面与推荐度：
+
+```mermaid
+flowchart LR
+    A[要选一个修复方案] --> B{只是为了验证根因?}
+    B -->|是| C[方案 A: setenforce 0<br/>秒级生效 / 秒级回滚]
+    B -->|否| D{能否接受重启服务器?}
+    D -->|可以且合规允许| E[方案 B: 改 /etc/selinux/config<br/>全局 disabled，需 reboot]
+    D -->|不想动全局| F{影响面能收多小?}
+    F -->|只要这一个容器| G[方案 C-3:<br/>--security-opt label=disable]
+    F -->|所有容器都要跑| H[方案 C-1 / C-2:<br/>daemon.json 关 selinux-enabled<br/>或补装 container-selinux]
+    E --> I[全局失去强制访问控制]
+    G --> J[影响面最小，推荐]
+    H --> K[推荐：让策略与二进制配套]
+```
+
+图解说明：
+
+- 从上到下「影响面」逐级收窄，**推荐顺序是倒过来的**：先试影响面最小的，最后才考虑全局降级。
+- 方案 C-2（补装 `container-selinux`）是唯一既保留安全基线又能跑通的路径，属于首选。
+- `label=disable` 只影响单个容器，适合临时让某个容器跑起来，但它会失去容器与宿主机之间的标签隔离。
+- 方案 B 动的是整机安全基线，只有在合规允许、且确认无其他依赖时才用。
 
 ### 5.1 方案 A：临时关闭（验证 / 应急）
 
@@ -407,6 +536,37 @@ sudo systemctl status docker
 user:role:type:level    例如  system_u:system_r:container_t:s0:c12,c34
 ```
 
+```text
+SELinux 的判定模型：默认拒绝，只有策略显式 allow 才放行
+
+  主体（进程）                                    客体（文件/端口/设备）
+  ┌──────────────────────────┐                   ┌──────────────────────────┐
+  │ runc:[2:INIT]            │                   │ /proc/self/attr/keycreate │
+  │ system_u:system_r:       │                   │ system_u:object_r:        │
+  │   container_t:s0:c12,c34 │                   │   unlabeled_t:s0          │
+  └────────────┬─────────────┘                   └────────────┬─────────────┘
+               │  发起操作：write                             │
+               └───────────────┬──────────────────────────────┘
+                               ▼
+                    ┌─────────────────────────┐
+                    │ 查策略表 allow 规则      │
+                    │ allow container_t       │
+                    │   unlabeled_t : file    │
+                    │   { write }  ?          │
+                    └───────┬─────────┬───────┘
+                     命中    │         │  未命中（本文的情况）
+                            ▼         ▼
+                        允许执行   denied → 写入 audit.log
+                                  （permissive=0 表示真拦截）
+```
+
+图解说明：
+
+- 判定输入只有两样东西：**主体的安全上下文**和**客体的安全上下文**，再加上「想做什么操作」这一项。
+- 策略里的 allow 规则几乎都是围绕 `type` 段写的（这里是 `container_t` 对 `unlabeled_t`），所以看报错时先看 type。
+- 本例中客体被标成 `unlabeled_t`——「未打标签」，这正是策略缺失或二进制与策略版本不配套时的典型表现。
+- 因为是默认拒绝模型，**没有 allow 规则 = 一律拒绝**，而不是「没有规则就放行」，这一点和传统文件权限正好相反。
+
 - **user**：SELinux 用户，与系统用户不同。
 - **role**：角色，用于限制用户能进入哪些域。
 - **type**：**最关键的一段**，策略里的 allow 规则几乎都是围绕 type 写的。
@@ -456,6 +616,38 @@ setsebool -P container_use_devices on    # -P 表示写入配置持久化
 ## 9 运维视角：预防与巡检
 
 问题解决后，建议做以下几件事避免重复踩坑：
+
+```mermaid
+mindmap
+  root((SELinux + Docker<br/>预防巡检))
+    安装方式
+      优先官方仓库安装
+      离线 tar 必须配套 container-selinux
+      版本对齐 selinux-policy-targeted
+    版本记录
+      docker version
+      runc --version
+      containerd --version
+      sestatus
+    变更管理
+      备份 etc selinux config
+      备份 etc docker daemon.json
+      改完验证 getenforce 与 docker info
+    最小权限
+      默认安全设置先跑
+      放宽要写进部署文档
+      尽量用单容器 label disable
+    定期审计
+      ausearch -m AVC 巡检
+      permissive 下也要看拒绝记录
+      提前暴露越权操作
+```
+
+图解说明：
+
+- 这五项对应的是「装之前、装之后、改的时候、放宽的时候、长期运行」五个时间点，覆盖了本类问题的主要复发路径。
+- 「版本记录」是最容易被忽略却最有价值的一项：出问题时，一份 `docker version + runc --version + sestatus` 的组合信息能直接定位是不是版本不配套。
+- 「定期审计」在 permissive 模式下依然有意义——拒绝记录不会中断服务，但会告诉你某个容器正在做越权操作。
 
 - **安装方式**：优先使用发行版官方仓库或 Docker 官方仓库安装（`yum install docker-ce docker-ce-cli containerd`），会自动带上 `container-selinux` 依赖。离线 tar 包安装时，**手动把对应版本的 `container-selinux` 与 `selinux-policy-targeted` 一起装上**。
 - **版本记录**：用 `docker version`、`runc --version`、`containerd --version`、`sestatus` 记录下当前组合，出问题时这份组合信息是最有价值的线索。

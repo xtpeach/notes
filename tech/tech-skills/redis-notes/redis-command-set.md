@@ -7,11 +7,64 @@ source: OneNote 本地全文索引导出
 
 # redis<指令集>
 
+> **一句话**：这篇是按「连接 → 持久化 → 运维控制 → key 生命周期 → String/List/Set/Hash」归类的命令速查手册；真正要记牢的不是命令名，而是每条命令的**复杂度、原子性和返回值语义**——性能事故几乎都源于「在错误的地方用了 O(N) 命令」。
+
 redis<指令集>
 
 本篇整理 Redis 常用指令的速查手册，按「连接与认证 → 持久化 → 远程服务控制 → 通用 key 操作 → String → List → Set → Hash」的顺序归类。
 
 Redis 的命令是**大小写不敏感**的，`GET` 与 `get` 等价；但 key 与 value 是**大小写敏感**的。命令名、参数个数、返回值语义在 Redis 3.x / 4.x / 5.x / 6.x / 7.x 之间有过若干调整，凡是涉及版本差异的地方，下文都会注明「以具体版本为准」，实际使用时请以 `redis-cli> COMMAND DOCS <命令名>`（Redis 7+）或 `redis-cli> help <命令名>`（旧版本）的输出为准。
+
+```mermaid
+mindmap
+  root((Redis 指令集))
+    连接与认证
+      redis-cli -h -p -a -n -c
+      AUTH / QUIT / PING
+      SELECT（集群不可用）
+    持久化
+      SAVE 同步阻塞
+      BGSAVE fork 子进程
+      LASTSAVE 时间戳
+      SHUTDOWN save/nosave
+    运维控制
+      INFO 各段落
+      CONFIG GET/SET/REWRITE
+      MONITOR 实时回显
+      SLAVEOF / REPLICAOF
+    key 生命周期
+      EXISTS / TYPE / RENAME
+      EXPIRE / TTL / PERSIST
+      DEL / UNLINK
+      KEYS（危险）/ SCAN
+      DBSIZE / FLUSHDB / FLUSHALL
+    String
+      SET NX/EX/XX/GET
+      GET / MGET / MSET
+      INCR / DECRBY
+      APPEND / GETRANGE
+    List
+      LPUSH / RPUSH / LPOP / RPOP
+      LRANGE / LTRIM / LSET / LREM
+      BLPOP / BRPOP
+      RPOPLPUSH / LMOVE
+    Set
+      SADD / SREM / SCARD / SISMEMBER
+      SPOP / SRANDMEMBER
+      SINTER / SUNION / SDIFF
+      三个 STORE 变体
+    Hash
+      HSET / HGET / HMGET
+      HINCRBY / HEXISTS / HDEL
+      HKEYS / HVALS / HGETALL
+      HSCAN
+```
+
+图解说明：
+
+- 整本手册的分类逻辑是「**先连接、再管进程、再管 key、最后管 key 里的数据结构**」，越往后越接近业务代码。
+- 每一类里都有一两个需要特别小心的命令：持久化里的 `SAVE`、运维里的 `MONITOR`、key 层的 `KEYS`/`FLUSHALL`、各结构里的全量读取命令。
+- 版本差异集中在「新增选项」和「命令改名」上（`SLAVEOF`→`REPLICAOF`、`SUBSTR`→`GETRANGE`、`HMSET`→`HSET` 多字段），用 `COMMAND DOCS` 核对最稳。
 
 ## 1. 启动客户端与连接管理
 
@@ -77,6 +130,34 @@ OK
 - 密码错误返回 `WRONGPASS invalid username-password pair or user is disabled.`（Redis 6+），旧版本返回 `ERR invalid password`。
 - 连接断开后需要**重新认证**，因为认证状态绑定在连接上。
 
+```mermaid
+sequenceDiagram
+    participant C as redis-cli
+    participant S as Redis 服务端
+    C->>S: TCP 建连（默认 127.0.0.1:6379）
+    S-->>C: 连接就绪
+    C->>S: COMMAND / PING
+    S-->>C: PONG（未认证时可能直接 NOAUTH）
+    C->>S: AUTH [username] password
+    alt 密码正确
+        S-->>C: OK（认证状态绑定在这条连接上）
+        C->>S: SELECT 0 / 业务命令
+        S-->>C: 结果
+    else 密码错误
+        S-->>C: WRONGPASS / ERR invalid password
+        Note over C,S: 连接仍在，但命令会被持续拒绝
+    end
+    C->>S: QUIT
+    S-->>C: OK 后关闭连接（未读完的回复先发完）
+    Note over C,S: 连接断开 → 认证状态丢失<br/>连接池归还/重连后必须重新 AUTH
+```
+
+图解说明：
+
+- 认证状态是**连接级**的：连接池里的连接断开重连后需要重新 `AUTH`，因此客户端库通常在建立连接时自动执行认证。
+- 未认证时执行普通命令会得到 `NOAUTH`，这和「密码错误」的 `WRONGPASS` 是两回事，排查时先分清。
+- 密码不要用 `-a` 传：它会留在 shell 历史和 `ps` 输出里；交互式 `AUTH` 或环境变量更安全。
+
 ## 2. 持久化相关命令
 
 ### 2.1 save：将数据同步保存到磁盘
@@ -129,6 +210,30 @@ Background saving started
 - 执行过程中 Redis 停止接受新命令，客户端会看到连接被关闭。
 
 需要注意：关闭 Redis 后如果用 `supervisor`、`systemd` 之类的进程管理器配置了自动重启，实例会立刻被拉起，看起来像「没关掉」。
+
+```mermaid
+flowchart TD
+    A["需要一份 RDB 快照"] --> B{"能接受阻塞?"}
+    B -->|"能（维护窗口 / 小数据量）"| C["SAVE"]
+    C --> C1["主线程同步写盘<br/>期间所有命令被挂起"]
+    C1 --> C2["返回 OK 时快照已落盘"]
+    B -->|不能| D["BGSAVE"]
+    D --> D1["主线程 fork() 出子进程<br/>（fork 本身有短暂停顿）"]
+    D1 --> D2["子进程遍历内存写 RDB"]
+    D1 --> D3["父进程继续处理命令<br/>写时复制复制被改动的页"]
+    D2 --> D4["完成：rdb_bgsave_in_progress 变 0<br/>LASTSAVE 时间戳更新"]
+    D3 --> D4
+    E["SHUTDOWN"] --> F{"参数?"}
+    F -->|默认 / save| G["先同步 SAVE（或 fsync AOF）再退出"]
+    F -->|nosave| H["直接退出，未落盘数据丢失"]
+    D4 --> I["用 LASTSAVE 是否变化判断是否完成"]
+```
+
+图解说明：
+
+- `SAVE` 与 `BGSAVE` 的区别只有一点：**谁来写盘**。前者是主线程自己写（全阻塞），后者 fork 出子进程写（只阻塞 fork 的那一刻）。
+- `BGSAVE` 的隐藏成本是写时复制：fork 之后主线程每改一页内存就要复制一份，**写入越频繁，额外内存越多**，内存吃紧时可能触发 OOM 或 swap。
+- 判断 `BGSAVE` 是否完成的标准做法是比对 `LASTSAVE` 是否变化，或看 `INFO persistence` 的 `rdb_bgsave_in_progress` / `rdb_last_bgsave_status`。
 
 ## 3. 远程服务控制
 
@@ -250,9 +355,64 @@ OK
 
 安全建议：`CONFIG` 属于管理命令，生产环境应通过 ACL 或 `rename-command` 限制访问，否则拿到连接的人可以改 `dir`、`dbfilename` 等高危项。
 
+```text
+管理命令的风险阶梯（从只读到能毁掉实例）
+
+  只读 / 低风险
+    INFO [段落]            只读统计，但大库上也有一次遍历开销
+    LASTSAVE               只读
+    DBSIZE                 O(1) 只读
+  ───────────────────────────────────────────────
+  观察但有代价
+    SLOWLOG GET            读慢日志，安全
+    MONITOR                持续回显全实例命令 → 吞吐可掉一半以上
+                           还会看到明文 AUTH 密码
+  ───────────────────────────────────────────────
+  可改变运行行为
+    CONFIG SET             改 maxmemory / save / dir / dbfilename
+    CONFIG REWRITE         覆盖写回配置文件，持久化改动
+    SLAVEOF / REPLICAOF    改变复制关系，会清空本实例数据
+  ───────────────────────────────────────────────
+  破坏性
+    SHUTDOWN [NOSAVE]      关停实例（进程管理器可能立刻拉起）
+    FLUSHDB / FLUSHALL     清空数据（加 ASYNC 减轻阻塞，但数据一样没了）
+    DEBUG SLEEP / DEBUG    调试命令，生产必须禁用
+```
+
+图解说明：
+
+- 风险阶梯的意义在于**按权限分层授权**：应用账号只应拿到最上面一层，运维账号才需要中间层，最下面一层建议直接 `rename-command` 禁用或用 ACL 屏蔽。
+- `MONITOR` 处在「观察但有代价」这一档，容易被当成无害的调试工具，但它同时是性能杀手和密码泄露渠道。
+- `CONFIG SET dir` / `dbfilename` 这类组合在历史上被用于写入任意文件，因此 `CONFIG` 整体都应视为高危命令。
+
 ## 4. 对 value（key）操作的命令
 
 这里的命令作用于「键」本身，而不是键里的数据内容。
+
+```mermaid
+stateDiagram-v2
+    state "不存在" as N
+    state "存在（无 TTL，TTL 返回 -1）" as E
+    state "存在（带 TTL）" as T
+    [*] --> N
+    N --> E: SET / LPUSH / SADD / HSET / ZADD
+    N --> T: SETEX / SET ... EX / EXPIRE
+    E --> E: 写入 / 修改值
+    E --> T: EXPIRE 设置过期时间
+    E --> E: RENAME 改名（目标键被覆盖）
+    T --> T: TTL 递减 / PERSIST 取消过期
+    T --> E: PERSIST
+    E --> N: DEL / UNLINK
+    T --> N: 到期被回收（惰性删除 + 定期清理）
+    T --> E: 同名写入会清掉旧 TTL
+    N --> N: GET/HGET/LPOP 返回 nil，LLEN/SCARD/HLEN 返回 0
+```
+
+图解说明：
+
+- key 的生命周期只有四个状态，最容易忽略的是「**存在但没有过期时间**」——`TTL` 返回 -1，这类键是内存泄漏与脏数据的常见来源。
+- 重新写入同名 key 会覆盖旧值并**清掉旧的 TTL**（除非用 `SET ... KEEPTTL`），这是「明明设了过期时间却永不过期」的一个常见成因。
+- 过期不等于立刻删除：Redis 采用惰性删除 + 定期抽样清理，所以过期键可能滞留一段时间，`DBSIZE` 与内存短期偏高属正常。
 
 ### 4.1 exists(key)：确认一个 key 是否存在
 
@@ -467,6 +627,36 @@ OK
 
 返回 `OK` 表示写入成功；条件不满足时返回 `nil`。
 
+```text
+SET 选项组合出来的四类语义
+
+  SET k v                  无条件覆盖写
+    · key 不存在 → 创建
+    · key 存在   → 覆盖，**旧 TTL 被清掉**（除非加 KEEPTTL）
+
+  SET k v NX               只在不存在时写 → 分布式锁、幂等键
+    · 已存在 → 返回 nil，什么都不做
+
+  SET k v XX               只在存在时写 → 「更新但不创建」
+    · 不存在 → 返回 nil
+
+  SET k v EX 1800          写入并带过期 → 会话、带 TTL 的缓存
+    · 与 NX 组合 = 抢锁（SET lock uuid NX EX 30）
+
+  SET k v GET              写入并返回旧值 → 计数器重置（替代 GETSET）
+
+  组合示例：
+    抢锁   SET lock:<id> <uuid> NX EX 30      成功返回 OK，被占用返回 nil
+    续期   不存在「续期」选项 → 用 EXPIRE 或 Lua 校验持有者后续期
+    幂等   SET idem:<eventId> 1 NX EX 86400   重复事件直接放弃
+```
+
+图解说明：
+
+- `SET` 的选项是两两正交的：条件（`NX`/`XX`）、过期（`EX`/`PX`/`EXAT`/`PXAT`/`KEEPTTL`）、返回（`GET`），组合起来覆盖了锁、幂等、会话、计数器重置等常见模式。
+- 最容易被忽略的陷阱是「普通 `SET` 会清掉旧 TTL」：用 `SET` 更新一个本该过期的 key，等于把它变成了永久键。
+- 分布式锁必须用 `SET ... NX EX` **一条命令**完成，拆成 `SETNX` + `EXPIRE` 会在中间崩溃时留下无 TTL 的锁。
+
 ### 5.2 get(key)：返回数据库中名称为 key 的 string 的 value
 
 ```bash
@@ -675,6 +865,34 @@ List（列表）是**双向链表**（小数据量时用紧凑的 ziplist / quic
 
 `LPUSH` 从**左侧（头部）**推入。多个参数时，元素会**依次**插入头部，最终顺序与参数顺序相反（这一点常被忽略）。`LPUSH` + `LPOP` 构成栈，`RPUSH` + `LPOP` 构成队列。
 
+```text
+List 的两端模型（下面用 LRANGE 看到的顺序 = 从左到右）
+
+        头部（左）                        尾部（右）
+   LPUSH ──►  [  mail0 | mail1 | mail2 ]  ◄── RPUSH
+            ◄── LPOP              RPOP ──►
+
+   栈（LIFO）：  LPUSH 写  +  LPOP 读        同一端进出
+   队列（FIFO）：LPUSH 写  +  RPOP 读        一端进另一端出
+                 RPUSH 写  +  LPOP 读        同理，方向相反
+
+   组合技：
+     RPOPLPUSH src dst    原子地「从 src 尾部取出 → 插到 dst 头部」
+                          → 可靠队列（把消息搬进 processing 队列）
+     LTRIM key 0 999      只保留最近 1000 条 → 定长列表/时间线
+     BLPOP/BRPOP          队列空时阻塞等待，避免轮询（占用连接）
+     LRANGE key 0 -1      全量拉取 → 大列表上会阻塞，改用分页
+
+   坑：LPUSH 多个参数时顺序会反转
+       LPUSH k a b c  →  列表变成 [c, b, a]
+```
+
+图解说明：
+
+- List 的所有「快」操作都在**两端**：`LINDEX`/`LSET`/`LINSERT` 这类按位置的操作是 O(N)，大列表上会阻塞。
+- 可靠队列的核心是 `RPOPLPUSH`（或 `BRPOPLPUSH`）的原子性：出队与备份在一步完成，worker 崩溃时消息仍留在「处理中」队列里。
+- 定长列表靠 `LTRIM` 在写入后立刻裁剪；只写不裁会让队列无限增长直到撑爆内存。
+
 ### 6.3 llen(key)：返回名称为 key 的 list 的长度
 
 ```bash
@@ -841,6 +1059,35 @@ OK
 ## 7. 对 Set 操作的命令
 
 Set（集合）是**无序、不重复**的字符串集合，基于哈希表实现，成员判重和查找都是 O(1)。核心能力是集合运算：交集、并集、差集，天然适合实现「共同好友」「共同关注」「去重」这类需求。
+
+```text
+集合运算的三种形状
+
+  A = {1,2,3,4}        B = {3,4,5,6}
+
+  SINTER A B  交集  →  {3,4}      共同好友 / 共同关注 / 共同标签
+  SUNION A B  并集  →  {1,2,3,4,5,6}   合并去重 / 全部标签
+  SDIFF  A B  差集  →  {1,2}      「我有关注但对方没关注我」
+                             （注意方向：A - B ≠ B - A）
+
+  三个 STORE 变体：把结果写进一个新 key，而不是返回给客户端
+    SINTERSTORE dst A B  → dst = {3,4}
+    SUNIONSTORE dst A B
+    SDIFFSTORE  dst A B
+    用途：把 O(N) 的运算从「每次请求都算」变成「算一次存起来 + 读结果」
+
+  代价与注意：
+    · 复杂度与参与运算的集合大小成正比，大集合上会阻塞主线程
+    · SMEMBERS / SINTER 返回值可能非常大 → 改 SSCAN 或限制数量
+    · 全是整数且数量少时 set 内部用 intset，极其省内存
+    · SPOP 随机删除、SADD/SREM 幂等（重复添加不报错）
+```
+
+图解说明：
+
+- `SDIFF` 的**方向**最容易搞错：`SDIFF A B` 是「在 A 里但不在 B 里」，调换参数结果完全不同。
+- `*STORE` 变体是把慢运算「物化」成键的常用手法，配合 TTL 可以把重计算挪到低峰期或后台任务。
+- 集合运算在百万级集合上都是 O(N) 级阻塞操作，生产上应离线计算后缓存结果，而不是让用户请求直接触发。
 
 ### 7.1 sadd(key, member)：向名称为 key 的 set 中添加元素 member
 
@@ -1164,6 +1411,29 @@ Redis 是单线程处理命令的（网络 IO 在 Redis 6 之后引入了多线�
 | `MONITOR` | — | 持续输出，吞吐大幅下降 |
 
 替代方案是 **SCAN 家族**（`SCAN`、`SSCAN`、`HSCAN`、`ZSCAN`）和**异步删除**（`UNLINK`、`FLUSHDB ASYNC`）。
+
+```mermaid
+flowchart TD
+    A["想做的事"] --> B{"需要遍历全库 / 全集合?"}
+    B -->|是| C{"只是想知道有多少?"}
+    C -->|是| D["DBSIZE（O(1)）/ LLEN / SCARD / HLEN"]
+    C -->|否，要拿到元素| E{"只按前缀匹配?"}
+    E -->|是| F["SCAN cursor MATCH prefix* COUNT 100"]
+    E -->|否，按某种条件筛| G["SCAN 出候选再在客户端过滤<br/>或离线任务预计算"]
+    B -->|否| H{"要删除大量 key / 大对象?"}
+    H -->|是| I["UNLINK key（异步释放内存）<br/>或 FLUSHDB ASYNC"]
+    H -->|否| J{"要读整个大集合?"}
+    J -->|是| K["HSCAN / SSCAN / ZSCAN 分批读<br/>或改成按需 HGET / SMISMEMBER"]
+    J -->|否| L["正常命令，直接用"]
+    F --> M["注意：SCAN 可能返回重复元素<br/>客户端要自己去重"]
+    K --> M
+```
+
+图解说明：
+
+- 危险命令的共同点是「**一次性遍历或一次性返回全部**」，替代思路只有两条：**分批（SCAN 家族）** 与 **异步化（UNLINK / ASYNC）**。
+- `SCAN` 的游标不是「页码」，每次返回的 `cursor` 要原样传回去，直到返回 0 才算遍历完；期间新写入或删除的键可能返回也可能不返回，因此不能用来做精确统计。
+- 生产环境的最终防线是权限：`KEYS`、`FLUSHALL`、`CONFIG` 这类命令应当通过 ACL 或 `rename-command` 直接禁用，而不是靠开发者自觉。
 
 ### 9.2 类型错误
 

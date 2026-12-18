@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Oracle<centos6.5_X86_64安装Oracle>
 
+> **一句话**：这条 CentOS 6.5 + Oracle 11g R2 路径的核心是六件事——**定主机名与 hosts → 装依赖包 → 建用户组与用户 → 调内核参数与资源限制 → 建目录并配环境变量 → OUI 图形安装并跑 root 脚本**；其中主机名解析、用户组权限、内核参数 + PAM 限制是最容易出错的三块。
+
 ## 一、背景与写作动机
 
 学习 Oracle，首先要有个环境。在自己机器上用虚拟机装了个 CentOS 版的 Linux，准备装 Oracle。实际动手时发现很多资料都缺点什么：设置内核参数及安装依赖包基本都有，其他的参数设置都不大一样，可能是安装环境不同所致。
@@ -41,6 +43,62 @@ Oracle 不允许用 root 直接运行数据库，必须创建专用用户：
 
 `runInstaller` 是 OUI 的入口。OUI 负责检查环境（OS 版本、依赖包、内核参数、用户组、目录权限），通过后把软件解压到 ORACLE_HOME，并把安装记录写入 `oraInventory`，保证后续可以“升级”“打补丁”“卸载”。所以 `oraInventory` 目录权限必须给 oinstall 组。
 
+### 2.4 概念之间的静态关系
+
+```mermaid
+classDiagram
+    class ORACLE_BASE {
+        /opt/oracle/app
+        所有 Oracle 产品的根
+    }
+    class ORACLE_HOME {
+        $ORACLE_BASE/product/11.2.0/dbhome_1
+        一套软件产品的安装目录
+        +bin(sqlplus/lsnrctl/dbca)
+        +network/admin(ora文件)
+        +dbs(spfile/口令文件)
+    }
+    class ORACLE_SID {
+        实例名 orcl
+        大小写敏感
+        OS 层区分实例
+    }
+    class oinstall {
+        清单组
+        写 oraInventory
+        软件目录属主
+    }
+    class dba {
+        OSDBA 组
+        SYSDBA 操作系统认证
+        建库/启停实例
+    }
+    class oper {
+        OSOPER 组（可选）
+        SYSOPER
+        有限运维权限
+    }
+    class oracle用户 {
+        uid=256
+        主组 oinstall
+        附加组 dba
+        家目录 /opt/oracle
+    }
+    ORACLE_BASE "1" --> "n" ORACLE_HOME : 包含
+    ORACLE_HOME "1" --> "n" ORACLE_SID : 可跑多个实例
+    oracle用户 --> oinstall : 主组 -g
+    oracle用户 --> dba : 附加组 -G
+    oracle用户 --> oper : 可选附加组
+    oinstall --> ORACLE_BASE : 拥有目录写权限
+    dba --> ORACLE_SID : 可 SYSDBA 登录
+```
+
+图解说明：
+
+- 「一对多」体现在两处：一个 `ORACLE_BASE` 下可并存多个 `ORACLE_HOME`（升级期），一个 `ORACLE_HOME` 下可跑多个 `SID`（单机多实例）。
+- 用户与组的关系必须分清 `-g`（主组）与 `-G`（附加组）：主组决定新文件的默认属组，附加组决定额外权限，写错会直接影响 SYSDBA 认证与文件属主。
+- `oraInventory` 的写权限归 `oinstall`，这是 OUI 能「打补丁、能卸载」的前提——清单损坏后升级与卸载都会失败。
+
 ## 三、硬件环境与虚拟机设置
 
 ### 3.1 环境配置
@@ -63,6 +121,33 @@ Oracle 不允许用 root 直接运行数据库，必须创建专用用户：
 ## 四、系统环境设置（安装前准备）
 
 以下步骤全部在 **root** 用户下执行，除非特别说明。
+
+### 4.0 十一步准备工作的依赖顺序
+
+```mermaid
+flowchart TD
+    S1["① 改主机名<br/>/etc/sysconfig/network + hostname"] --> S2["② 写 /etc/hosts<br/>真实网卡 IP + 主机名"]
+    S2 --> S3["③ yum 装依赖包"]
+    S3 --> S4["④ groupadd oinstall/dba<br/>useradd -g oinstall -G dba -d /opt/oracle -m oracle<br/>passwd oracle"]
+    S4 --> S5["⑤ sysctl.conf<br/>共享内存/句柄/端口/AIO"]
+    S5 --> S6["⑥ limits.conf + pam.d/login<br/>nproc / nofile"]
+    S6 --> S7["⑦ mkdir + chmod + chown<br/>/opt/oracle/app、/opt/oracle/oradata"]
+    S7 --> S8["⑧ oracle 用户 .bash_profile<br/>ORACLE_BASE/HOME/SID/PATH"]
+    S8 --> S9["⑨ 关 SELinux<br/>config + setenforce 0"]
+    S9 --> S10["⑩ 关防火墙<br/>service iptables stop + chkconfig off"]
+    S10 --> S11["⑪ 装 vsftpd 传安装包"]
+    S11 --> Z[以 oracle 用户图形登录<br/>解压 + runInstaller]
+    S2 -.->|IP 写错 → Oracle Net Configuration Assistant failed| Z
+    S4 -.->|组不全 → SYSDBA 认证失败| Z
+    S6 -.->|PAM 未配 → 资源限制不生效| Z
+    S7 -.->|属主错 → 安装写不进去| Z
+```
+
+图解说明：
+
+- 实线顺序基本不可调换：主机名决定监听绑定，组与用户决定目录属主，目录决定环境变量，环境变量决定 OUI 落点。
+- 虚线标出「这一步没做对、故障在安装阶段才暴露」的四条路径，其中 `/etc/hosts` 的 IP 写错是最典型的（表现为 Net Configuration Assistant failed）。
+- ⑧ 之后的命令要在 `oracle` 用户下做，⑪ 的 FTP 只是传包手段，用 `scp`/`sftp` 同样可以。
 
 ### 步骤 1 修改主机名
 
@@ -178,6 +263,41 @@ fi
 
 原文注明这一段后来被注释掉了——因为它与 `limits.conf` + `pam_limits.so` 的机制重复，且 `[ $USER ="oracle" ]` 少了空格（写成 `=` 而非 `==`）在部分 shell 下会产生语法/比较异常，偶尔会报错。既然已经通过 PAM 限制了，这段可以不再启用。
 
+#### 内核参数与资源限制的分工
+
+```text
+Oracle 进程要的资源
+   │
+   ├─ 共享内存（SGA）──────────► kernel.shmall  总页数（4K 一页）
+   │                              kernel.shmmax  单段最大字节
+   │                              kernel.shmmni  段数量上限
+   │                              fs.aio-max-nr  异步 IO 请求数
+   │
+   ├─ 文件句柄 ─────────────────► fs.file-max    系统级总量（内核）
+   │                              nofile         单用户上限（limits.conf）
+   │
+   ├─ 进程数 ───────────────────► nproc          单用户上限（limits.conf）
+   │
+   └─ 网络 ─────────────────────► ip_local_port_range  本地临时端口范围
+                                  rmem_*/wmem_*        TCP 收发缓冲区
+
+生效方式对比
+  ┌──────────────────┬────────────────────┬─────────────────────────┐
+  │ 配置             │ 生效时机           │ 使其生效的命令           │
+  ├──────────────────┼────────────────────┼─────────────────────────┤
+  │ sysctl.conf      │ 内核立即生效       │ sysctl -p               │
+  │ limits.conf      │ 登录会话建立时     │ pam_limits.so + 重新登录 │
+  │ /etc/profile     │ 登录 shell 启动时  │ source 或重新登录        │
+  │ SELinux config   │ 重启后             │ setenforce 0 仅当前状态  │
+  └──────────────────┴────────────────────┴─────────────────────────┘
+```
+
+图解说明：
+
+- 「系统级」与「单用户级」是两个层面：`fs.file-max` 是内核给整台机器的上限，`nofile` 是给 oracle 用户的上限，两者谁小谁生效。
+- `sysctl -p` 立即生效、**不需要重启**；而 `limits.conf` 靠 PAM 在登录时套用，改完必须**重新登录**才看得到效果。
+- `/etc/profile` 那段 `ulimit` 与 PAM 机制重复，两处都设时以较小值为准，原文注释掉它正是为了避免互相打架。
+
 ### 步骤 7 创建安装目录及设置权限
 
 ```bash
@@ -260,6 +380,33 @@ oracle
 
 顺带说明：`chroot_local_user=YES` + `chroot_list_enable=YES` 的组合含义是“默认所有用户都被锁在家目录，只有 chroot_list 里列出的用户可以自由切换目录”。因为安装包要放到 `/opt/oracle`，所以必须把 oracle 加进白名单。
 
+#### chroot 白名单的两组开关组合
+
+```text
+chroot_local_user   chroot_list_enable   效果
+───────────────     ──────────────────   ────────────────────────────────
+   YES                   YES             默认锁家目录；chroot_list 里的用户可自由切换
+   NO                    YES             默认不锁；chroot_list 里的用户被锁在家目录
+   YES                   NO              全体锁家目录，chroot_list 不生效
+   NO                    NO              全体不锁
+
+本例用的是第一行：
+   ┌─ 普通用户 ──► 只能看到自己的家目录（安全）
+   └─ oracle  ──► 在 /etc/vsftpd/chroot_list 里 → 可切到 /opt/oracle 放安装包
+                  （家目录本来就设成 /opt/oracle，所以多数情况下也不需要切换）
+
+上传路径
+   客户端 FTP ──► /opt/oracle/linux.x64_11gR2_database_1of2.zip
+                  /opt/oracle/linux.x64_11gR2_database_2of2.zip
+   → 解压后得到 /opt/oracle/database/runInstaller
+```
+
+图解说明：
+
+- 两组开关是「与」的关系，容易记反：只有 `chroot_local_user` 决定「默认锁不锁」，`chroot_list_enable` 决定「名单是否生效」，名单的语义随默认值的不同而反转。
+- oracle 的家目录本身就是 `/opt/oracle`，所以把安装包传到家目录是最省事的做法，不必依赖白名单切换。
+- FTP 传不上去时按顺序查四件事：`vsftpd` 是否启动、SELinux 是否关、防火墙是否放行 21 端口、用户是否被 chroot 限制。
+
 ## 五、安装 Oracle
 
 ### 5.1 上传 Oracle 安装包
@@ -319,6 +466,33 @@ oracle
 
 执行 `root.sh` 时会交互式询问本地 bin 目录，直接敲回车即可。**必须先执行 orainstRoot.sh，再执行 root.sh**，且必须在 OUI 提示的窗口里点“OK”之前完成，否则清单信息不完整。
 
+### 5.5 向导 19 步与 root 脚本的衔接
+
+```mermaid
+flowchart TD
+    A[步骤 1-7<br/>邮件/安装类型/版本/单例/高级/语言] --> B[步骤 8<br/>安装目录<br/>必须与 ORACLE_HOME 一致]
+    B --> C[步骤 9-10<br/>实例名 SID + AMM 内存管理]
+    C --> D[步骤 11<br/>字符集 UTF-8<br/>建库后极难改]
+    D --> E[步骤 12-14<br/>OEM / 数据文件目录 / 备份]
+    E --> F[步骤 15-16<br/>SYS 等口令 + OSDBA 组=dba]
+    F --> G[步骤 17<br/>依赖检查<br/>确认后 Ignore All]
+    G --> H[步骤 18<br/>开始安装<br/>长时间无响应先看日志]
+    H --> I[步骤 19<br/>提示执行两个 root 脚本]
+    I --> J["root 执行<br/>/opt/oracle/oraInventory/orainstRoot.sh"]
+    J --> K["root 执行<br/>/opt/oracle/app/product/11.2.0/dbhome_1/root.sh"]
+    K --> L[回到 OUI 点 OK]
+    L --> M[安装完成]
+    J -.->|顺序颠倒 → 清单信息不完整| K
+    I -.->|用 oracle 跑会报权限错误| J
+    D -.->|选错需重建库或 CSALTER| M
+```
+
+图解说明：
+
+- 向导里真正「改不了」的决定只有两个：**步骤 8 的安装目录**（要与环境变量一致）和**步骤 11 的字符集**（建库后只能重建库或走 CSALTER 之类的补救）。
+- 步骤 17 的依赖检查失败多数是版本比较误报，确认后 Ignore All 是常规操作，不要为此反复重装系统。
+- 两个 root 脚本必须**按序由 root 执行**：先 `orainstRoot.sh` 建立清单信息，再 `root.sh` 完成系统级配置，用 oracle 身份跑会因权限不足失败。
+
 ## 六、验证安装
 
 安装完毕，验证：利用 `system` 用户登录，查询 `v$tablespace` 的 `name` 字段。
@@ -349,6 +523,42 @@ SQL> select banner from v$version;                    -- 版本信息
 [oracle@oracledb ~]$ lsnrctl status   #查看状态
 [oracle@oracledb ~]$ lsnrctl start    #启动监听
 ```
+
+### 6.1 验证从里到外的四层
+
+```text
+第 1 层  软件装上了吗？
+   ls /opt/oracle/app/product/11.2.0/dbhome_1/bin | head
+   → 有 sqlplus / lsnrctl / dbca / netca
+
+第 2 层  实例起来了吗？
+   sqlplus system/密码@orcl
+   SQL> select instance_name, status from v$instance;
+   → orcl | OPEN
+   SQL> select name from v$tablespace;
+   → SYSTEM / SYSAUX / UNDOTBS1 / TEMP / USERS
+
+第 3 层  监听注册了吗？
+   lsnrctl status
+   → Instance "orcl", status READY, has 1 handler(s)
+
+第 4 层  远程连得上吗？
+   客户端 telnet <IP> 1521  → 黑屏闪烁 = 通
+   或 sqlplus user/pwd@IP:1521/orcl
+
+   ┌─────────┐   ┌─────────┐   ┌─────────┐   ┌─────────┐
+   │ 软件    │──►│ 实例    │──►│ 监听    │──►│ 客户端  │
+   │ 已安装  │   │ OPEN    │   │ READY   │   │ 可连接  │
+   └─────────┘   └─────────┘   └─────────┘   └─────────┘
+        ↑             ↑             ↑             ↑
+     ls bin/      v$instance   lsnrctl status  telnet 1521
+```
+
+图解说明：
+
+- 四层是逐层依赖的：软件没装好实例无从谈起，实例没 OPEN 监听上不会显示 READY，监听没注册客户端必然连不上。
+- `v$tablespace` 返回五个默认表空间（SYSTEM/SYSAUX/UNDOTBS1/TEMP/USERS）是最直观的「实例可用」信号。
+- 停在第 4 层时，按「网络 → 端口/防火墙 → 监听状态 → 连接串」顺序排查，别一上来就怀疑数据库本身。
 
 ## 七、常见问题与注意事项
 

@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # 修改字段长度
 
+> **一句话**：加长是元数据操作、秒级完成；收窄和跨类型是全表重写、高危需流程——动手前先把这条 ALTER 归类到「快车道」还是「慢车道」。
+
 修改字段长度
 
 ## 一、背景
@@ -31,7 +33,50 @@ PostgreSQL 中 `varchar(n)`、`character varying(n)`（两者完全同义）是�
 
 原理：加长限制不改变已有数据的合法性（原来合法的数据必然仍然合法），所以只需修改系统目录 `pg_attribute` 中该列的类型定义（atttypmod，长度修饰符），并对表做一次快速校验，不需要触碰任何数据页，也不需要重写索引。耗时与表大小无关，亿级表上同样秒级完成。
 
-### 2.3 缩小长度与跨类型修改：重写全表
+### 2.3 执行前后的结构对比
+
+```text
+【执行前】f_r_scheme.scheme_version
+
+  系统目录 pg_attribute
+    attname    = scheme_version
+    atttypid   = 1043   (varchar)
+    atttypmod  = 104    ← 100 + 4(VARHDRSZ)，长度上限存在这里
+    attnotnull = false
+
+  物理数据页（完全不动）
+    +--------------------------------------------------+
+    | Tuple: [scheme_version = 'V1.0.0'] [其他列...]     |
+    | Tuple: [scheme_version = 'V2.1']   [其他列...]     |
+    | Tuple: [scheme_version = 'V3']     [其他列...]     |
+    +--------------------------------------------------+
+    实际最长值 8 字节，但上限是 100 字节
+
+【执行后】ALTER ... TYPE varchar(500);
+
+  系统目录 pg_attribute
+    atttypmod  = 504    ← 500 + 4，只有这一个数字变了
+    其余字段、pg_class.relnatts 均不变
+
+  物理数据页
+    +--------------------------------------------------+
+    | Tuple: [scheme_version = 'V1.0.0'] [其他列...]     |  ← 一模一样
+    | Tuple: [scheme_version = 'V2.1']   [其他列...]     |
+    +--------------------------------------------------+
+
+  索引（普通 btree on scheme_version）
+    索引条目不变，不需要重建
+
+  耗时：与表大小无关（亿级表也是秒级）
+```
+
+图解说明：
+
+- 加长只改 `atttypmod` 这一个整数，数据页、索引页一个字节都不动，所以耗时与表大小无关。
+- 「上限」和「实际占用」是两回事：列实际只存了 8 个字节，但上限是 100——上限写在系统目录里，不写在数据里。
+- 这也解释了为什么 `varchar(n)` 加到 `varchar(m)` 不会改变已有数据的任何合法性，不需要逐行校验。
+
+### 2.4 缩小长度与跨类型修改：重写全表
 
 以下变更会触发**全表重写**（table rewrite）：
 
@@ -41,12 +86,67 @@ PostgreSQL 中 `varchar(n)`、`character varying(n)`（两者完全同义）是�
 
 全表重写意味着：持有 `ACCESS EXCLUSIVE` 锁直到完成、复制整张表的数据和索引、占用一倍的临时磁盘空间、期间该表完全不可读写。大表上这是高危变更。
 
-### 2.4 锁级别与阻塞
+### 2.5 快车道 / 慢车道决策树
+
+```mermaid
+flowchart TD
+    A[要改列长度] --> B{新类型与旧类型的关系}
+    B -->|varchar(n) → varchar(m) 且 n < m| C[快车道<br/>纯元数据操作]
+    B -->|varchar ↔ text 互转| C
+    B -->|varchar(n) → varchar(m) 且 n > m| D[慢车道<br/>全表重写]
+    B -->|varchar → integer 等跨类型| D
+    B -->|改变 COLLATE 排序规则| D
+    C --> E[秒级完成<br/>亿级表也一样]
+    D --> F{表有多大?}
+    F -->|小表| F1[可直接 ALTER<br/>仍需 lock_timeout]
+    F -->|大表| F2[走影子列分批迁移<br/>见 3.5 节]
+    E --> G["执行前: 清长事务 + SET lock_timeout"]
+    F1 --> G
+    F2 --> G
+    G --> H["执行后: 验证 atttypmod + 应用层同步"]
+```
+
+图解说明：
+
+- 判定的核心问题是「新类型是否与旧类型在存储上兼容」：兼容就只改元数据，不兼容就必须把每一行重新编码写回。
+- 收窄之所以重写，是因为 PostgreSQL 必须逐行确认「没有超长」，而这个校验无法用元数据表达。
+- 表越大越要走影子列流程；小表直接 ALTER 也要带 `lock_timeout` 防止锁队列堆积。
+
+### 2.6 锁级别与阻塞
 
 `ALTER TABLE ... ALTER COLUMN TYPE` 默认申请 `ACCESS EXCLUSIVE` 锁——PostgreSQL 里最重的表级锁，与一切锁冲突。即使是不重写数据的「加大长度」，也要短暂持有它修改系统目录。两个关键推论：
 
 1. 执行瞬间如果表上有长查询/长事务/未提交事务，ALTER 会等待，**并且排在它后面的所有该表读写请求都会跟着排队**（锁队列机制），业务瞬间大面积阻塞；
 2. 因此变更前先清场（查 `pg_stat_activity` 确认无长事务），必要时给 ALTER 设置 `lock_timeout`，拿不到锁就快速失败重试，而不是无限排队。
+
+### 2.7 锁与重写的风险形态
+
+```text
+【场景一：无长事务（顺利执行）】
+
+  T1  业务查询   ──SELECT──▶  完成
+  T2  ALTER      ──ACCESS EXCLUSIVE──▶  秒级完成（加长）
+  T3  业务查询   ──SELECT──▶  完成
+       └─ 短暂阻塞，业务基本无感
+
+【场景二：有长事务未提交（锁队列雪崩）】
+
+  T1  长事务 BEGIN ... SELECT ... （忘了 COMMIT，一直挂着）
+  T2  ALTER 申请 ACCESS EXCLUSIVE → 排队等待 T1
+  T3  SELECT      → 排队等待 T2   ← 本来没冲突，却被 T2 挡住
+  T4  SELECT      → 排队等待 T2
+  T5  INSERT      → 排队等待 T2
+       （锁队列是 FIFO 的，一个 ALTER 能把整张表的流量堵死）
+
+  T2 没有 lock_timeout → 无限等；业务全面不可用
+  T2 有 lock_timeout='3s' → 3 秒后报错退出，队列释放，业务恢复
+```
+
+图解说明：
+
+- 危险的不是 ALTER 本身有多重，而是**它排在锁队列的头部**：后面的请求本来与它不冲突，也被连带堵住。
+- `lock_timeout` 是唯一能防止雪崩的开关——宁可 ALTER 失败重试，也不要让它一直占着队头。
+- 图二里真正该修的是 T1（那个忘了提交的事务），清场动作的价值就在这里。
 
 ## 三、用法与示例
 
@@ -124,6 +224,28 @@ ALTER TABLE big_table DROP COLUMN col_old_backup;
 
 代码切换期间新旧列并存，写入侧双写或由 ORM 映射统一，最终删除旧列即完成迁移。
 
+### 3.6 影子列迁移流程
+
+```mermaid
+flowchart TD
+    A[确定新长度与截断规则<br/>先用 count 统计超长行] --> B[ADD COLUMN col_new varchar 新长度<br/>元数据操作，快]
+    B --> C[分批回填<br/>按主键区间，每批一个短事务]
+    C --> D{每批耗时可接受?}
+    D -->|否| D1[调小批大小 / 错峰执行]
+    D -->|是| E[新列建索引 + 加约束<br/>CREATE INDEX CONCURRENTLY]
+    D1 --> C
+    E --> F["短事务内换名<br/>BEGIN → RENAME COLUMN x TO x_backup →<br/>RENAME COLUMN x_new TO x → COMMIT"]
+    F --> G[应用侧切换<br/>ORM 映射指向新列，写入双写]
+    G --> H[观察数日后<br/>DROP COLUMN col_backup]
+    H --> I[完成迁移]
+```
+
+图解说明：
+
+- 影子列方案的本质是**把一次长锁换成一串短事务**：每批回填只持有短暂的行锁，业务几乎无感。
+- 真正的切换点只有一个——那个毫秒级的 `RENAME` 事务，它才是「切一刀」的时刻。
+- 旧列要留几天再删：回滚窗口依赖它，出问题时改回去比重新回填快得多。
+
 ## 四、常见问题与注意事项
 
 1. **报错 `cannot alter type of a column used by a view or rule`**：该列被视图依赖，需先删除视图、改完后重建；视图多时应评估依赖链，必要时用 3.5 节的影子列方案绕开。
@@ -134,6 +256,42 @@ ALTER TABLE big_table DROP COLUMN col_old_backup;
 6. **应用层同步**：数据库改完后同步更新 ORM 映射、DTO 校验注解（如 `@Size(max=...)`）、前端表单 maxlength，否则应用层仍按旧长度拦截或校验放行后数据库报错。
 7. **主从与发布订阅**：直接 DDL 不会通过逻辑复制同步到订阅端，主从都要执行；物理流复制则随 WAL 自动一致。
 8. **带 COLLATE 的列**：本仓库外表笔记中的列定义带 `COLLATE "pg_catalog"."default"`，普通改长度无需显式写排序规则；若同时要改排序规则，在 TYPE 后追加 `COLLATE "xxx"`。
+
+### 4.1 影响范围一览
+
+```mermaid
+flowchart TD
+    A[ALTER COLUMN ... TYPE varchar N] --> B{数据库内部}
+    B --> C[pg_attribute.atttypmod<br/>类型修饰符]
+    B --> D[堆表数据页<br/>加长不重写/收窄重写]
+    B --> E[索引<br/>普通 btree 保留<br/>表达式索引需核对]
+    B --> F[约束与默认值<br/>长度限制需同步调整]
+    B --> G[TOAST 阈值<br/>超大值走 TOAST 存储]
+    A --> H{数据库外部}
+    H --> I[视图与规则<br/>依赖列会被挡住<br/>cannot alter type ... used by a view]
+    H --> J["ORM 实体与 DTO 校验<br/>@Size(max=) 注解"]
+    H --> K[前端表单 maxlength]
+    H --> L[ETL / 报表 / 导出的字段宽度假设]
+    H --> M[主从与订阅端<br/>逻辑复制不自动同步 DDL]
+    H --> N[主表与历史表<br/>双表结构必须同步改]
+    C --> O["验证: SHOW / atttypmod / max(length)"]
+    D --> O
+    E --> O
+    F --> O
+    G --> O
+    I --> O
+    J --> O
+    K --> O
+    L --> O
+    M --> O
+    N --> O
+```
+
+图解说明：
+
+- 内圈（数据库内部）改一条 SQL 就能搞定，外圈（数据库外部）才是漏改重灾区——尤其 ORM 校验和主从/历史表同步。
+- `cannot alter type of a column used by a view or rule` 这条报错出现在内圈与外圈的交界处：视图依赖的是列的类型定义。
+- 逻辑复制不同步 DDL，所以主从都要各执行一次；物理流复制则随 WAL 自动一致。
 
 ## 五、延伸：系统目录、USING 与变更脚本模板
 

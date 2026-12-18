@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Python<Linux 环境升级>
 
+> **一句话**：源码升级 Python 的三段式是 `configure → make → make install`，真正会咬人的是两端——**编译期缺 `-devel` 依赖导致扩展缺失**（典型是 zlib），以及**切换 `/usr/bin/python` 软链接后系统工具集体失效**（典型是 yum）。本篇用一次 CentOS 上的真实故障把这条链路完整走一遍。
+
 ## 一、背景与适用场景
 
 本篇记录的是一次**在 CentOS 上用源码编译方式把 Python 升级到 3.6.1** 的完整过程，以及过程中遇到的两个经典故障：
@@ -66,6 +68,38 @@ SyntaxError: invalid syntax
 
 > 版本说明：Python 3.6.1 属于历史版本，早已结束官方维护（3.6 系列整体已 EOL）。本笔记保留原命令是为了还原故障现场，**新环境请选择仍在维护的版本**，具体可用版本以 python.org 当前页面为准。
 
+### 1.1 全过程鸟瞰
+
+把上面这一串命令连同两次失败画成一张图，就能看清「哪一步埋雷、哪一步爆炸」：
+
+```mermaid
+flowchart TD
+    A[python -V<br/>确认起点 Python 2.7.5] --> B[wget 下载源码包]
+    B --> C[tar xvf 解压<br/>cd Python-3.6.1]
+    C --> D[mkdir /usr/local/python3]
+    D --> E[./configure --prefix=/usr/local/python3]
+    E --> F[make && make install]
+    F --> G{编译期缺 zlib-devel?}
+    G -->|是| H[ZipImportError<br/>zlib not available]
+    H --> I[装 zlib<br/>源码编译或 yum install zlib-devel]
+    I --> J[make distclean 清理残留]
+    J --> E
+    G -->|否| K[安装完成<br/>/usr/local/python3/bin/python3]
+    K --> L[mv /usr/bin/python<br/>/usr/bin/python_old]
+    L --> M[ln -s 新 python3<br/>到 /usr/bin/python]
+    M --> N[python 验证<br/>Python 3.6.1]
+    N --> O[yum search]
+    O --> P{SyntaxError?}
+    P -->|是| Q[改 /usr/bin/yum 首行<br/>shebang 指向 python_old]
+    Q --> R[yum 恢复正常]
+```
+
+图解说明：
+
+- 图里有两个回环：**缺依赖 → 补依赖 → 重新 configure**（注意必须重新 configure，只重跑 `make install` 无效），以及**切链接 → 系统工具炸 → 改 shebang**。
+- 第一处失败发生在**编译/安装阶段**，第二处发生在**切换之后**，两者性质完全不同：前者是环境不全，后者是主动替换带来的副作用。
+- 整条链路的危险区只有两段：`make install`（产物可能残缺却装成功了）与 `mv + ln -s`（一旦执行就不可逆地影响全局）。其余步骤都是可重来的。
+
 ## 二、核心概念
 
 ### 2.1 源码编译安装的基本模型
@@ -102,6 +136,34 @@ Python 官方只发布**源码包**和 **Windows 安装包**，Linux 上「装�
 
 注意 `/usr/local` 是 FHS（Filesystem Hierarchy Standard）中「管理员手工安装的软件」的标准位置，**不覆盖系统包**，因此把新 Python 装在这里是规范做法。
 
+安装完成后，名字与真实文件之间是一串指针关系：
+
+```text
+/usr/local/python3/bin/
+   ├── python3.6      ← 真实二进制（带小版本号，编译产物）
+   ├── python3   ─────► python3.6    （make install 建的同目录软链接）
+   ├── pip3.6         ← 真实脚本
+   ├── pip3      ─────► pip3.6
+   └── pip       ─────► pip3
+
+/usr/bin/
+   ├── python_old     ← 原系统 Python 2.7.5（被 mv 改名保留，可回滚）
+   └── python    ─────► /usr/local/python3/bin/python3
+                        （手工 ln -s 建的跨目录软链接）
+
+命令行敲 python 时的解析过程：
+   PATH 找到 /usr/bin/python
+        → 是软链接，解析到 /usr/local/python3/bin/python3
+        → 又是软链接，解析到 python3.6
+        → 真正被执行的文件
+```
+
+图解说明：
+
+- 一条 `python` 命令背后经过**两层软链接**，因此 `ls -l /usr/bin/python` 只显示第一跳，排查「到底跑的是哪个文件」要一路 `ls -l` 追到底。
+- 原文链接的是 `bin/python3` 而不是 `bin/python3.6`，好处是未来若重装同主版本的新小版本，链接不用改；坏处是链路更长、排查时更容易看错。
+- `python_old` 一定要留着——它既是回滚的唯一凭据，也是修复 yum 时 shebang 要指向的对象。删掉它就等于放弃了退路。
+
 ### 2.3 `zipimport` 与 zlib 的关系
 
 `zipimport` 是 CPython 内置的模块，作用是**直接从 zip 文件里 import 模块**，不需要先解压。CPython 的「免安装版」和 pip 的引导过程（`ensurepip`）都依赖它：Python 安装包里的标准库被打包成 `python36.zip` 之类的归档文件，解释器启动时需要从里面解出 `os`、`encodings` 等核心模块。
@@ -113,6 +175,28 @@ zipimport.ZipImportError: can't decompress data; zlib not available
 ```
 
 这就是原文第一个故障的完整因果链：**编译时缺 `zlib-devel` → 没有 `_zlib` 扩展 → 运行时 `zipimport` 无法解压 → `make install` 失败**。
+
+```mermaid
+flowchart LR
+    A[系统只有 zlib 运行库<br/>没有 zlib-devel 头文件] --> B[./configure 探测<br/>找不到 zlib.h]
+    B --> C[Makefile 中 _zlib<br/>被标记为跳过]
+    C --> D[make 阶段<br/>不编译 _zlib.so]
+    D --> E[解释器能启动<br/>但没有解压能力]
+    E --> F[make install 引导标准库<br/>zipimport 要解 python36.zip]
+    F --> G[ZipImportError<br/>can't decompress data]
+    G --> H[安装中断<br/>pip 也起不来]
+
+    I[补装 zlib-devel] --> J[make distclean<br/>清掉缓存的探测结论]
+    J --> K[重新 ./configure<br/>这次能找到 zlib.h]
+    K --> L[make && make install<br/>_zlib 编入]
+    L --> M[zipimport 正常]
+```
+
+图解说明：
+
+- 关键在**「configure 缓存了探测结论」**：补完依赖后如果不重新 `configure`，`Makefile` 里 `_zlib` 仍被标记为跳过，重跑 `make install` 依然失败。这就是为什么必须 `make distclean` 或重新 `./configure`。
+- 报错发生在 `make install` 而不是 `make`，所以很多人误以为「编译成功了、只是安装脚本有问题」，从而把精力放错地方。
+- 这条链路是**所有源码安装依赖问题的通用模板**：缺头文件 → configure 跳过 → 扩展不编译 → 运行时才炸。换成 `openssl-devel`、`libffi-devel` 缺失时，症状是 `import ssl` 失败、`pip` 无法联网，机理完全一样。
 
 原文采取的解决方式是「从 zlib 官网下源码自己编译安装」：
 
@@ -136,6 +220,52 @@ yum install -y zlib zlib-devel
 - `yum install zlib-devel`：一条命令搞定，包与系统其他组件版本一致，**推荐优先使用**。
 
 只有当系统仓库里的 zlib 版本过低、不满足目标 Python 的最低要求时，才考虑源码编译。原文记录的是「zlib 官网 + 源码编译」这条路线，下载地址原文写的是 `http://www.zlib.net/`，**该地址是否仍然有效请以实际访问为准**。
+
+同一套机理套到其他依赖上，就得到一张「依赖 → 扩展 → 症状」对照图：
+
+```mermaid
+flowchart TD
+    subgraph 依赖包
+        D1[zlib-devel]
+        D2[openssl-devel]
+        D3[libffi-devel]
+        D4[bzip2-devel]
+        D5[sqlite-devel]
+        D6[readline-devel]
+        D7[xz-devel]
+    end
+    subgraph 生成的 C 扩展
+        E1[_zlib]
+        E2[_ssl / _hashlib]
+        E3[_ctypes]
+        E4[_bz2]
+        E5[_sqlite3]
+        E6[readline]
+        E7[_lzma]
+    end
+    subgraph 缺失时的症状
+        S1[ZipImportError<br/>pip 无法引导]
+        S2[import ssl 失败<br/>pip 联网报证书错误]
+        S3[import ctypes 失败<br/>部分库安装失败]
+        S4[import bz2 失败]
+        S5[import sqlite3 失败]
+        S6[交互式解释器无方向键历史]
+        S7[import lzma 失败]
+    end
+    D1 --> E1 --> S1
+    D2 --> E2 --> S2
+    D3 --> E3 --> S3
+    D4 --> E4 --> S4
+    D5 --> E5 --> S5
+    D6 --> E6 --> S6
+    D7 --> E7 --> S7
+```
+
+图解说明：
+
+- 三列是同一条因果链的三段：**装了 `-devel` 才有头文件 → 才有 `.so` 扩展 → 才有对应模块可用**。缺任何一段，症状都出现在最右边。
+- 编译安装最大的风险是「**装成功了但是残缺的**」：`python` 能启动、`-V` 也对，只有 `import` 某个模块时才报错。所以必须用一条自检命令覆盖关键扩展。
+- 对照表也解释了为什么建议一次性把 `-devel` 依赖装齐——每缺一个就要重走一遍 `distclean → configure → make`，代价远高于一次装全。
 
 ### 2.4 为什么升级后 `yum` 会失效
 
@@ -162,6 +292,47 @@ SyntaxError: invalid syntax
 ```
 
 **报错发生在 `line 30` 且错误类型是 `SyntaxError`（语法错误，而非运行时异常），这几乎就是「用错了 Python 版本解释脚本」的典型特征。**
+
+```text
+升级前（一切正常）
+  /usr/bin/yum  首行 #!/usr/bin/python
+        │
+        ▼
+  /usr/bin/python  =  Python 2.7.5（真实文件）
+        │
+        ▼
+  用 Python 2 语法解析 except KeyboardInterrupt, e:
+        │
+        ▼
+  合法 → yum 正常运行
+
+升级后（炸了）
+  /usr/bin/yum  首行 #!/usr/bin/python
+        │
+        ▼
+  /usr/bin/python  →  /usr/local/python3/bin/python3  →  python3.6
+        │
+        ▼
+  用 Python 3 语法解析 except KeyboardInterrupt, e:
+        │
+        ▼
+  Python 3 中逗号形式非法 → SyntaxError（编译期就失败，脚本一行都没跑）
+
+修复后
+  /usr/bin/yum  首行 #!/usr/bin/python_old
+        │
+        ▼
+  /usr/bin/python_old  =  Python 2.7.5（被 mv 保留的原文件）
+        │
+        ▼
+  合法 → yum 恢复正常
+```
+
+图解说明：
+
+- `SyntaxError` 是**编译期**错误，意味着 Python 3 解释器连脚本的第一行都没执行就退出了——这正是「版本不兼容」区别于「逻辑 bug」的判据。
+- 修复的本质不是改 yum，而是**绕开被替换的 `/usr/bin/python`**，让脚本直接指向 `mv` 备份下来的原版解释器。
+- 同一台机器上可能还有 `yum-config-manager`、`urlgrabber-ext-down`、`firewalld`、`tuned`、`ansible` 等脚本写死了同样的 shebang，`head -1 /usr/bin/yum*` 之类的批量检查不能省。
 
 修复思路也很直接：把 yum 的解释器指回被备份的旧版本。原文做法是：
 
@@ -407,6 +578,44 @@ python -V                         # 回到 Python 2.7.5
 
 如果已经改过 `/usr/bin/yum` 的 shebang，回滚后建议改回 `#!/usr/bin/python`，保持系统一致性。
 
+整个升级过程其实是一台「可回滚性逐渐降低」的状态机：
+
+```mermaid
+stateDiagram-v2
+    [*] --> S0: 起点 /usr/bin/python = Python 2.7.5
+    S0 --> S1: 装依赖 / 编译安装到 /usr/local/python3
+    S1 --> S1: 反复 configure+make（可无限重来）
+    S1 --> S2: make install 成功
+    S2 --> S3: mv 备份旧 python
+    S3 --> S4: ln -s 切到新版本
+    S4 --> S5: 改 yum 等脚本的 shebang
+
+    note right of S1
+        完全可重来
+        删掉 /usr/local/python3 即可
+    end note
+    note right of S3
+        可回滚点：python_old 还在
+        rm 链接 + mv 改回即可
+    end note
+    note right of S5
+        回滚要同步把 shebang
+        改回 #!/usr/bin/python
+    end note
+
+    S5 --> S4: 继续排错
+    S4 --> S3: 失败回退
+    S3 --> S0: rm -f 链接 + mv 还原
+    S5 --> S0: 完整回滚（含 shebang）
+    S0 --> [*]
+```
+
+图解说明：
+
+- 越往后走，回滚要撤销的东西越多：早期只需删目录，中期要还原 `mv` 与软链接，后期还要把改过的 shebang 一个个改回去。
+- **`mv` 备份是整套方案里唯一的退路**，所以它必须发生在 `ln -s` 之前，且 `python_old` 在确认稳定前绝不能删。
+- 真正安全的做法是根本不走这条状态机：把新版本留在 `/usr/local/bin` 并用带版本号的名字调用（见 4.3），系统 Python 全程不动。
+
 ### 4.3 不影响系统的做法
 
 ```bash
@@ -419,6 +628,36 @@ yum search                        # 完全不受影响
 `/usr/local/bin` 在多数发行版的 `PATH` 中排在 `/usr/bin` 之前，但**只要不新建名为 `python` 的链接**，系统工具就仍然使用 `/usr/bin/python`，从根上避免 yum 失效问题。
 
 ## 五、常见问题与注意事项
+
+先给一棵「按报错找根因」的决策树：
+
+```mermaid
+flowchart TD
+    A[升级过程中遇到问题] --> B{报错出现在哪个阶段?}
+    B -->|configure 阶段| C{报什么?}
+    C -->|no acceptable C compiler| C1[缺 gcc/gcc-c++]
+    C -->|necessary bits not found 列表| C2[对应 -devel 包缺失<br/>先记下模块名再补装]
+    B -->|make 阶段| D[编译失败<br/>看第一条 error<br/>通常是缺头文件]
+    B -->|make install 阶段| E{ZipImportError?}
+    E -->|是| E1[缺 zlib-devel<br/>补装后 distclean 重配]
+    E -->|否| E2[看 pip 是否引导成功<br/>缺 ssl 也会导致失败]
+    B -->|切换软链接后| F{什么现象?}
+    F -->|python: No such file or directory| F1[软链接悬空<br/>ls -l 核对箭头与 --prefix]
+    F -->|yum 报 SyntaxError| F2[改 /usr/bin/yum 首行<br/>指向 python_old]
+    F -->|No module named yum| F3[python_old 不是原版<br/>或存在其他 Python 2 残留]
+    F -->|其他系统工具报错| F4[逐个检查 shebang]
+    B -->|python 版本不对| G{ls -l /usr/bin/python 指向哪?}
+    G -->|指向 python_old| G1[ln -s 没生效或被覆盖]
+    G -->|指向 /usr/local 下| G2[确认 --prefix 与链接路径一致]
+```
+
+图解说明：
+
+- **按阶段切分**是排查源码安装问题最快的方式：configure 阶段的问题看探测结论，make 阶段看第一条 error，install 阶段基本就是 zlib/ssl。
+- 「软链接悬空」与「版本不对」这两类最隐蔽——命令都执行成功了，报错却指向别处，必须靠 `ls -l` 把指针链追到底。
+- `No module named yum` 说明解释器换了但模块路径没跟上，通常是 `python_old` 并非当初被 `mv` 走的那个原件，或者系统里还有另一份 Python 2 在抢路径。
+
+
 
 1. **`zipimport.ZipImportError: can't decompress data; zlib not available`**。缺 `zlib-devel`。补装后需 `make distclean` → 重新 `configure` → `make && make install`。
 2. **`configure` 报 `-- prefix` 无效或安装位置不对**。原文中的空格笔误，务必写成 `--prefix=`。

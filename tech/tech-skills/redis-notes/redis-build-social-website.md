@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # redis<构建简单的社交网站>
 
+> **一句话**：一个社交网站刚好把 Redis 五种基础数据结构用了个遍——**string 存会话令牌、hash 存对象、zset 存时间线、set 存关注关系、INCR 存 ID 生成器**；核心难点是「扇出写」与「大 V 推拉结合」。
+
 redis<构建简单的社交网站>
 
 本篇用 Redis 从零搭建一个简化版社交网站，串起「登录会话 → 用户资料 → 发布动态 → 时间线 → 关注关系 → 登出」这条完整链路。
@@ -53,6 +55,35 @@ redis<构建简单的社交网站>
 | `following:<uid>` | set | uid 关注的用户 ID 集合 |
 
 命名统一用 `名词:<ID>` 的形式，冒号分层便于 `SCAN MATCH` 批量操作与按前缀清理。
+
+```text
+键之间的引用关系（数据模型）
+
+  uid:next ──INCR──► 用户 ID
+  status:next ─INCR─► 动态 ID
+
+  login:<token> ──► uid                      （会话：令牌 → 用户 ID）
+  username:<name> ─► uid                     （唯一索引，SET NX 抢占）
+
+  user:<uid>        hash  {username, password, name, bio, created_at}
+       ▲
+       │ 引用
+  status:<sid>      hash  {message, posted_at, uid} ──┘  作者
+
+  profile:<uid>     zset  {sid → posted_at}   该用户自己发的
+  home:<uid>        zset  {sid → posted_at}   我关注的人 + 我自己
+
+  following:<uid>   set   {uid...}   我关注了谁
+  followers:<uid>   set   {uid...}   谁关注了我
+
+  时间线只存 ID（索引），内容永远现查 status:<sid>
+```
+
+图解说明：
+
+- 两类数据要分清：**权威数据**（`user:<uid>`、`status:<sid>`）与**派生索引**（时间线、关注集合、会话）。派生数据丢了可以重建，权威数据丢了就是事故。
+- 时间线只存 ID 是省内存的关键：一条动态的内容只存一份，却可以出现在 N 个人的 `home:` 里。
+- `home:<uid>` 的内容是「我关注的人 + 我自己」，所以取消关注时**不需要**清理时间线——读时过滤即可（第 5.3 节）。
 
 ## 2. 登录与会话（Session）
 
@@ -155,6 +186,43 @@ def logout_everywhere(uid):
 ```
 
 注意这里 `sessions:<uid>` 是 set，会随登录次数增长，且令牌过期后不会被自动清理。生产上通常会做定期清理：遍历集合检查 `TTL`，把已过期的令牌移出集合（`SMEMBERS` 对大集合有阻塞风险，应使用 `SSCAN`）。
+
+```mermaid
+sequenceDiagram
+    participant U as 浏览器
+    participant A as 应用
+    participant R as Redis
+    Note over U,R: 登录
+    U->>A: POST /login (username, password)
+    A->>R: GET username:zhangsan
+    R-->>A: uid
+    A->>R: HGET user:1001 password
+    R-->>A: 散列值（常量时间比较）
+    A->>R: SETEX login:<token> 30天 1001 + SADD sessions:1001 <token>
+    R-->>A: OK
+    A-->>U: Set-Cookie: token（HttpOnly + Secure）
+    Note over U,R: 请求校验
+    U->>A: GET /home（带 Cookie）
+    A->>R: GET login:<token>
+    alt 令牌有效
+        R-->>A: 1001
+        A-->>U: 200 时间线
+    else 令牌不存在或已过期
+        R-->>A: nil
+        A-->>U: 302 /login
+    end
+    Note over U,R: 登出 / 退出所有设备
+    U->>A: POST /logout
+    A->>R: DEL login:<token>（+ SREM sessions:1001）
+    R-->>A: 1
+    A-->>U: 清 Cookie
+```
+
+图解说明：
+
+- 密码校验留在应用层（慢散列 + 常量时间比较），Redis 只负责「令牌 → uid」这一层映射，不参与密码逻辑。
+- 令牌是**不透明随机串**，里面不塞任何权限或用户信息：这样权限变更立即生效，且泄露后无法反推用户资料。
+- `sessions:<uid>` 让「退出所有设备」成为可能，但它不会随令牌过期自动清理，必须有后台任务用 `SSCAN` 巡检，否则就是内存泄漏。
 
 ## 3. 用户资料（Profile）
 
@@ -292,6 +360,28 @@ def post_status(uid, message):
 - 扇出是**批量流水线**执行，比逐条命令快一个数量级。
 - 关注者很多时（大 V），这一步会很慢——这是扇出写模式的固有代价，见第 8 节。
 
+```mermaid
+flowchart TD
+    A["用户 1001 发布动态"] --> B["INCR status:next → sid"]
+    B --> C["HSET status:sid<br/>{message, posted_at, uid}"]
+    C --> D["ZADD profile:1001 sid→ts"]
+    D --> E["ZREMRANGEBYRANK profile:1001<br/>裁剪到最近 N 条"]
+    E --> F["SMEMBERS followers:1001"]
+    F --> G{"遍历每个粉丝"}
+    G -->|粉丝 1002| H["ZADD home:1002 sid→ts<br/>+ ZREMRANGEBYRANK 裁剪"]
+    G -->|粉丝 1003| I["ZADD home:1003 sid→ts<br/>+ ZREMRANGEBYRANK 裁剪"]
+    G -->|... 1000 万粉丝| J["扇出写：N 次写入<br/>耗时与粉丝数成正比"]
+    H --> K["读时间线时零合并<br/>直接 ZREVRANGE home:uid"]
+    I --> K
+    J --> L["大 V 必须换成推拉结合"]
+```
+
+图解说明：
+
+- 扇出写把成本放在**发布时**：写放大 N 倍，换来读取时只需一次 `ZREVRANGE`，没有任何合并计算。
+- `ZREMRANGEBYRANK` 裁剪必须和写入放同一个 pipeline 里，否则时间线会先涨后缩，中间的峰值可能撑爆内存。
+- 成本曲线完全由粉丝数决定：普通用户（几十粉丝）几乎瞬间完成，大 V（百万粉丝）会成为阻塞点，这正是推拉结合要解决的问题。
+
 ### 4.3 用 zset 代替 list
 
 用 list 存时间线有一个问题：`LPUSH` 的顺序取决于**写入先后**，而不是动态的 `posted_at`。如果某个用户的动态是延迟写入的，顺序就会错乱。
@@ -324,6 +414,31 @@ def post_status_zset(uid, message):
 zset 的额外好处是**天然支持按时间范围分页**：`ZRANGEBYSCORE home:<uid> <max_ts> -inf LIMIT 0 20` 可以做「加载更早的动态」，而 list 只能按位置翻页。
 
 代价是内存：zset 每个元素要多存一个 score，且超过紧凑编码阈值后要用跳表 + 哈希表，比 list 更占内存。这是标准的时空权衡。
+
+```text
+list 时间线 vs zset 时间线
+
+  list（写入顺序 = 位置顺序）
+    LPUSH a → [a]
+    LPUSH c → [c, a]
+    LPUSH b → [b, c, a]     ← b 的 posted_at 其实早于 c，顺序错了
+    分页：LRANGE 0 19 / 20 39（按位置，深翻页慢）
+    淘汰：LTRIM 0 999（只能按位置）
+
+  zset（时间戳 = score，顺序由时间决定）
+    ZADD a→10:01  → {a:10:01}
+    ZADD c→10:03  → {a:10:01, c:10:03}
+    ZADD b→10:02  → {a:10:01, b:10:02, c:10:03}   ← 顺序自动正确
+    分页：ZRANGEBYSCORE (上一页最小ts-ε) -inf LIMIT 0 20（游标，翻多深都一样快）
+    淘汰：ZREMRANGEBYRANK 0 -(N+1)（按排名）
+    代价：每个成员多存一个 score；大集合用跳表 + 哈希表，更占内存
+```
+
+图解说明：
+
+- list 的顺序由**写入先后**决定，一旦有延迟写入、跨实例重投或补历史动态，顺序就会与真实发布时间不一致。
+- zset 的顺序由 score 决定，天然支持「按时间游标翻页」，避免深分页性能塌陷。
+- 如果动态 ID 本身就是 `INCR` 生成的递增整数，也可以直接拿 ID 当 score（比浮点时间戳更精确，且省掉一个字段的精度顾虑）。
 
 ## 5. 时间线（Timeline）
 
@@ -377,6 +492,29 @@ def get_home_timeline(uid, page=1, page_size=20):
 1. **三次往返取完整页数据**，而不是每个动态各发几次请求——这是流水线最重要的价值。
 2. **用 set 去重作者 ID**：同一个作者可能在一页里出现多次，避免重复查询。
 3. **容忍数据缺失**：动态可能被删除（`status:<sid>` 不存在），作者可能已注销，此时 `hgetall` 返回空字典，代码要能跳过而不是抛异常。
+
+```mermaid
+sequenceDiagram
+    participant C as 客户端
+    participant A as 应用
+    participant R as Redis
+    C->>A: GET /home?page=1&size=20
+    A->>R: ZREVRANGE home:1001 0 19
+    R-->>A: [sid1, sid2, ... sid20]（第 1 次往返）
+    A->>R: pipeline: HGETALL status:sid1 ... status:sid20
+    R-->>A: 20 份动态内容（第 2 次往返）
+    Note over A: 用 set 对 uid 去重 → 作者可能只有 5 个
+    A->>R: pipeline: HGETALL user:1001 ... user:1005
+    R-->>A: 5 份用户资料（第 3 次往返）
+    Note over A: 组装结果，跳过内容为空（已删除）的动态
+    A-->>C: JSON 时间线
+```
+
+图解说明：
+
+- 无论一页有 20 条还是 100 条动态，**往返次数恒定为 3 次**——这就是 pipeline 相对「每条动态查一次」的数量级优势。
+- 中间那次「作者 ID 去重」很关键：一页 20 条动态往往只来自少数几个作者，去重能把第 3 次往返的数据量压到几份。
+- 组装阶段必须能容忍空结果：动态被删、用户注销都会让 `HGETALL` 返回空，代码要跳过而不是抛异常，这也是「读时过滤」能替代「写时清理」的前提。
 
 ### 5.2 个人时间线
 
@@ -469,6 +607,34 @@ def get_following(uid):
 ```
 
 集合运算是 set 相对其他结构最大的优势。代价是运算成本 O(N)，对大集合要在低峰期做或离线计算后缓存。
+
+```text
+用集合运算回答关系问题（1001 的视角）
+
+  following:1001 = {1002, 1003, 1005}     我关注的人
+  followers:1001 = {1002, 1004, 1005}     关注我的人
+
+  SINTER following:1001 following:1002  → 「共同关注」
+  SDIFF  following:1001 followers:1001  → 「我关注了但对方没回关」（单相思）
+  SINTER following:1001 followers:1001  → 「互相关注」
+
+  ┌──────────── following:1001 ────────────┐
+  │   1003        1005          1002       │
+  │              (互关)        (互关)      │
+  └────────────────────────────────────────┘
+                 ┌──────────── followers:1001 ────────────┐
+                 │   1004        1005          1002       │
+                 └────────────────────────────────────────┘
+                 交集 = {1002, 1005}   差集 = {1003}（单相思）
+
+  代价：SINTER/SDIFF/SUNION 都是 O(N)，百万级粉丝集合上执行会阻塞主线程
+```
+
+图解说明：
+
+- 关系类问题用集合运算一行命令就能回答，不需要在应用层拉全量数据自己算——这是 set 相对 list/zset 的最大优势。
+- 但运算成本与集合大小成正比，大 V 的共同关注查询会阻塞主线程；生产上应改为离线计算后把结果缓存成一个键（如 `common:1001:1002`，带 TTL）。
+- 还要注意 `SMEMBERS`、`SINTER` 这类命令的返回值可能非常大，客户端要有分页或数量上限的保护。
 
 ### 6.3 关注后补时间线
 
@@ -573,6 +739,28 @@ demo()
 - **推拉结合（push/pull hybrid）**：普通用户（粉丝数少）用扇出写；大 V 的动态不扇出，而是写进自己的「发件箱」，粉丝刷时间线时**读时合并（fan-out on read）**「自己的时间线 + 所关注大 V 的发件箱」。
 - 判定大 V 的阈值可以按粉丝数（如 > 10 万）或按「粉丝数 / 平均活跃粉丝数」动态调整。
 
+```mermaid
+flowchart TD
+    A["用户发布动态"] --> B{"粉丝数超过大 V 阈值?"}
+    B -->|否，普通用户| C["扇出写：ZADD 到每个粉丝的 home:"]
+    C --> D["粉丝读时间线：只查 home:uid"]
+    B -->|是，大 V| E["只写自己的发件箱<br/>ZADD outbox:vip"]
+    E --> F["不扇出，写入量恒定"]
+    D --> G["读取主页时间线"]
+    F --> G
+    G --> H["1. ZREVRANGE home:uid 0 19（已扇出的普通用户动态）"]
+    H --> I["2. 从 following:uid 里挑出大 V 列表"]
+    I --> J["3. pipeline: ZREVRANGE outbox:vip 0 19（每个大 V 一次）"]
+    J --> K["4. 在应用层归并排序，取前 20 条"]
+    K --> L["返回时间线"]
+```
+
+图解说明：
+
+- 推拉结合的核心是**把写成本从「粉丝数」降到「常数」**：大 V 发动态只写自己的发件箱，粉丝数再大也只是一次 `ZADD`。
+- 代价转移到了读路径：读时间线要多查几个大 V 的发件箱，并在应用层做归并排序，因此关注的大 V 数量必须有上限（比如只合并最近活跃的前 N 个）。
+- 归并排序在应用层做，可以水平扩展到多进程；而扇出写只能压在一台 Redis 主节点上——这是「推」与「拉」在扩展性上的根本差别。
+
 ### 8.2 时间线上限与内存估算
 
 如果每个用户的时间线保留 1000 条动态 ID，全站 1000 万用户，理论上最多 100 亿条 ID。哪怕每条 ID 只占几十字节，也是天文数字。
@@ -583,6 +771,30 @@ demo()
 - 时间线只存 **ID**，内容从 `status:<sid>` 现查——这是「存索引不存内容」的原则。
 - 对不活跃用户的时间线设较短的 TTL（`EXPIRE home:<uid> 604800`），让冷数据自然淘汰。
 - 定期用 `redis-cli --bigkeys` 找出异常大的 key。
+
+```text
+内存估算（为什么必须限长 + 只存 ID）
+
+  ❌ 反面设计：时间线直接存内容
+     每条动态 200 字节 × 1000 条/人 × 1000 万人
+     = 200 B × 10^10 = 约 2 TB      ← 不可接受
+
+  ✅ 本篇设计：时间线只存 ID
+     每条 ID 约 30~60 字节（含 zset 节点与 score 开销）
+     × 800 条/人（ZREMRANGEBYRANK 限长）× 1000 万人
+     ≈ 50 B × 8×10^9 = 约 400 GB   ← 仍很大，所以还要加下面三道闸
+
+  三道闸：
+     ① 限长：每条时间线最多 800 条（写入即裁剪）
+     ② TTL：home:<uid> 设 7 天，不活跃用户自然淘汰
+     ③ 冷热分离：活跃用户的时间线才保留，冷用户按需重建
+```
+
+图解说明：
+
+- 「只存 ID」把内存从「内容 × 份数」降到「索引 × 份数」，一份内容只存一次，是社交场景最重要的省内存手段。
+- 限长与 TTL 是必须同时存在的两道闸：限长控制单个用户的上限，TTL 控制不活跃用户的总量。
+- 估算方法要落到实测：先用 `MEMORY USAGE home:<uid>` 量出单条时间线的真实体积，再乘以目标用户数，最后留 1.5 倍安全余量。
 
 ### 8.3 权限与隐私
 

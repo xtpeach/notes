@@ -7,7 +7,33 @@ source: OneNote 本地全文索引导出
 
 # Safari
 
+> **一句话**：Safari 的兼容性问题本质是「iOS 版本问题」——iPhone 上所有浏览器共享 WebKit，所以测试主战场是 iOS 版本而不是浏览器品牌。
+
 Safari
+
+## 〇、全景：为什么 iOS 上只有 WebKit
+
+```mermaid
+flowchart TD
+    A[苹果生态内的网页渲染] --> B[macOS Safari]
+    A --> C[iOS Safari]
+    A --> D[iOS 第三方浏览器<br/>Chrome / Edge / Firefox for iOS]
+    A --> E[WKWebView<br/>App 内嵌网页]
+    B --> F[WebKit 渲染 + JavaScriptCore]
+    C --> F
+    D -->|App Store 审核规则<br/>必须使用系统 WebKit| F
+    E -->|与同版 Safari 同内核<br/>但 UA 与权限不同| F
+    F --> G[同一个内核 = 同样的兼容性问题]
+    G --> H[测试矩阵按 iOS / macOS 版本划分<br/>而不是按浏览器品牌]
+    F --> I[Blink 分流：2013 后与 Chrome 各自演进<br/>差异逐年累积]
+```
+
+图解说明：
+
+- **iOS 上所有第三方浏览器都被强制使用系统 WebKit**，所以「iPhone 上的 Chrome」内核就是当版 iOS 的 Safari，在哪个 App 里跑结果都一样。
+- Safari 的兼容性问题实为 **iOS 版本问题**：WebKit 随系统更新走，没有独立升级通道，用户分散在多个 iOS 大版本上。
+- 2013 年 Blink 从 WebKit 分流后两条引擎各自演进，「Chrome 能跑 Safari 就能跑」的假设早已不成立，caniuse 上 Safari 与 Chrome 是分列的。
+- WKWebView 与 Safari 同内核但环境不同（UA 不含 `Version/x.x Safari`、部分能力不可用），排障顺序是「先 Safari 复现 → 再 WebView 对照 → 差异先查 UA 分流与权限」。
 
 ## 一、背景
 
@@ -27,6 +53,41 @@ Safari 是苹果公司开发的默认浏览器，2003 年随 Mac OS X 10.3（Pan
 
 - Safari 的 JS 引擎是 **JavaScriptCore（JSC，历史代号 Nitro/SquirrelFish 系）**，与 V8 并列的主流引擎。新 ES 标准的实现时间线与 V8 不同，`Intl` 细节、新数组方法、正则 lookbehind 等特性常出现「V8 已支持、JSC 未支持」或相反的窗口期，涉及新特性时查 caniuse 的 Safari/Safari on iOS 两列。
 - **版本与系统强绑定**：Safari 随 macOS/iOS 系统更新走，没有独立升级通道（macOS 上 Safari 更新含在系统更新中；iOS 上 WebKit 随系统更新）。这意味着用户群分散在多个 iOS 大版本上，测试矩阵要覆盖近几个 iOS 版本，具体支持情况以各版本官方发布说明为准。
+
+```text
+WebKit 家族结构与分支
+
+                KDE KHTML / KJS（历史源头）
+                          │
+                   苹果 2001 前后 fork 并大幅重写
+                          │
+              ┌───────────▼───────────┐
+              │        WebKit         │  2005 开源
+              │  ┌─────────────────┐  │
+              │  │ WebCore（渲染） │  │
+              │  └─────────────────┘  │
+              │  ┌─────────────────┐  │
+              │  │ JavaScriptCore  │  │  Nitro / SquirrelFish 系
+              │  └─────────────────┘  │
+              └─────┬───────────┬─────┘
+                    │           │
+        2013 fork   │           │  WebKit2 多进程架构
+                    ▼           ▼
+            ┌───────────┐   ┌───────────────────────────┐
+            │   Blink   │   │  Safari / WKWebView /     │
+            │  (Chrome  │   │  iOS 全浏览器 /           │
+            │  /Opera)  │   │  macOS App 内嵌 WebView   │
+            └───────────┘   └───────────────────────────┘
+             各自独立演进     智能防跟踪（ITP）等苹果策略
+             差异逐年累积     版本随 macOS / iOS 系统更新
+```
+
+图解说明：
+
+- WebKit = **WebCore（渲染）+ JavaScriptCore（脚本）**，源自 KDE 的 KHTML/KJS；苹果 fork 后重写并于 2005 年开源。
+- Blink 是 2013 年从 WebKit fork 出去的分支，此后两条引擎**各自演进**，所以 caniuse 上 Safari 与 Chrome 必须分列查看。
+- 苹果生态里 WebKit 无处不在：macOS Safari、iOS Safari、iOS 第三方浏览器、WKWebView、许多 Mac 应用内嵌浏览器——**Safari 的问题大概率会在 App 内嵌 WebView 上复现**。
+- 「版本与系统强绑定」意味着没有像 Chrome 那样的独立升级通道，测试矩阵必须按 **iOS/macOS 版本** 铺开，而不是按浏览器版本。
 
 ## 三、开发者工具（Web Inspector）
 
@@ -49,6 +110,39 @@ Safari 是苹果公司开发的默认浏览器，2003 年随 Mac OS X 10.3（Pan
 
 各标签名与分组随 Safari 版本演进略有差异，以所用版本界面为准。
 
+```mermaid
+mindmap
+  root((Safari Web Inspector))
+    看结构
+      元素 Elements
+      样式与继承链
+      盒模型 字体
+      存储 Storage
+    看行为
+      控制台 Console
+      源代码 Sources
+      条件断点 事件断点
+      网络 Network
+    看性能
+      时间轴 Timelines
+      图层 Layers
+      GPU 内存
+    看环境
+      响应式设计模式
+      开发菜单
+      功能标志 Feature Flags
+    无障碍
+      Accessibility 树
+      VoiceOver 语义
+```
+
+图解说明：
+
+- 打开检查器的前置动作是**先在「设置 → 高级」里勾选显示「开发」菜单**，很多新手找不到工具就是卡在这一步。
+- 「开发」菜单本身是**调试开关集合**：禁用缓存、禁用图片、禁用 JavaScript、切换 UA、忽略缓存刷新（`Option+Cmd+R`），比在面板里翻找更直接。
+- **图层（Layers）** 是 Safari 排查滚动卡顿与「层爆炸」的专用面板，配合 Timelines 看脚本/渲染/合成三段占比；WebKit 的合成层策略与 Blink 不同，Chrome 的调优结论不能照搬。
+- 元素、网络、存储面板的语义与 Chrome DevTools 基本对应，但标签名与分组随版本变化，**以所用版本界面为准**。
+
 ## 四、调试技巧
 
 ### 4.1 远程调试 iOS 真机与模拟器（核心技巧）
@@ -61,6 +155,30 @@ Safari 是苹果公司开发的默认浏览器，2003 年随 Mac OS X 10.3（Pan
 4. 无真机时用 Xcode 的 iOS 模拟器：模拟器里的 Safari 同样出现在「开发」菜单中，流程一致。
 
 这套「Mac 检查 iPhone」的能力是 Safari 生态独有（对应 Chrome 的 chrome://inspect 远程调试），跨端联调时必开。
+
+```mermaid
+sequenceDiagram
+    participant M as Mac Safari（开发菜单）
+    participant X as Xcode / USB
+    participant I as iPhone 或 iOS 模拟器
+    Note over I: 设置 → Safari → 高级 → 打开「Web 检查器」
+    Note over I,X: 数据线连接，首次需在手机上「信任此电脑」
+    I->>X: USB 连接
+    X->>M: 设备出现在「开发」菜单
+    M->>I: 展开设备，列出 Safari 与各 App WebView 中打开的页面
+    M->>I: 点选目标页面
+    I-->>M: 页面调试会话建立
+    M->>I: Web Inspector 操作（元素/控制台/网络/时间轴）
+    I-->>M: 实时 DOM、日志、请求与性能数据
+    Note over M,I: iOS WebView 的报错只在真机远程调试的 Console 可见<br/>App 用户侧是静默失败
+```
+
+图解说明：
+
+- 这条链路是 **Safari 生态独有**的跨端调试能力：Mac 的 Web Inspector 直接检视手机上的页面，等价于 Chrome 的 `chrome://inspect`。
+- 三个前置条件缺一不可：手机上打开「Web 检查器」、数据线连接并**信任此电脑**、Mac 上已开启「开发」菜单；模拟器流程一致，可作为无真机时的替代。
+- **iOS WebView 的报错只在真机远程调试的 Console 里可见**（App 用户侧是静默失败），所以「本地 Mac 上好好的」类问题一律要接真机看日志。
+- App 内的 WebView 需以调试模式打包，且真机调试要在 Xcode 中允许；排查 WebView 与 Safari 的差异时先看 UA 分流与权限，最后才怀疑 WebKit 行为不同。
 
 ### 4.2 日常技巧
 
@@ -84,6 +202,32 @@ Safari 是苹果公司开发的默认浏览器，2003 年随 Mac OS X 10.3（Pan
 8. **ITP 智能防跟踪**：Safari 的隐私策略限制第三方 Cookie、CNAME 伪装域名，并对 localStorage 设置「7 天不交互即清除」类策略（细节随版本调整）。依赖跨站会话与持久存储的 Web App 要做降级与到期重置设计。
 9. **PWA 差异**：iOS 主屏 Web App 的存储隔离、推送通知（较新 iOS 版本才逐步支持，能力受限）与 Android Chrome 差异大，涉及 PWA 的项目要按 iOS 单独验收。
 10. **交付纪律**：只要目标用户含苹果设备，就必须真机或模拟器回归；纯 Chrome 验证交付的移动端页面，遇到 iOS 用户问题只是时间问题。caniuse 上 Safari/Safari on iOS 两列应纳入需求评审的检查项。
+
+```mermaid
+flowchart TD
+    A[页面在 iOS Safari 上出问题] --> B{是崩溃 / 重载?}
+    B -->|是| C[超大图片解码<br/>iOS 内存上限远低于桌面<br/>查 Layers 面板 GPU 内存]
+    B -->|否| D{症状类型}
+    D -->|日期 Invalid Date| E[非 ISO 日期字符串<br/>统一 ISO 8601 或显式各字段]
+    D -->|底部被裁切 / 高度不对| F[100vh 与动态工具栏<br/>用 visualViewport / 100dvh]
+    D -->|输入时 fixed 元素错位| G[软键盘推起视口<br/>监听 visualViewport 变化]
+    D -->|click 不触发| H[动态插入的非交互元素<br/>加 cursor:pointer 或用 touch 事件]
+    D -->|focus 不弹键盘| I[focus 必须在用户手势同步栈内<br/>异步唤起被拒绝]
+    D -->|视频不能自动播放| J[需用户手势触发<br/>内联播放加 playsinline]
+    D -->|滚动无惯性| K[加 -webkit-overflow-scrolling: touch<br/>新版本已默认流畅]
+    D -->|登录态丢失 / 第三方 Cookie 失效| L[ITP 智能防跟踪<br/>7 天不交互清除等策略]
+    D -->|多行省略不生效| M[仍需 -webkit-box 写法<br/>加前缀解决不了行为差异]
+    E --> N[caniuse 查 Safari 与 Safari on iOS 两列]
+    F --> N
+    L --> N
+```
+
+图解说明：
+
+- Safari 侧的兼容坑大多**不是内核能力缺失而是行为差异**：日期解析、视口高度、事件时机、隐私策略，加 `-webkit-` 前缀解决不了任何一条。
+- **日期解析是头号原因**：`new Date("2024-01-01 10:00:00")` 在旧版 Safari 返回 `Invalid Date`，统一用 ISO 格式或显式构造最省事。
+- `100vh` 与动态地址栏、软键盘推起视口这两个坑同源——**iOS 的可视区域会随工具栏收展而变化**，用 `visualViewport` 动态校正比写死 vh 更稳。
+- ITP 属于**每年都在收紧**的隐私策略，依赖跨站会话与持久存储的 Web App 必须做降级与到期重置设计，而不是假设 Cookie 长期有效。
 
 ## 六、iOS WebView 与混合开发补充
 
@@ -173,6 +317,22 @@ iOS 大版本升级后（每年秋季），按此清单回归存量页面：
 - **「Safari 是小众浏览器」**：在北美/日本等市场 Safari 份额常居第二甚至与 Chrome 接近；面向 C 端的国际化产品，Safari 是一级兼容目标而非可选项；
 - **「iOS 上用 Chrome 就测不了 Safari」**：iOS 全浏览器共享 WebKit，Chrome for iOS 的表现≈Safari；但反过来**桌面 Chrome 测不了 iOS Safari**（引擎与视口都不同），别被「都是 Chrome 图标」迷惑；
 - **「加 -webkit- 前缀就能兼容」**：前缀只解决「实验期特性」的语法差异，解决不了行为差异（日期解析、事件时机、隐私策略）；兼容 Safari 靠的是 5.1~6.2 节那类逐项适配，不是批量加前缀。
+
+### 7.4 各内核定位对比
+
+| 浏览器 | 渲染引擎 | JS 引擎 | 进程模型 | 调试工具 | 差异化定位 |
+| --- | --- | --- | --- | --- | --- |
+| Safari（macOS/iOS） | WebKit | JavaScriptCore | 多进程（WebKit2） | Web Inspector（Mac 远程调试 iOS） | 苹果生态默认，iOS 上唯一内核，ITP 隐私策略 |
+| iOS 第三方浏览器 | 系统 WebKit | JavaScriptCore | 同 iOS Safari | Mac Safari「开发」菜单 | 审核规则约束，表现 ≈ 同版 Safari |
+| Chrome / Edge / Opera | Blink | V8 | 多进程 + 站点隔离 | DevTools（CDP） | 标准推动者，扩展与自动化生态最全 |
+| Firefox | Gecko | SpiderMonkey | 多进程（Quantum / e10s） | Firefox DevTools | 独立内核，隐私优先，兼容性参照系 |
+
+图解说明：
+
+- Safari 的独特之处不在内核本身，而在于它**绑定了操作系统**：版本随 macOS/iOS 更新走，测试矩阵要按系统版本铺开。
+- iOS 第三方浏览器因为被强制使用系统 WebKit，**测哪个 App 结果都一样**；反过来桌面 Chrome 测不了 iOS Safari（引擎与视口都不同）。
+- JavaScriptCore 与 V8 的新特性落地节奏不同，`Intl` 细节、新数组方法、正则 lookbehind 等常出现支持窗口期差异，涉及新特性时查 caniuse 的 **Safari / Safari on iOS 两列**。
+- 交付纪律：只要目标用户含苹果设备，就必须真机或模拟器回归；纯 Chrome 验证交付的移动端页面，遇到 iOS 用户问题只是时间问题。
 
 ## 八、小结
 

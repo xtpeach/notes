@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Nginx<为什么选择 Nginx>
 
+> **一句话**：选 Nginx 的理由是架构——master/worker + 单线程事件循环 + epoll/kqueue 就绪通知，让它在海量连接下保持低内存与低上下文切换开销；但它不执行应用代码，定位是接入层，边界同样清晰。
+
 Nginx<为什么选择 Nginx>
 
 Nginx 是一个高性能的 Web 和反向代理服务器，它具有很多非常优越的特性：
@@ -57,10 +59,74 @@ Nginx 走的是另一条路：**事件驱动 + 异步非阻塞 I/O + 少量单�
    各自持有一份 epoll    各自持有一份 epoll    各自持有一份 epoll
 ```
 
+```mermaid
+flowchart TD
+    U[客户端请求] --> L[监听 socket<br/>由 master 启动时 bind]
+    L --> M[master 进程<br/>root 权限<br/>读配置 / fork worker / 处理信号]
+    M -->|fork| W1[worker 1<br/>www 用户 单线程]
+    M -->|fork| W2[worker 2<br/>www 用户 单线程]
+    M -->|fork| W3[worker N<br/>www 用户 单线程]
+    W1 --> E1[epoll 实例<br/>事件循环]
+    W2 --> E2[epoll 实例<br/>事件循环]
+    W3 --> E3[epoll 实例<br/>事件循环]
+    E1 --> R1[处理已就绪事件<br/>读请求 / 查文件 / 转发后端]
+    E2 --> R2[处理已就绪事件]
+    E3 --> R3[处理已就绪事件]
+    R1 --> S[响应客户端]
+    R2 --> S
+    R3 --> S
+    M -.->|worker 崩溃| M2[自动 fork 新 worker<br/>服务不中断]
+    M -.->|SIGHUP reload| M3[校验新配置<br/>新 worker 上线 / 旧 worker 退出]
+```
+
+图解说明：
+
+- master 只做管理（读配置、fork、收信号），**不处理任何业务请求**，所以它几乎不消耗 CPU。
+- worker 才是真正干活的：单线程 + 事件循环，各自持有一份 epoll 实例，彼此不共享内存（除共享内存区外），因此没有锁竞争。
+- 一个 worker 崩溃只影响它自己，master 会立刻补一个新 worker，整体服务不中断——这是「稳定」的直接来源。
+- `worker_processes` 一般设为 CPU 核心数或 `auto`：多了只是增加调度开销，少了用不满多核。
+
 - **master** 以 root 启动，负责读配置、启动/管理 worker、监听信号（`reload`/`reopen`/`quit`）。它不处理业务请求。
 - **worker** 由 master fork 出来，运行在低权限用户下（`user` 指令指定），**单线程**，各自独立跑事件循环，彼此不共享内存（除了共享内存区，如缓存、限流计数、session cache）。
 - 一个 worker 崩溃不会拖垮整个服务：master 会重新 fork 一个新的 worker。
 - 这种模型天然利用多核（`worker_processes` 一般设为 CPU 核心数或 `auto`），又没有线程锁竞争。
+
+两种并发模型的直观对比：
+
+```text
+Apache（进程/线程 per connection）
+
+  连接 C1 ──> 进程/线程 T1 ──> 阻塞在 read()  ← 空闲时也占一份栈与 PCB
+  连接 C2 ──> 进程/线程 T2 ──> 阻塞在 read()
+  连接 C3 ──> 进程/线程 T3 ──> 阻塞在 read()
+  ...
+  连接 Cn ──> 进程/线程 Tn ──> 阻塞在 read()
+
+  内存 ≈ 连接数 ×（进程/线程固定开销）      → 近似线性增长
+  调度开销 ≈ 连接数 × 上下文切换
+
+Nginx（单线程事件循环 + epoll）
+
+  连接 C1 ─┐
+  连接 C2 ─┼─> 注册进 epoll ─> 事件循环 ─> 只处理「已就绪」的事件
+  连接 C3 ─┤        ↑                │
+  ...      │        └── 内核返回就绪列表 ┘
+  连接 Cn ─┘
+
+  内存 ≈ 连接数 ×（一个结构体 + 读写缓冲区）  → 增长平缓
+  调度开销 ≈ 就绪事件数（而非连接总数）
+
+关键差异：10000 个空闲 keep-alive 连接
+  Apache 侧：10000 个进程/线程在阻塞等待
+  Nginx  侧：10000 个结构体躺在 epoll 里，无任何进程在等待它们
+```
+
+图解说明：
+
+- 差异的根源是「**谁来等**」：Apache 让一个进程/线程去等每个连接，Nginx 让内核替你等，应用只在有事可做时才被唤醒。
+- 空连接（长轮询、IM、慢速网络、爬虫）是拉开差距最明显的场景——它们不传数据却要持续占资源。
+- Nginx 侧的成本与「就绪事件数」相关而不是「连接总数」，所以连接数从一千涨到十万，事件循环的实际负载并不线性增长。
+- 这也解释了为什么原文强调「10,000 个非活动 keep-alive 连接仅需约 2.5M 内存」。
 
 ### 1.3 为什么 epoll / kqueue 这么省资源
 
@@ -89,6 +155,30 @@ Nginx 走的是另一条路：**事件驱动 + 异步非阻塞 I/O + 少量单�
 - 静态资源为主、并发高、需要反向代理/负载均衡/SSL 终结 → Nginx；
 - 依赖某个只有 Apache 模块能提供的功能（如特定的老 mod_*）→ Apache；
 - 现实中最常见的组合是 **Nginx 在前、Apache 或应用服务器在后**。
+
+```mermaid
+flowchart TD
+    A[要选一个 Web 服务器] --> B{主要跑静态资源<br/>且并发高?}
+    B -->|是| C[Nginx<br/>sendfile + 事件驱动]
+    B -->|否| D{需要反向代理<br/>负载均衡 / SSL 终结?}
+    D -->|是| C
+    D -->|否| E{依赖只有 Apache 模块<br/>能提供的功能?}
+    E -->|是| F[Apache<br/>或 Nginx 在前 + Apache 在后]
+    E -->|否| G{需要目录级 .htaccess<br/>由非管理员自助配置?}
+    G -->|是| F
+    G -->|否| H{应用代码在哪跑?}
+    H -->|PHP mod_php 进程内| F
+    H -->|PHP-FPM / uWSGI / Tomcat| C
+    C --> I[典型架构: Nginx 接入层<br/>+ 静态资源 + 后端应用]
+    I --> J[注意: Nginx 不执行应用代码<br/>边界要划清]
+```
+
+图解说明：
+
+- 判断顺序是「静态与并发 → 反向代理需求 → 独有模块依赖 → 配置自助需求 → 应用运行时」，按这个顺序问下来基本不会选错。
+- 「Nginx 不执行应用代码」是选型时最容易忽略的边界：PHP/Java/Python 的业务逻辑必须交给后端。
+- `.htaccess` 目录级覆盖是 Apache 的独有优势，迁移到 Nginx 意味着 URL 重写规则要重新设计。
+- 现实中最常见的不是二选一，而是 **Nginx 在前做接入层 + 后端应用服务器**，两者能力互补。
 
 ---
 
@@ -141,6 +231,43 @@ http {
 Nginx 通过被动健康检查工作：某个后端在 `fail_timeout` 时间内累计失败达到 `max_fails` 次，就会被临时标记为不可用并暂停使用，之后再试探性地恢复。主动健康检查在开源版中需要第三方模块或在新版本中按 `health_check` 指令配置，**以具体版本为准**。
 
 配合 `proxy_next_upstream` 可以指定「遇到哪些错误时换一个后端重试」，例如 `error timeout http_502 http_503 http_504`。
+
+一个请求在 Nginx 里的完整生命周期：
+
+```mermaid
+sequenceDiagram
+    participant C as 客户端
+    participant W as worker（事件循环）
+    participant K as 内核 epoll
+    participant F as 磁盘 / 静态文件
+    participant B as 后端（PHP-FPM / Tomcat）
+    C->>K: TCP 连接 + HTTP 请求
+    K-->>W: 通知「该连接可读」
+    W->>W: 解析请求行与请求头
+    W->>W: 匹配 server_name → 选 server 块
+    W->>W: 匹配 location（优先级见配置文件详解）
+    alt 静态资源
+        W->>F: 打开文件（open_file_cache 命中则省掉）
+        W->>F: sendfile 零拷贝
+        F-->>C: 内核直接把文件数据送到网卡
+        Note over W,C: 不经过用户态拷贝，CPU 开销极低
+    else 动态请求
+        W->>B: proxy_pass / fastcgi_pass 转发
+        Note over W,B: 转发期间 worker 不阻塞<br/>该连接只是「等待可读事件」
+        B-->>K: 响应数据到达
+        K-->>W: 通知「该连接可读」
+        W-->>C: 缓冲后转发给客户端
+    end
+    W->>W: 记录 access_log
+    Note over C,W: keep-alive 连接保持，等待下一次事件
+```
+
+图解说明：
+
+- 整个过程 worker **从不阻塞在任何一个连接上**：等后端、等磁盘、等网络都只是「等 epoll 通知」，期间可以处理其他连接。
+- 静态资源走 `sendfile`，数据从磁盘直接到网卡缓冲区，省掉「内核 → 用户态 → 内核」两次拷贝，这是静态吞吐高的直接原因。
+- 动态请求转发后 worker 就放手了，后端回数据时内核会再次通知，所以一个慢后端不会拖住其他请求。
+- `location` 匹配决定了走哪条分支（静态直返还是转发后端），这也是「动静分离」能成立的机制基础。
 
 ### 2.4 动静分离
 
@@ -269,6 +396,30 @@ master 进程收到 `SIGHUP` 后先校验新配置；通过则启动一批新 wo
 - reload 不会重新读取某些启动时一次性确定的东西，例如 `pid` 文件路径、`user`、监听端口的绑定——改这些需要完整重启；
 - 长连接（如 WebSocket、`proxy` 长时间流）上的请求会一直占着旧 worker，直到它结束。
 
+```mermaid
+stateDiagram-v2
+    [*] --> 运行中: nginx 启动<br/>master + N 个 worker
+    运行中 --> 校验新配置: SIGHUP（nginx -s reload）
+    校验新配置 --> 运行中: 配置非法<br/>保持旧 worker，reload 失败
+    校验新配置 --> 新旧并存: 配置通过
+    新旧并存 --> 运行中: 旧 worker 处理完请求后退出
+    运行中 --> 新旧master并存: USR2（在线升级二进制）
+    新旧master并存 --> 旧master排空: WINCH（旧 master 关掉 worker）
+    旧master排空 --> 运行中: QUIT（旧 master 退出，升级完成）
+    旧master排空 --> 回滚: 新版本有问题
+    回滚 --> 运行中: 保留旧 master，丢弃新 master
+    运行中 --> 排空中: SIGQUIT（nginx -s quit）
+    排空中 --> [*]: 处理完存量请求后退出
+    运行中 --> [*]: SIGTERM（nginx -s stop，立即）
+```
+
+图解说明：
+
+- `reload` 与「在线升级」的共同点是**新旧并存过渡**，所以两者都能做到不掐断已有连接。
+- `reload` 失败时旧 worker 原封不动继续服务，这是它安全的原因；但它不会重新读取 `pid`/`user`/监听端口这类启动期一次性确定的东西。
+- 在线升级比 reload 多一步：先让旧 master 优雅关掉 worker（WINCH），确认无误再让旧 master 退出（QUIT），中间发现问题还能回滚。
+- `quit` 与 `stop` 的差别就是「排空」这一步，停机应优先用 `quit`。
+
 **在线升级二进制**：
 Nginx 支持在不停止服务的情况下替换可执行文件并升级版本，原理是：master 进程在收到 `USR2` 信号后以新二进制启动一个新 master，新旧 master 并存；随后向旧 master 发 `WINCH` 让它优雅地关掉 worker；确认无误后向旧 master 发 `QUIT` 让其退出。操作上要特别小心、提前备份、并在测试环境演练。**具体信号序列与步骤以官方文档和具体版本为准**。原文所说的「在间断服务的情况下进行软件版本的升级」指的就是这项能力。
 
@@ -306,6 +457,46 @@ Nginx 支持在不停止服务的情况下替换可执行文件并升级版本�
 ---
 
 ## 六、小结
+
+Nginx 的能力与边界：
+
+```mermaid
+mindmap
+  root((Nginx))
+    强项
+      master/worker 架构
+      单线程事件循环 无锁
+      epoll/kqueue 就绪通知
+      sendfile 零拷贝
+      低内存 空连接成本极低
+      reload 与在线升级
+    典型角色
+      Web 服务器 静态资源
+      反向代理 proxy_pass
+      负载均衡 upstream
+      SSL 终结
+      动静分离
+      邮件代理 IMAP/POP3/SMTP
+    明确的边界
+      不执行应用代码
+      模块生态不如 Apache
+      第三方模块需自行编译
+      指令随版本演进
+      调优参数不能照抄
+    常见误区
+      5 万并发是量级不是承诺
+      高并发不等于高吞吐
+      proxy_pass 斜杠陷阱
+      后端拿不到真实 IP
+      location 正则顺序决定结果
+```
+
+图解说明：
+
+- 强项全部来自同一个架构选择（事件驱动 + 单线程 worker），不是零散的功能堆砌。
+- 「典型角色」都是接入层职责：接请求、分发、终结 TLS、返回静态内容，业务逻辑一律交给后端。
+- 边界同样要记住：不执行应用代码、模块生态不如 Apache、第三方模块需自行编译、指令随版本变化。
+- 常见误区里的每一条都对应一次线上事故，尤其是 `proxy_pass` 末尾斜杠和 location 正则顺序。
 
 - 选 Nginx 的核心理由是**架构**：master/worker + 单线程事件循环 + epoll/kqueue 就绪通知，让它在海量连接下依然保持低内存、低上下文切换开销。
 - 作为 **Web 服务器**，它靠 `sendfile` 零拷贝与异步 I/O 提供优秀的静态资源吞吐，资源占用远低于传统进程/线程模型的服务器；「5 万并发」是典型量级而非承诺，实测为准。

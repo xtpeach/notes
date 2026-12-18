@@ -7,11 +7,57 @@ source: OneNote 本地全文索引导出
 
 # Oracle<centos7.0_X86_64安装Oracle>
 
+> **一句话**：CentOS 7 上装 Oracle 11g R2，链路与 CentOS 6 相同（组 → 依赖 → 内核参数 → 目录环境变量 → 图形向导 → root 脚本），真正多出来的只有三件事：**systemd/firewalld 的新命令、11g 在 CentOS 7 上的兼容性、以及会以 netca 崩溃形式冒出来的主机名解析**。
+
 ## 一、背景与适用范围
 
 本篇记录在 **CentOS 7.0 x86_64** 上安装 **Oracle 11g R2（11.2.0.x）** 的完整过程。与 CentOS 6 那条路线相比，最大的不同在于操作系统层面：CentOS 7 用 **systemd + firewalld** 取代了 init + iptables，软件源与包名也有变化，并且 Oracle 11g R2 官方并未认证 RHEL/CentOS 7（11.2.0.1 在 CentOS 7 上问题较多，通常需要 11.2.0.4 并按文档补依赖包）。因此本篇会把「CentOS 7 特有」的地方单独标出来，**具体版本差异以对应版本的官方安装文档为准**。
 
 整条路线按阶段推进：**系统准备 → 网络与安全 → 远程图形 → 安装 → 安装后运维**。
+
+### 1.1 五个阶段与它们的失败表现
+
+```mermaid
+flowchart LR
+    subgraph S1["阶段一 系统准备"]
+        A1[建组与 oracle 用户]
+        A2[limits.conf + pam]
+        A3[sysctl.conf + sysctl -p]
+        A4[建目录 + chown]
+        A5[.bash_profile 环境变量]
+    end
+    subgraph S2["阶段二 网络与安全"]
+        B1[firewalld 停用或放行]
+        B2[SELinux disabled]
+    end
+    subgraph S3["阶段三 图形环境"]
+        C1[GNOME + epel + xrdp]
+        C2[Windows 远程桌面 3389]
+    end
+    subgraph S4["阶段四 正式安装"]
+        D1[解压两个 zip]
+        D2[runInstaller 补依赖包]
+        D3[netca 配监听]
+        D4[dbca 建实例]
+    end
+    subgraph S5["阶段五 安装后运维"]
+        E1[lsnrctl 启停监听]
+        E2[sqlplus 验证]
+        E3[放通 1521]
+        E4[建表空间与用户]
+    end
+    S1 --> S2 --> S3 --> S4 --> S5
+    A5 -.->|路径与向导不一致 → ORA-12547| D2
+    B2 -.->|未重启 → 启动随机失败| E2
+    D3 -.->|主机名解析不到 → SIGSEGV| D4
+    D3 -.->|监听未启动 → dbca 报错| D4
+```
+
+图解说明：
+
+- 每个阶段末尾都有「留给下一阶段的隐患」：虚线标出的是前面步骤没做对、在后面某一步才爆出来的典型故障。
+- 阶段三的图形环境只是手段——OUI 是 Java 图形程序，没有 X 环境就走不下去，xrdp/VNC/Xmanager 任选其一即可。
+- 阶段五不是收尾而是验收：监听、1521 端口、表空间与用户三样都通了，这套环境才算真正可用。
 
 ## 二、核心概念回顾
 
@@ -42,6 +88,37 @@ OSOPER 组的成员可通过操作系统身份验证使用 SQL 以 SYSOPER 身�
 ```
 
 `ORACLE_BASE` 是所有 Oracle 产品的根，`ORACLE_HOME` 是一套具体软件产品的安装目录（可以并存多套），`ORACLE_SID` 则是实例名。环境变量与安装向导里填的目录必须**逐字一致**，否则装完会出现“能连上但工具找不到库”的问题。
+
+#### 三个环境变量的一对多关系
+
+```text
+一台主机
+└── ORACLE_BASE = /home/oracle/app          （唯一，Oracle 产品的根）
+     │
+     ├── ORACLE_HOME #1  .../product/11.2.0/dbhome_1
+     │        └── bin/  sqlplus lsnrctl dbca netca
+     │        └── network/admin/  listener.ora tnsnames.ora
+     │        └── dbs/  spfileorcl.ora  orapworcl
+     │             └── 实例 SID = orcl
+     │
+     ├── ORACLE_HOME #2  .../product/12.2.0/dbhome_1   （可并存，互不干扰）
+     │             └── 实例 SID = orcl2
+     │
+     └── oradata/   数据文件（*.dbf）、控制文件、日志
+          └── orcl/
+
+三者的约束：
+  · 一个 BASE 可挂多个 HOME        → 升级/打补丁时并存新旧版本
+  · 一个 HOME 可跑多个 SID         → 单机多实例（注意内存预算）
+  · SID 是 OS 层标识，大小写敏感    → echo $ORACLE_SID 决定你连哪个实例
+  · PATH 里是 HOME/bin，不是 BASE   → 敲 sqlplus 走的是哪套客户端由它决定
+```
+
+图解说明：
+
+- 最常见的错配是「环境变量写的是一套路径，OUI 向导里装到了另一套」，结果 `sqlplus` 能敲但找不到库，或者 `lsnrctl` 连不上监听。
+- `ORACLE_SID` 决定当前 shell 操作哪个实例；一台机器多实例时，忘了切换 SID 会把 `startup` 发给错误的实例。
+- 数据文件放在 `ORACLE_BASE/oradata` 而不是 `ORACLE_HOME` 下，是为了升级软件时数据与程序分离——重装 HOME 不会动数据。
 
 ## 三、阶段一：安装前的系统准备
 
@@ -260,6 +337,33 @@ SELINUXTYPE=targeted
 
 实质原因：SELinux 强制模式会拦截 Oracle 进程对共享内存段、某些目录与文件的访问，表现为启动阶段随机失败。改配置文件需要重启才彻底生效；不想重启可临时执行 `setenforce 0`（切到 permissive）。可以用 `getenforce` 确认当前状态。
 
+### 4.3 「关掉」与「放行」两条路的代价
+
+```text
+                CentOS 6（init + iptables）        CentOS 7（systemd + firewalld）
+                ──────────────────────────       ──────────────────────────────
+查看状态        service iptables status           systemctl status firewalld
+临时关闭        service iptables stop             systemctl stop firewalld
+禁止自启        chkconfig iptables off            systemctl disable firewalld
+放行 1521       vi /etc/sysconfig/iptables        firewall-cmd --permanent
+                加 -A INPUT ... --dport 1521      --add-port=1521/tcp
+                service iptables save             firewall-cmd --reload
+                service iptables restart          firewall-cmd --list-ports
+改主机名        hostname 名字 +                   hostnamectl set-hostname 名字
+                /etc/sysconfig/network            （仍需确认 /etc/hosts）
+
+SELinux（两个版本相同）
+   enforcing  ──► 拦截 Oracle 访问 shm/目录 ──► 启动期随机失败
+   permissive ──► 只告警不拦截      （临时：setenforce 0）
+   disabled   ──► 完全关闭          （改 /etc/selinux/config，需重启）
+```
+
+图解说明：
+
+- 安装期「全关」省事，生产环境必须换成「按端口放行」：两套系统的命令完全不同，抄错版本是最常见的二次故障源。
+- CentOS 7 上 `service iptables` 往往不可用（需要额外装 `iptables-services`），别因为命令报错就以为防火墙没在运行。
+- SELinux 的三种状态要分清「当前状态」与「重启后状态」：`setenforce 0` 只改前者，配置文件才管后者，两者不一致时重启后问题会「莫名其妙复现」。
+
 ## 五、阶段三：准备图形环境（Windows 远程连接）
 
 **1）** 当上述系统要求操作全部完成后，注销系统，在图形界面以 Oracle 用户登陆。
@@ -366,6 +470,34 @@ Password:
 
 > `.i686` 是 32 位兼容库。CentOS 7 默认支持 multilib，一般可以 `yum install glibc.i686` 之类直接装上。`ksh` 是 Oracle 11g 的安装与某些脚本依赖的 shell，CentOS 7 上通常装 `ksh` 包即可。装完可以在 OUI 里点 “Recheck” 重新检查。
 
+#### 依赖包检查不通过怎么判
+
+```mermaid
+flowchart TD
+    A[OUI 报缺失依赖包] --> B[逐个 yum install 对应包名]
+    B --> C{装得上?}
+    C -->|装上了但 OUI 仍报错| D[对比已装版本与要求版本]
+    D --> E{已装版本更高?}
+    E -->|是| F[OUI 按字符串比较误报<br/>确认后 Ignore All]
+    E -->|否| G[yum update 到要求的版本以上]
+    C -->|.i686 装不上| H{系统支持 multilib?}
+    H -->|支持| I[yum install 包名.i686]
+    H -->|不支持| J[确认该 32 位库是否真的必需<br/>必要时忽略]
+    C -->|源里找不到包| K[检查 yum 源 / epel<br/>或手动 rpm -ivh]
+    F --> L[继续安装]
+    G --> L
+    I --> L
+    J --> L
+    K --> L
+    L --> M[点 Recheck 复核]
+```
+
+图解说明：
+
+- 「装的版本更高反而报不满足」是 OUI 依赖检查的经典误报：它做的是字符串比较而非语义比较，确认包确实存在且更新后可以安全忽略。
+- `.i686` 包是 32 位兼容库，64 位系统靠 multilib 支持；装不上时先判断这个库在当前场景是否真的必需，再决定是否忽略。
+- 装完点 `Recheck` 复核，比直接跳过更稳妥——万一是真缺库，后面 `dbca` 阶段才报错代价更大。
+
 **3）** 安装过程是一个漫长的过程，中间有几次卡住，没有出现任何画面，屏幕中间有条小线，尝试多次，发现光标在该线上，右键点击 Closed，不知道关闭了啥，又能继续安装了。先装吧，到时有问题看日志。
 
 > 事后判断更像是弹出了被遮挡的小对话框。遇到“假死”建议先看 `$ORACLE_BASE/cfgtoollogs/oui/` 下的 `installActions*.log`，确认是真卡住还是只是等待输入。
@@ -423,6 +555,35 @@ HOSTNAME=odb-sonny
 最后注销当前 oracle 用户，重新登陆即可！！这次发现打开配置界面正常。
 
 > 崩溃栈顶是 `snlinGetAddrInfo`（Oracle 的地址解析函数），说明问题在主机名解析而非 JVM 本身。CentOS 7 上其实改主机名的正规命令是 `hostnamectl set-hostname odb-sonny`，改完同样要确认 `/etc/hosts` 里有一行对应记录。**这是本篇最值得记住的一条经验：装 Oracle 之前先把主机名和 hosts 定好。**
+
+#### 主机名解析链路与修复顺序
+
+```text
+netca 启动
+   │
+   ├─► 读 $ORACLE_HOME/network/admin 下的配置
+   │
+   └─► getaddrinfo(本机主机名)
+          │
+          ├─► 1) /etc/nsswitch.conf 决定先查 hosts 还是 DNS
+          ├─► 2) /etc/hosts 查 IP 主机名 映射
+          └─► 3) 查不到 → 返回失败 → snlinGetAddrInfo 崩溃（SIGSEGV）
+                                  → 或 lsnrctl 报 TNS-12545 / 12560
+
+修复顺序（从快到慢）：
+  ① hostname                    看当前叫什么
+  ② ping 主机名                  能否解析、解析到哪个 IP
+  ③ vi /etc/hosts               补「真实网卡 IP  主机名」
+  ④ hostnamectl set-hostname    （CentOS 7 正规改法）
+  ⑤ 注销并重新登录               让环境变量与主机名在会话里生效
+  ⑥ 再跑 netca
+```
+
+图解说明：
+
+- 崩溃发生在 `getaddrinfo` 这一步，也就是「主机名 → IP」的解析，与 Java、JVM 版本、依赖包都无关。
+- 修复的关键是 `/etc/hosts` 里必须有一行**真实网卡 IP + 主机名**；只写 `127.0.0.1 主机名` 在某些场景下仍会让监听绑定到错误地址。
+- 第 ⑤ 步不能省：主机名与环境变量都在登录时确定，在当前 shell 里改完直接重跑 `netca` 依旧会崩。
 
 **5）创建 Oracle 数据实例 Orcl**
 
@@ -540,6 +701,33 @@ grant select any sequence,create materialized view to scs;
 -- 经过以上操作，我们就可以使用 scs/scs 登录指定的实例，创建我们自己的表了。
 
 执行结果说明：三条 DDL（建表空间、建用户）在 SQL*Plus 中成功时会提示 `Tablespace created.`、`User created.`；每条 grant 成功会提示 `Grant succeeded.`。之后可以用 `conn scs/scs` 切换身份并 `create table` 验证。若报 `ORA-01031: insufficient privileges`，通常是连错了身份（必须用 sysdba 建用户）。
+
+#### 表空间 → 用户 → 授权的依赖与验证
+
+```mermaid
+flowchart TD
+    A[sqlplus / as sysdba<br/>必须是 SYSDBA 身份] --> B["select name from v$datafile<br/>看数据文件放在哪"]
+    B --> C["CREATE TABLESPACE NOTIFYDB<br/>DATAFILE '.../scsdb.dbf' SIZE 200M<br/>AUTOEXTEND ON ..."]
+    C --> D{目录存在且 oracle 可写?}
+    D -->|否| D1[ORA-01119<br/>chown / mkdir 修目录]
+    D -->|是| E["CREATE USER scs<br/>IDENTIFIED BY scs<br/>DEFAULT TABLESPACE NOTIFYDB"]
+    E --> F{表空间名写对?}
+    F -->|否| F1[ORA-00959<br/>表空间不存在]
+    F -->|是| G["grant connect, resource to scs"]
+    G --> H["grant unlimited tablespace to scs"]
+    H --> I["grant create database link<br/>select any sequence<br/>create materialized view"]
+    I --> J[conn scs/scs 切换身份]
+    J --> K{create table 成功?}
+    K -->|ORA-01950| K1[无配额<br/>grant unlimited tablespace]
+    K -->|ORA-01031| K2[身份/权限问题<br/>确认是 sysdba 建的]
+    K -->|成功| L[业务账号可用]
+```
+
+图解说明：
+
+- 顺序是硬性的：表空间要指定给用户做默认表空间，用户要授权后才能建对象，任何一步前置缺失都会在后一步报错。
+- 三条 DDL 的成功提示分别是 `Tablespace created.` / `User created.` / `Grant succeeded.`，`ORA-01031` 基本都是身份问题（必须 SYSDBA 建用户）。
+- `grant unlimited tablespace` 给了该用户写任何表空间的权限，属于宽授权；生产环境应改为 `alter user scs quota unlimited on NOTIFYDB`，把写权限收在指定表空间内。
 
 ## 八、CentOS 6 与 CentOS 7 常用命令对照
 

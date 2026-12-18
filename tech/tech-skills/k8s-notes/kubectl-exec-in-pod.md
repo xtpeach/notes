@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # kubectl 执行pod内命令
 
+> **一句话**：`kubectl exec` 是在**正在运行的容器**里拉起一个新进程的标准手段，语法 `kubectl exec [选项] POD -- COMMAND`，`--` 不可省略；容器已退出时它无能为力，要改用 `logs` / `describe`。
+
 ## 一、背景与是什么
 
 在日常运维、联调和故障排查中，我们经常需要进入正在运行的容器里查看进程、读取文件、连数据库、跑一次性的脚本。Kubernetes 本身不提供"登录机器"式的入口，容器又是无状态的、随时可能被重建，因此最标准的做法就是通过 `kubectl exec`（exec 是 execute 的缩写）让 API Server 转发请求，在目标 Pod 的容器内**启动一个新进程**。
@@ -20,6 +22,36 @@ kubectl → kube-apiserver → kubelet（目标节点）→ 容器运行时（co
 kubectl 把命令通过 kube-apiserver 转发给目标节点上的 kubelet，kubelet 再调用容器运行时的 exec 接口，在**已经存在、正在运行的容器**里拉起一个进程，并把标准输入（stdin）、标准输出（stdout）、标准错误（stderr）流回传给 kubectl，最终显示在你的终端上。
 
 这条链路决定了它有一个硬性前提：**容器必须处于运行状态（Running）**。如果容器已经退出（Completed / Error / CrashLoopBackOff），`exec` 会直接失败，这时只能靠 `kubectl logs`、`kubectl describe`、事件（Events）以及 `--previous` 参数去还原现场。
+
+```mermaid
+sequenceDiagram
+    participant U as 你的终端
+    participant K as kubectl
+    participant A as kube-apiserver
+    participant KL as kubelet(目标节点)
+    participant RT as 容器运行时
+    participant C as 容器内新进程
+    U->>K: kubectl exec -it pod -- bash
+    K->>A: HTTPS 请求（携带证书/Token）
+    A->>A: 认证 → 授权（pods/exec 的 create 权限）
+    A->>A: 准入控制 + 审计记录（谁/何时/哪个 Pod/什么命令）
+    A->>KL: 升级为 SPDY/WebSocket 长连接，转发到目标节点
+    KL->>RT: CRI ExecStream 请求（指定 container）
+    RT->>C: 在已有容器的 namespace 里拉起新进程
+    C-->>RT: stdin / stdout / stderr 三条流
+    RT-->>KL: 回传
+    KL-->>A: 回传
+    A-->>K: 回传
+    K-->>U: 显示在终端
+    Note over C: 新进程 ≠ PID 1，退出它不影响容器
+```
+
+图解说明：
+
+- 这条链路是**端到端的长连接**：stdin/stdout/stderr 全程透传，所以网络抖动会直接导致连接断开、命令可能只执行了一半。
+- apiserver 在中间做的是**鉴权 + 转发**，它不执行命令；真正的执行者是目标节点的 kubelet 与容器运行时。
+- 因为走完整鉴权链路，`exec` 是**敏感操作**，通常会被审计日志记录（谁、在什么时间、对哪个 Pod、执行了什么），生产环境应严格控制 `pods/exec` 权限。
+- 最后一行最关键：exec 拉起的是**新进程**，不是 PID 1，所以 `exit` 退出 shell 不会导致容器重启。
 
 本文原始笔记里记录的最小可用写法是：
 
@@ -63,6 +95,45 @@ kubectl exec [选项] POD -- COMMAND [ARG...]
 
 需要特别注意的是，在**没有 TTY 的环境**（例如 CI/CD 的 job、非交互式脚本管道）里使用 `-t`，kubectl 会报类似 `Unable to use a TTY - container "xxx" does not allocated a TTY` 的错误。此时应去掉 `-t`，只用 `-i`；或者干脆不进入交互模式，直接非交互执行命令。
 
+```text
+-i / -t / -it 三种写法的效果
+
+  无选项      kubectl exec pod -- ls
+              ✓ 能执行命令，输出回传
+              ✗ 没有 stdin（交互式程序读不到输入）
+              ✗ 没有终端（无提示符、无颜色、无方向键）
+              → 适合：跑一次性命令（cat / ls / env / psql -f file）
+
+  只加 -i     kubectl exec -i pod -- psql < init.sql
+              ✓ stdin 可用，能用管道喂数据
+              ✗ 没有终端 → psql 这类客户端可能报错或退化为非交互
+              → 适合：管道输入、CI 环境
+
+  只加 -t     kubectl exec -t pod -- bash
+              ✓ 分配了伪终端
+              ✗ 没有 stdin → 输入送不进去，shell 立刻退出或卡住
+              → 基本没有正确用法
+
+  -it 一起    kubectl exec -it pod -- bash
+              ✓ 完整交互式终端（提示符、方向键、颜色）
+              ✗ 在无 TTY 的环境（CI/管道）会报
+                "Unable to use a TTY"  →  去掉 -t
+              → 适合：人工进容器排查
+
+  ┌─ 选择依据 ─────────────────────────────────────────┐
+  │ 你是人，在终端里敲？        →  -it                 │
+  │ 你在脚本/CI 里跑一次性命令？ →  什么都不加，或只 -i  │
+  │ 需要把本地文件喂进去？      →  -i 配合 < 重定向     │
+  └────────────────────────────────────────────────────┘
+```
+
+图解说明：
+
+- `-i` 管**输入通道**，`-t` 管**终端能力**，两者解决的是完全不同的问题，混用或只用其一会得到「看起来能跑但行为异常」的结果。
+- 判据只有一条：**你当前的环境有没有 TTY**。人工在终端里敲就有，CI job、管道、nohup 后台运行就没有。
+- 「psql 不加 `-t` 会报错」的根因是很多客户端库检测到非终端就切换到非交互模式（拒绝执行脚本、不提示输入密码）。
+- 在脚本里写 `-it` 是最常见的坑：`sh -c` 的输出被重定向时 kubectl 会直接报错，改成 `-i` 或去掉即可。
+
 ### 2.3 多容器 Pod 的容器选择
 
 一个 Pod 可以放多个容器（例如业务容器 + sidecar 日志采集容器 + 服务网格注入的代理容器），它们共享同一个网络命名空间（同一个 IP、同一组端口）以及挂载的 Volume。
@@ -76,6 +147,40 @@ kubectl get pod podName -o jsonpath='{.spec.containers[*].name}'
 # 进入指定容器
 kubectl exec -it podName -c container-name -- bash
 ```
+
+```text
+一个 Pod 里多个容器长什么样（共享网络与 Volume）
+
+  Pod: order-7c9d5f8b6-abcde          IP 10.244.2.7（共享网络命名空间）
+  ┌────────────────────────────────────────────────────────────┐
+  │  容器 A: order（业务）                                      │
+  │    PID 1: /app/server        监听 0.0.0.0:8080             │
+  │    挂载: /data  ←─────────────────────┐                    │
+  │  ─────────────────────────────────────┼─────────────────── │
+  │  容器 B: filebeat（日志采集 sidecar）   │                    │
+  │    PID 1: /usr/bin/filebeat           │                    │
+  │    挂载: /data  ←─────────────────────┘  ← 同一个 Volume   │
+  │  ────────────────────────────────────────────────────────── │
+  │  容器 C: istio-proxy（服务网格注入）                         │
+  │    PID 1: /usr/local/bin/envoy     监听 15001/15006        │
+  └────────────────────────────────────────────────────────────┘
+        ↑ 三个容器各是独立的 namespace（PID/文件系统），但网络和卷是共享的
+
+  kubectl exec 的目标是「某一个容器」，不是整个 Pod：
+     不带 -c  →  只有 1 个容器时自动选中；多容器时报错
+                  error: a container name must be specified for pod ...
+     带 -c    →  kubectl exec -it pod -c order -- bash   ← 只进 A
+                  kubectl exec -it pod -c filebeat -- sh  ← 只进 B
+
+  典型场景：业务容器正常但日志没进 ES → 分别 exec 进两个容器看进程与配置
+```
+
+图解说明：
+
+- **网络与 Volume 共享、进程与文件系统隔离**——所以在容器 A 里 `curl localhost:8080` 能通，但 `ps` 看不到容器 B 的进程。
+- exec 的目标粒度是**容器**，`-c` 是多容器 Pod 的必填项，名字写错会报 `container not found`。
+- 排查 sidecar 问题时要「两边都进」：业务容器看输出，sidecar 看采集配置与自身日志。
+- 注意 `kubectl logs` 同样需要 `-c` 指定容器，否则只能看到默认容器的输出。
 
 ### 2.4 退出码与信号语义
 
@@ -263,6 +368,36 @@ kubectl port-forward pod-name 8090:8080
 11. **性能与安全**：不要在生产环境用 `exec` 跑大批量、长时间的计算任务（应使用 Job）；敏感操作应走变更与审计流程。
 12. **超时与断连**：exec 的连接依赖 apiserver 与 kubelet 的长连接，网络抖动时会断开，命令可能已被执行一半。对有副作用的命令要考虑幂等性。
 
+```mermaid
+flowchart TD
+    A[kubectl exec 报错/失败] --> B{看报错信息}
+    B -->|error: unable to upgrade connection<br/>container not found| C[多容器没指定 -c<br/>或容器名写错]
+    C --> C1["kubectl get pod X -o jsonpath=<br/>'{.spec.containers[*].name}'"]
+    B -->|OCI runtime exec failed<br/>executable file not found| D[镜像里没这个命令]
+    D --> D1{有 sh 吗?}
+    D1 -->|有| D2[换 sh / busybox 风格命令]
+    D1 -->|没有| D3["kubectl debug -it pod<br/>--image=busybox --target=容器名"]
+    B -->|command terminated<br/>with exit code 127 / 126| E[127 = 命令不存在<br/>126 = 没有执行权限]
+    E --> E1["kubectl exec pod -- ls /bin<br/>看容器里到底有什么"]
+    B -->|Unable to use a TTY| F[当前环境没有 TTY<br/>CI / 管道 / 后台运行]
+    F --> F1[去掉 -t，只用 -i 或不加]
+    B -->|Forbidden| G[RBAC 没给 pods/exec 的 create]
+    G --> G1["kubectl auth can-i create pods/exec<br/>-n namespace"]
+    B -->|Pod 不在 Running| H[容器已退出 exec 无能为力]
+    H --> H1["kubectl logs pod --previous<br/>kubectl describe pod 看 Events"]
+    B -->|unknown flag: -U| I[漏了 -- 分隔符]
+    I --> I1["kubectl exec pod -- psql -U postgres"]
+    B -->|kubectl cp 失败| J[容器里没有 tar<br/>或目标目录不存在]
+    J --> J1["kubectl exec -i pod -- sh -c<br/>'cat &gt; /path/file' &lt; 本地文件"]
+```
+
+图解说明：
+
+- **先看报错关键词再动手**：本文列的 12 个坑里，报错信息几乎都直接指明了原因，盲改参数只会浪费时间。
+- 最高频的三个是：漏 `--`（参数被 kubectl 误解析）、漏 `-c`（多容器）、镜像里没有 bash/sh。
+- 容器已退出（CrashLoopBackOff / Completed）时**任何 exec 参数都没用**，必须回到 `logs --previous` 和 `describe`。
+- 镜像里连 `sh` 都没有（distroless）时，`kubectl debug` 的临时容器是唯一出路。
+
 ## 五、与其他 kubectl 调试命令的对比
 
 排查容器问题时，`exec` 并不是唯一手段，理解各命令的边界能少走弯路：
@@ -279,6 +414,64 @@ kubectl port-forward pod-name 8090:8080
 
 关键区别在于：`exec` 拉起的是**新进程**，不影响 PID 1，所以退出 exec 不会导致容器重启；而 `attach` 连接到的是主进程本身，一旦在其中发送退出信号，可能直接把主进程杀掉，使容器重启。因此在生产环境里，优先使用 `exec` 而不是 `attach`。
 
+```mermaid
+flowchart TD
+    A[容器有问题, 用哪个命令?] --> B{容器还在 Running 吗?}
+    B -->|不在: Completed / Error / CrashLoopBackOff| C[exec 不可用]
+    C --> C1["kubectl logs pod --previous<br/>看崩溃前最后一屏输出"]
+    C --> C2["kubectl describe pod<br/>看 Events: OOMKilled / 探针失败 / 镜像错误"]
+    B -->|在| D{你想做什么?}
+    D -->|看进程 / 读文件 / 查环境变量| E["kubectl exec pod -- ps / cat / env"]
+    D -->|跑一次性脚本 / SQL 初始化| F["kubectl exec pod -- cmd args<br/>或 -i 配合管道喂入"]
+    D -->|人工进去翻| G["kubectl exec -it pod -- sh"]
+    D -->|把本机文件弄进容器| H["kubectl cp 本地 pod:路径<br/>（容器需有 tar）"]
+    D -->|把容器里文件拿出来| H
+    D -->|把端口拿到本地用浏览器访问| I["kubectl port-forward pod 8090:8080"]
+    D -->|镜像里没有任何 shell/工具| J["kubectl debug -it pod<br/>--image=busybox --target=容器"]
+    D -->|想看主进程实时输出| K["kubectl attach pod<br/>⚠ 慎用: Ctrl+C 可能杀掉主进程"]
+    A --> L[先看日志再进容器]
+    L --> L1["kubectl logs pod -f"]
+```
+
+图解说明：
+
+- 分叉的第一问是**容器是否还在运行**：不运行时 exec 一律失败，此时 `logs --previous` 和 `describe` 是唯一的现场还原手段。
+- `logs` / `describe` / `exec` 三者覆盖了 90% 的排查需求，且**先看日志再进容器**能省掉大量无意义的交互。
+- `kubectl debug` 是「镜像太干净」的兜底方案：挂一个临时容器进同一个 Pod，共享网络命名空间，能用 busybox 里的全套工具。
+- `attach` 排在最后且标了警告：它连的是 PID 1，误发信号会直接重启容器，生产环境应优先用 `exec`。
+
+```text
+exec 与 attach 的本质区别（都以 bash 为例）
+
+  exec —— 在容器里「新开一个进程」
+  ┌────────────────────────────────────────────┐
+  │ 容器                                          │
+  │   PID 1: /app/server   ← 主进程，不受任何影响   │
+  │   PID 47: bash         ← exec 新拉的（你在这里）│
+  │                                            │
+  │   你输入 exit / Ctrl+D                        │
+  │   → 只结束 PID 47                            │
+  │   → 容器继续运行 ✓                            │
+  └────────────────────────────────────────────┘
+
+  attach —— 直接「连到主进程」
+  ┌────────────────────────────────────────────┐
+  │ 容器                                          │
+  │   PID 1: /app/server   ← 你的终端接在这里      │
+  │                                            │
+  │   你输入 Ctrl+C                              │
+  │   → 信号发给 PID 1                            │
+  │   → 主进程被杀 → 容器重启 ✗                   │
+  └────────────────────────────────────────────┘
+```
+
+图解说明：
+
+- 一句话区分：**exec 是「新开一个」，attach 是「连上已有的」**，前者安全，后者危险。
+- 判据很简单：退出时如果容器没重启，说明用的是 exec；容器重启了，说明你 attach 到了主进程。
+- attach 的合理用途只有一个——观察主进程当前的实时输出，且必须确保不会误发退出信号。
+- 另有一点差别：exec 的环境变量、当前目录继承自容器默认配置，attach 则完全就是主进程的上下文。
+
 ## 六、镜像类型与可用 shell
 
 能否顺利 exec，很大程度上取决于镜像里装了什么：
@@ -288,6 +481,36 @@ kubectl port-forward pod-name 8090:8080
 - **distroless / scratch**：为了安全与体积，几乎没有任何 shell 和工具，`exec` 只能执行二进制文件本身（例如 `kubectl exec pod -- /app/server --version`），复杂排查只能靠 `kubectl debug` 临时容器。
 
 因此在设计镜像时，可以考虑保留一个最小化的调试入口（例如提供 `/bin/sh` 或专门的诊断二进制），或者在规范中明确"生产镜像不提供 shell，排查统一走临时容器"。
+
+```text
+镜像越精简，能用的排查手段越少
+
+  镜像体积 / 可用工具
+  ┌──────────────────────────────────────────────────────────────┐
+  │ 完整发行版（ubuntu / debian / centos）        约 100MB+         │
+  │   bash ✓  sh ✓  ps ✓  netstat ✓  curl ✓  tar ✓  vim ✓       │
+  │   → exec 无所不能，排查最舒服                              │
+  ├──────────────────────────────────────────────────────────────┤
+  │ alpine / busybox                              约 5~20MB        │
+  │   sh ✓  ps（简化版）✓  wget ✓  tar ✓  bash ✗ netstat 弱      │
+  │   → 用 sh 代替 bash；部分命令是 busybox 精简版，行为略有差异  │
+  ├──────────────────────────────────────────────────────────────┤
+  │ distroless / scratch                          约 2~10MB        │
+  │   sh ✗  ps ✗  ls ✗  tar ✗  只能执行二进制本身                │
+  │   → exec 只能跑应用自己的命令（如 --version / --help）        │
+  │   → 复杂排查只能靠 kubectl debug 临时容器                     │
+  │   → kubectl cp 也会失败（没有 tar）                          │
+  └──────────────────────────────────────────────────────────────┘
+         ▲                                                ▲
+      调试友好                                          安全 / 体积
+```
+
+图解说明：
+
+- 镜像精简与可调试性是**直接取舍**：省下的每一 MB 都换来了排查难度的上升。
+- alpine 的坑在于**命令是 busybox 精简版**，`ps` 没有 `-ef`、部分选项不支持，脚本从其他发行版搬过来会报错。
+- distroless 是安全最佳实践（没有 shell 就没有 RCE 落脚点），但必须配套 `kubectl debug` 流程，否则出事时无从下手。
+- 常见折中：基础镜像用 distroless，但业务二进制提供 `--version` / `--dump-config` 这类自诊断子命令，让 `exec` 仍有基本能力。
 
 ## 七、小结
 

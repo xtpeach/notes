@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # 设置命名空间
 
+> **一句话**：Namespace 是 K8s 的「逻辑隔板」——它解决重名、权限和配额三件事，但**不隔离网络、不隔离节点**，所以它不是安全边界。
+
 设置命名空间
 
 ## 1. 背景与是什么
@@ -24,6 +26,37 @@ Kubernetes 集群里可以跑成百上千个 Pod、上百个 Service。如果所
 - **它不隔离网络**。默认情况下不同 Namespace 的 Pod 可以互相访问（取决于网络插件与 NetworkPolicy 配置），要实现网络隔离需显式配置 NetworkPolicy。
 - **它不隔离节点**。Pod 仍可能被调度到同一台节点上，资源争抢靠 requests/limits 与配额控制。
 - **部分资源是集群级的**，不属于任何 Namespace，例如 Node、PersistentVolume（PV）、StorageClass、ClusterRole、Namespace 本身。用 `kubectl get ns` 只能看到 Namespace 列表，看不到这些全局对象。
+
+```text
+                     ┌─────────── 一个物理集群 ───────────┐
+                     │                                   │
+  ┌──────────────────┼──────────────────┐                │
+  │  Namespace: pro  │  Namespace: test │                │
+  │  ┌────────────┐  │  ┌────────────┐  │                │
+  │  │ Deployment │  │  │ Deployment │  │  ← 名字都叫 nginx，互不冲突
+  │  │  nginx     │  │  │  nginx     │  │                │
+  │  └─────┬──────┘  │  └─────┬──────┘  │                │
+  │  ┌─────▼──────┐  │  ┌─────▼──────┐  │                │
+  │  │ Pod Pod Pod│  │  │ Pod Pod Pod│  │                │
+  │  └────────────┘  │  └────────────┘  │                │
+  │  RBAC ✓ 配额 ✓   │  RBAC ✓ 配额 ✓   │  ← 逻辑隔离
+  └──────────────────┴──────────────────┘                │
+        │                 │                              │
+        └────────┬────────┘                              │
+                 ▼  默认网络互通（要 NetworkPolicy 才拦）  │
+        ┌─────────────────────────────────┐              │
+        │  Node / PV / StorageClass /     │  ← 集群级资源，
+        │  ClusterRole（不属于任何 ns）      │    全集群共享
+        └─────────────────────────────────┘              │
+                     └───────────────────────────────────┘
+```
+
+图解说明：
+
+- 上半部分两个框是「逻辑隔板」：名字、RBAC、配额各自独立，所以两个团队都能建 `nginx`。
+- 中间那条虚线是**关键**：隔板下面漏了——`pro` 的 Pod 只要知道 IP 或完整域名就能访问 `test` 的 Pod，除非你显式写 NetworkPolicy。
+- 最底下那一排是集群级资源，**不属于任何 Namespace**，所以 `kubectl get ns` 里看不到它们，配额也管不到它们。
+- 结论：Namespace 解决的是「管理面」的隔离（命名、权限、配额），不是「数据面」的隔离（网络、节点）。
 
 ## 2. 核心概念与原理
 
@@ -48,11 +81,53 @@ Kubernetes 集群里可以跑成百上千个 Pod、上百个 Service。如果所
 - **集群级资源**（Node、PV、StorageClass、ClusterRole 等）：名称在**整个集群**唯一；
 - **跨 Namespace 引用**：Service 可以通过 DNS 短名 `svc-name` 访问同 Namespace 的服务，跨 Namespace 则用完整域名 `<svc-name>.<namespace>.svc.<cluster-domain>`。
 
+```mermaid
+flowchart TD
+    A[K8s 里的资源对象] --> B{属于哪个范围?}
+    B -->|Namespace 级| C["Pod / Deployment / StatefulSet / DaemonSet<br/>Job / Service / Ingress / Endpoints<br/>ConfigMap / Secret / PVC<br/>ServiceAccount / Role / RoleBinding<br/>ResourceQuota / LimitRange / NetworkPolicy"]
+    B -->|集群级| D["Node / PersistentVolume / StorageClass<br/>ClusterRole / ClusterRoleBinding<br/>Namespace 本身 / CRD / PriorityClass"]
+    C --> C1[名字在同一个 Namespace 内唯一]
+    C --> C2[同名可以出现在不同 Namespace]
+    D --> D1[名字在整个集群唯一]
+    D --> D2[用 kubectl get ns 看不到]
+    C2 --> E{能不能跨 Namespace 引用?}
+    E -->|能| F[Service: 用完整域名<br/>svc.ns.svc.cluster.local]
+    E -->|不能| G[ConfigMap / Secret / PVC / ServiceAccount<br/>只能在同 Namespace 内引用]
+```
+
+图解说明：
+
+- 判断一个资源是不是 Namespace 级，最简单的办法是 `kubectl get <资源> -A`：能列出多个 Namespace 的就是 Namespace 级，只有一份（或报错）的是集群级。
+- 「能不能跨 Namespace 引用」比「是不是 Namespace 级」更严格：ConfigMap 明明是 Namespace 级的，但**引用它的 Pod 必须在同一个 Namespace**，这是拆分命名空间时最容易踩的坑。
+- PVC 是 Namespace 级、PV 是集群级，两者一旦绑定就锁死了，跨 Namespace 复用 PV 做不到。
+- 集群级资源没有任何配额约束，`default` 之外的 Namespace 配额也管不到 Node 和 PV。
+
 ### 2.3 命名空间的删除语义
 
 删除 Namespace 是**级联删除**：Namespace 控制器会按顺序删除其中所有 Namespace 级资源，全部删完后才移除 Namespace 对象本身。这中间用 finalizer 保证不会留下「无主资源」。如果其中某个资源删不掉（比如 PVC 被 Pod 占用、finalizer 未清理），Namespace 会一直停在 `Terminating`。
 
 因此**不要把 Namespace 当成「环境开关」随手删除重建**，尤其是有持久卷的命名空间，误删后数据恢复成本很高。
+
+```mermaid
+stateDiagram-v2
+    [*] --> Active: kubectl create namespace
+    Active --> Terminating: kubectl delete namespace
+    Note right of Terminating: finalizer: kubernetes 尚未清空
+    Terminating --> 清资源: 逐类删除其中的 Namespace 级资源
+    清资源 --> 清资源: Pod / Service / Deployment / ConfigMap ...
+    清资源 --> 清PVC: 删除 PVC（PV 按回收策略 Retain 或 Delete）
+    清PVC --> 移除finalizer: 资源全部清空
+    移除finalizer --> [*]: Namespace 对象从 etcd 消失
+    清资源 --> 卡住: 某资源删不掉（PVC 被占用 / finalizer 未清 / webhook 拦截）
+    卡住 --> Terminating: 永远停在 Terminating
+```
+
+图解说明：
+
+- `Terminating` 不是 bug，而是「正在做级联清理」——只是这个清理可能因为各种原因**永远做不完**。
+- 停留在 Terminating 时，Namespace 里的资源**仍然存在且可查**（`kubectl get all -n <ns>` 依然有效），只是不能新建。
+- 强删 Namespace（`--force --grace-period=0` 或清 finalizer）只是让 Namespace 对象消失，**里面的资源不会跟着消失**，会变成难以管理的「无主资源」。
+- 危险点在于 PVC 这一步：如果 StorageClass 的回收策略是 `Delete`，底层云盘会跟着被删，**误删即数据丢失**；`Retain` 才会留下来等人工处理。
 
 ### 2.4 配额与限制（原文示例的背景）
 
@@ -61,6 +136,32 @@ Kubernetes 集群里可以跑成百上千个 Pod、上百个 Service。如果所
 配套的还有 **LimitRange**：为 Namespace 内的对象设置默认 requests/limits 以及单对象上下限，避免有人不写资源请求或写一个离谱的值。
 
 ## 3. 详细用法
+
+三种指定方式与优先级（**命令行覆盖一切**）：
+
+```text
+优先级从低到高： kubeconfig 上下文  <  YAML 的 metadata.namespace  <  命令行 -n/--namespace
+
+  ┌─ ① kubeconfig 上下文默认 Namespace ────────────────────────┐
+  │   kubectl config set-context --current --namespace=pro    │
+  │   → 不带 -n 的命令都落到 pro（改了本机文件，不影响集群）      │
+  └────────────────────────────────────────────────────────────┘
+                              ▲ 被覆盖
+  ┌─ ② 清单里的 metadata.namespace ────────────────────────────┐
+  │   namespace: pro   （写在 YAML 里，随文件走）               │
+  └────────────────────────────────────────────────────────────┘
+                              ▲ 被覆盖
+  ┌─ ③ 命令行 -n / --namespace ────────────────────────────────┐
+  │   kubectl apply -f x.yaml -n pro    → 最终生效             │
+  └────────────────────────────────────────────────────────────┘
+```
+
+图解说明：
+
+- 三者**不一致时以命令行为准**，这既是灵活也是陷阱：明明 YAML 里写着 `prod`，一条不带 `-n` 的 `apply` 就把对象送进了当前上下文的 Namespace。
+- 团队里最稳的约定是**二选一**：要么清单里统一不写 Namespace、全靠命令行/工具注入，要么清单自带 Namespace 且绝不传 `-n`。
+- 删除类命令前务必用 `kubectl config view --minify | grep namespace` 确认自己身处何方，或干脆每次都显式写 `-n`。
+- `kubectl get pods` 与 `kubectl get pods -n pro` 结果不同是**最常见的「资源不见了」原因**，先加 `-A` 全集群搜一遍再下结论。
 
 ### 3.1 命令行指定：`--namespace` / `-n`
 
@@ -212,6 +313,42 @@ Error from server (Forbidden): pods "quota-pod" is forbidden: exceeded quota: po
 
 > 注意：ResourceQuota 一旦限制了 `requests.cpu`/`requests.memory`，该 Namespace 内**所有 Pod 都必须显式声明对应资源请求**，否则会因无法计算配额而被拒绝创建。这通常需要配合 LimitRange 提供默认值。
 
+```text
+一个 Pod 在 apiserver 准入阶段要过的三道「Namespace 级」关卡
+
+  kubectl create -f pod.yaml -n pro
+                │
+                ▼
+  ┌──────────────────────────────────────────────┐
+  │ ① RBAC 授权        你是 alice，能在 pro 里     │
+  │                    create pods 吗？           │  ✗ → Forbidden
+  └──────────────────────┬───────────────────────┘
+                         ▼
+  ┌──────────────────────────────────────────────┐
+  │ ② LimitRange       你没写 requests/limits？    │
+  │    给默认值、限制单容器上下限                   │  ✗ → 超出单对象上下限
+  └──────────────────────┬───────────────────────┘
+                         ▼
+  ┌──────────────────────────────────────────────┐
+  │ ③ ResourceQuota     把这个 Pod 的 requests     │
+  │    累加后，配额还够吗？                        │  ✗ → exceeded quota
+  └──────────────────────┬───────────────────────┘
+                         ▼
+                    写入 etcd
+
+  pro 命名空间当前：
+    pods            3 / 10
+    requests.cpu    0.8 / 1        ← 再来一个 0.5 核的 Pod 就会被拒
+    limits.memory   1.2Gi / 2Gi
+```
+
+图解说明：
+
+- 三道关卡都在**准入控制阶段**，被拒时 Pod 根本不会写入 etcd，也不会出现在 `kubectl get pods` 里，所以「找不到 Pod」很可能意味着它从没被创建过。
+- 顺序有讲究：先看权限（能做什么），再看单对象规格（LimitRange），最后看总量（ResourceQuota）。
+- **坑**：一旦配额限制了 `requests.cpu`，所有 Pod 都必须写 requests，否则 apiserver 算不出增量直接拒绝。配 LimitRange 给默认值是标准解法。
+- 配额是**按 requests 算的，不是按实际使用量**，所以可能出现「配额满了但节点很闲」的情况——这时要调 requests 而不是加节点。
+
 ### 3.6 RBAC 与 Namespace
 
 权限也是按 Namespace 授权的：
@@ -310,6 +447,25 @@ Namespace 名必须是合法的 DNS 标签（小写字母、数字、连字符�
 
 无论选哪种，都应把命名规则写进团队规范，并让脚本、流水线、监控规则都基于同一套前缀匹配，避免出现「有人在 prod 里建了 dev 后缀的 Namespace」这类混乱。
 
+```mermaid
+flowchart TD
+    A[怎么切 Namespace?] --> B{团队规模 / 业务复杂度}
+    B -->|小团队, 单一业务| C[按环境切<br/>dev / test / prod]
+    B -->|多业务线, 平台化| D{要不要同时按环境和业务授权?}
+    D -->|授权粒度优先| E[按业务线切<br/>order / pay / user]
+    D -->|兼顾两者| F["按『业务-环境』组合切<br/>order-dev / order-prod"]
+    C --> C1[✓ 权限配额天然按环境分<br/>✗ 同一业务服务分散在多个 ns]
+    E --> E1[✓ 业务内聚, 便于按业务授权<br/>✗ 环境隔离要靠集群或标签]
+    F --> F1[✓ 授权粒度 + 环境隔离兼得<br/>✗ 数量多, 命名规范必须统一]
+```
+
+图解说明：
+
+- 决策的第一问不是「切多细」，而是「**权限和配额要挂在哪一层**」——切法必须让 RBAC 和 ResourceQuota 有地方挂。
+- 中大型团队的常见答案是「业务-环境」组合，因为这样既能按业务授权，也能给生产环境单独设更严的配额与审批。
+- 切得太细的代价：同一个服务的配置、监控规则、告警要复制 N 份；切得太粗的代价：权限只能一刀切。
+- 无论哪种，**命名必须能靠前缀批量匹配**（如 `<业务>-<环境>`），否则脚本和配额策略写不出来。
+
 ### 6.2 Namespace 与 Helm、Kustomize
 
 日常发布常通过工具注入 Namespace，而不是手写在每个 YAML 里：
@@ -344,6 +500,34 @@ resources:
 - **ServiceAccount**：也是 Namespace 级的，跨 Namespace 授权要在目标 Namespace 里分别建 RoleBinding。
 
 「ConfigMap/Secret 不能跨 Namespace」是迁移或拆分命名空间时最容易踩的坑，拆分前要逐个检查依赖。
+
+```text
+        Namespace: pro                    Namespace: test
+  ┌──────────────────────────┐      ┌──────────────────────────┐
+  │  Pod (order)             │      │  Pod (order-test)        │
+  │   │                      │      │   │                      │
+  │   ├─► ConfigMap app-conf │  ✗   │   ├─► ConfigMap app-conf │  ← 必须各自建一份
+  │   ├─► Secret  db-pass    │  ✗   │   ├─► Secret  db-pass    │  ← 必须各自建一份
+  │   ├─► SA      order-sa   │  ✗   │   ├─► SA      order-sa   │  ← 各自建 + 各自 RoleBinding
+  │   ├─► PVC     data-pvc ──┼──┐   │   └─► PVC     data-pvc2 ─┼──┐
+  │   └─► Service order-svc  │  │   │                          │  │
+  └──────────────────────────┘  │   └──────────────────────────┘  │
+                                │                                 │
+                     ┌──────────▼─────────────────────────────────▼──────┐
+                     │  PV  pvc-1234（集群级，一经绑定就不能给另一个 ns 用）  │
+                     └───────────────────────────────────────────────────┘
+
+  跨 Namespace 唯一「天然可用」的是 Service，用完整域名：
+     pro 的 Pod  ──►  curl http://order-svc.pro.svc.cluster.local:8080  ──►  test 的后端
+     （前提：NetworkPolicy 没拦）
+```
+
+图解说明：
+
+- 左边三条 `✗` 是**引用约束**（ConfigMap / Secret / ServiceAccount），不是网络问题——即使网络通，引用也建立不起来。
+- 中间那条 Service 线是唯一天然跨 Namespace 的引用方式，靠的是 DNS 全名而不是对象引用。
+- PV 一旦被 `pro` 的 PVC 绑定，`test` 的 PVC 就再也挂不上同一块盘，想共享数据只能换方案（共享存储卷、对象存储）。
+- 这张图也解释了「迁移命名空间」为什么麻烦：不是搬个对象的事，而是要把它依赖的 ConfigMap/Secret/SA/PVC 全部重建一遍。
 
 ### 6.4 迁移命名空间
 

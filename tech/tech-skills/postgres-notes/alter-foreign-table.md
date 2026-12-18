@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # 外表修改
 
+> **一句话**：外表修改的套路是「整组重建」——`DROP SERVER ... CASCADE` 把 SERVER / USER MAPPING / FOREIGN TABLE 连同下游视图一起清掉，再按 Wrapper → Server → Mapping → Foreign Table 的顺序建回来。
+
 外表修改
 
 ## 一、背景
@@ -24,21 +26,143 @@ PostgreSQL 通过外部数据包装器（FDW，Foreign Data Wrapper）机制访�
 - **USER MAPPING（用户映射）**：把「本地角色 → 远端账号」绑定，`OPTIONS` 里写远端的 `"user"` 与 `password`。`user` 是 SQL 关键字，必须加双引号作为选项名。本地哪个角色发起查询，就按哪个角色的 user mapping 取远端凭据。
 - **FOREIGN TABLE（外部表）**：本地声明的远端表结构映射，`SERVER` 指向上面的 SERVER，`OPTIONS` 里用 `schema_name`、`table_name` 指定远端真实的 schema 与表名。列名、类型、顺序要尽量与远端一致。
 
-### 2.2 依赖关系与 CASCADE
+### 2.2 FDW 架构
+
+```mermaid
+flowchart TD
+    subgraph L["本地库（Local）"]
+        APP["应用 / 报表 SQL<br/>SELECT * FROM mon_index"]
+        FT["FOREIGN TABLE<br/>public.mon_index<br/>列定义 + OPTIONS"]
+        UM["USER MAPPING<br/>FOR postgres SERVER gateway<br/>远端 user 与 password 选项"]
+        SRV["SERVER gateway<br/>dbname / host / port"]
+        WRP["FOREIGN DATA WRAPPER<br/>postgres_fdw"]
+        VIEW["下游视图 / 物化视图"]
+    end
+    subgraph R["远端库（Remote）"]
+        RT["真实表<br/>public.mon_index"]
+        RAC["远端账号与权限<br/>pg_hba.conf / GRANT"]
+    end
+    APP --> FT
+    FT --> UM
+    FT --> SRV
+    UM --> SRV
+    SRV --> WRP
+    WRP -->|建立连接<br/>用 user mapping 的凭据| RT
+    RT --> RAC
+    VIEW -.依赖.-> FT
+```
+
+图解说明：
+
+- 四个对象是**逐层引用**而不是平铺关系：外表的列定义由本地声明，真正的数据形状由远端决定，两边不一致时以报错或隐式转换的形式暴露。
+- SERVER 里放的是「连哪台机器、哪个库」，USER MAPPING 里放的是「用哪个身份连」——两者必须成对出现，缺一不可。
+- 下游视图是最容易被忽略的一层：它依赖外部表，外部表一删它就没了。
+
+### 2.3 依赖关系与 CASCADE
 
 依赖方向：USER MAPPING 依赖 SERVER；FOREIGN TABLE 依赖 SERVER。因此单独 `DROP SERVER` 会报依赖错误，必须 `DROP SERVER ... CASCADE` 连同其下所有 user mapping 和 foreign table 一起删除，再整组重建。如果本地还有基于这些外部表创建的普通视图，CASCADE 同样会把视图删掉——动手前必须用 `pg_depend` 或 `\d+` 梳理依赖面。
 
-### 2.3 权限模型
+```text
+依赖树（CASCADE 会沿箭头向下删）
+
+        postgres_fdw (FDW)
+              │
+        ┌─────┴─────┐
+        │           │
+   SERVER gateway  SERVER warning
+        │           │
+   ┌────┴────┐ ┌───┴────┐
+   │         │ │        │
+ USER     FOREIGN  FOREIGN      USER
+ MAPPING  TABLE     TABLE       MAPPING
+          mon_index mon_system…  (ithmp)
+            │         │
+            └────┬────┘
+                 │  被依赖
+        ┌────────┴─────────┐
+        │                  │
+   本地普通视图        物化视图 / 上层应用 SQL
+   （CASCADE 会一起删）
+```
+
+图解说明：
+
+- 依赖是**单向树形**，没有环，所以「重建顺序」永远是父先子后：SERVER → USER MAPPING → FOREIGN TABLE。
+- `DROP SERVER ... CASCADE` 的杀伤范围等于这棵树的整个子树，最深处的普通视图往往被作者忘记。
+- 反向重建时顺序反过来建即可，唯一要求是每层的父对象已经存在且名字一致。
+
+### 2.4 外部表与本地表的数据流
+
+```mermaid
+sequenceDiagram
+    participant A as 应用 SQL
+    participant P as 本地 PostgreSQL
+    participant F as postgres_fdw
+    participant R as 远端 PostgreSQL
+
+    A->>P: SELECT * FROM mon_index WHERE index_type = 1
+    P->>P: 查 pg_foreign_table 取 server/options
+    P->>P: 查 pg_user_mappings 取本地角色的远端凭据
+    P->>F: 生成远端 SQL（条件下推）
+    F->>R: 以映射账号建立连接并执行
+    alt 下推成功
+        R-->>F: 仅返回过滤后的结果集
+        F-->>P: 少量行
+        P-->>A: 结果集（与本地表用法一致）
+    else 下推失败（类型不兼容/函数不稳定等）
+        R-->>F: 返回整表数据
+        F-->>P: 全量行（网络与内存双重压力）
+        P->>P: 本地再过滤
+        P-->>A: 结果集
+    end
+```
+
+图解说明：
+
+- 对应用来说，外部表和本地表**查询语法完全一样**，区别全部藏在服务端。
+- 下推成功与失败的性能差距可能是数量级的：一个是「远端过滤完只回几行」，一个是「整表拉回本地再过滤」。
+- 判断下推是否生效，最直接的办法是 `EXPLAIN`：看到 `Foreign Scan` 上挂着远端的过滤条件就说明成功了。
+
+### 2.5 权限模型
 
 - SERVER 有属主（owner）；默认只有属主和超级用户能通过它建外部表、使用它。`ALTER SERVER ... OWNER TO <角色>` 调整属主，或用 `GRANT USAGE ON FOREIGN SERVER ... TO <角色>` 授权。
 - 查询外部表需要外部表上的 SELECT 权限（与普通表一致，`GRANT SELECT ON 外部表 TO ...`）。
 - 真正连远端时用 user mapping 里配置的远端账号，远端 `pg_hba.conf` 要放行本地主机的访问。
 
-### 2.4 下推与性能
+### 2.6 下推与性能
 
 postgres_fdw 会尽可能把查询「下推」到远端执行：WHERE 条件、JOIN、聚合在满足条件时（同版本或类型兼容、无不稳定函数等）会整条推过去，只回传结果。不满足下推条件时，远端表整表数据被拉到本地再过滤——跨库大表 JOIN 慢的根因多半在此。`fetch_size` 选项可控制每次取回的行数（新版本支持，以版本文档为准），调大可减少往返。
 
 ## 三、用法：完整重建示例
+
+### 3.0 重建流程总览
+
+```mermaid
+flowchart TD
+    A[确认改造原因<br/>远端迁移 / 结构不一致 / 凭据轮换] --> B["存档现状<br/>\des+ \det+ \deu+"]
+    B --> C[评估 CASCADE 影响面<br/>pg_depend 查下游视图]
+    C --> D{存在下游视图?}
+    D -->|是| E[记录视图定义<br/>重建后按脚本恢复]
+    D -->|否| F
+    E --> F[DROP SERVER xxx CASCADE]
+    F --> G[CREATE EXTENSION IF NOT EXISTS postgres_fdw]
+    G --> H[CREATE SERVER<br/>dbname / host / port]
+    H --> I[ALTER SERVER ... OWNER TO]
+    I --> J[CREATE USER MAPPING<br/>远端 user 与 password 选项]
+    J --> K[CREATE FOREIGN TABLE<br/>列定义 + schema_name/table_name]
+    K --> L{手写列定义麻烦?}
+    L -->|是| K2[IMPORT FOREIGN SCHEMA ... LIMIT TO]
+    L -->|否| M
+    K2 --> M["验证: SELECT count(*) / EXPLAIN"]
+    M --> N[恢复下游视图与授权]
+    N --> O[通知使用方回归]
+```
+
+图解说明：
+
+- 流程分成「存档 → 评估 → 删 → 建 → 验 → 恢复」六段，其中**存档和评估**这两段最容易被跳过，也最容易出事。
+- 重建顺序是硬约束：父对象不存在，子对象建不出来，所以 SERVER 必须先于 USER MAPPING 和 FOREIGN TABLE。
+- 删之前一定要把下游视图的定义抄下来——CASCADE 不会提醒你它删了什么。
 
 ### 3.1 示例一：重建 gateway 外部服务器与外表
 
@@ -226,6 +350,34 @@ permission denied for foreign table xxx
 ```
 
 排错顺序建议：先本地（扩展、映射、授权）→ 再网络（host/port/hba）→ 最后远端对象（schema/table/账号权限）。postgres_fdw 的报错通常带远端原始信息，仔细读即可定位。
+
+```mermaid
+flowchart TD
+    A[查询外部表报错] --> B{错误类型}
+    B -->|wrapper does not exist| B1[CREATE EXTENSION postgres_fdw]
+    B -->|user mapping not found| B2[为当前本地角色建 USER MAPPING]
+    B -->|permission denied| B3[检查 SERVER USAGE + 外部表 SELECT + 远端账号权限]
+    B -->|Connection refused| B4["网络层: host/port/防火墙/远端是否启动"]
+    B -->|password authentication failed| B5[映射口令错或远端 pg_hba 认证方式不匹配]
+    B -->|relation does not exist| B6[OPTIONS 的 schema_name/table_name 拼错<br/>或远端账号缺 search_path 权限]
+    B -->|列类型/数量不匹配| B7[本地列定义与远端不一致<br/>ALTER 同步或整体重建]
+    B -->|查询极慢| B8[EXPLAIN 看是否下推<br/>加过滤条件或改远端预聚合]
+    B1 --> Z[重测]
+    B2 --> Z
+    B3 --> Z
+    B4 --> Z
+    B5 --> Z
+    B6 --> Z
+    B7 --> Z
+    B8 --> Z
+    Z --> A
+```
+
+图解说明：
+
+- 报错信息本身就分好了层次：本地对象的报错（wrapper、mapping、permission）先查本地，远端透传的报错（relation、认证）再查远端。
+- 「查询极慢」不是错误而是 FDW 最典型的痛点，排查方向永远是「有没有下推」和「有没有把小表做本地化」。
+- 修复后一定要重测同一条 SQL，很多问题是「建好了但映射里还是旧口令」这种看起来无关的残留。
 
 ### 5.3 写远端的注意事项
 

@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # 数据库磁盘文件异常恢复
 
+> **一句话**：`pg_resetwal` 不是修复工具而是「放弃一致性恢复」的最终手段——先备份、再预演、最后全量导出重建新集群，别在「复活」的实例上继续跑生产。
+
 ## 一、原始记录
 
 ```bash
@@ -36,6 +38,43 @@ pg_resetwal $PGDATA
 | `postgresql.conf` / `pg_hba.conf` | 配置文件 |
 | `postmaster.pid` | 运行期锁文件，标记实例正在运行 |
 
+### 数据目录与 WAL 的结构关系
+
+```text
+$PGDATA/
+├── global/
+│   ├── 1260            ← 集群级系统表（pg_database / pg_authid ...）
+│   └── pg_control      ← 控制文件：检查点位置 / NextXID / timeline ★关键
+├── base/
+│   ├── 1/              ← template1 数据库的 OID 目录
+│   │   ├── 1259        ← pg_class 的堆文件
+│   │   ├── 2606       ← pg_attribute 的堆文件（列类型 atttypmod 存在这）
+│   │   └── ...
+│   ├── 16384/         ← 业务库 mydb 的 OID 目录（表/索引数据文件）
+│   └── ...
+├── pg_wal/             ← 预写日志
+│   ├── 000000010000000000000001   ← 段文件，每段固定大小
+│   ├── 000000010000000000000002
+│   └── ...                          ★ 重置时会被清空
+├── pg_xact/            ← 事务提交状态（旧名 pg_clog）
+├── pg_multixact/       ← 多事务/行锁状态
+├── pg_tblspc/          ← 表空间软链接
+└── postgresql.conf / pg_hba.conf
+
+  数据流向：
+    事务提交 ──先写──▶ pg_wal/  (fsync 落盘)
+                          │
+                          │ 崩溃后从 pg_control 记录的检查点位置重放
+                          ▼
+                      base/ 各数据文件（被补齐到一致状态）
+```
+
+图解说明：
+
+- `pg_control` 是整个集群的「状态快照」，它记录了最新检查点位置、下一事务 ID、时间线——`pg_resetwal` 改的就是它。
+- `pg_wal/` 是**唯一**能被牺牲的部分：它记录过程，而 `base/` 里的数据才是结果。
+- 重放（redo）的前提是「有 WAL 且能定位到检查点」，这两个条件任缺其一，实例就会 PANIC 在启动阶段。
+
 ### 写前日志（WAL）机制
 
 PostgreSQL 的核心持久化保证是**先写日志、再改数据**：
@@ -62,6 +101,39 @@ FATAL:  the database system is starting up  （反复重启）
 - 磁盘写满或 inode 耗尽：`could not write to file ...: No space left on device`；
 - 文件系统损坏、坏块、掉电导致元数据丢失。
 
+### 崩溃恢复时序
+
+```mermaid
+sequenceDiagram
+    participant C as 客户端
+    participant B as Backend 进程
+    participant W as pg_wal/ 目录
+    participant D as base/ 数据文件
+    participant K as Checkpointer
+
+    C->>B: UPDATE t SET ...
+    B->>W: 写 redo record + WAL 刷盘(fsync)
+    B-->>C: COMMIT 成功返回
+    Note over W: 提交记录已落盘 ← 一致性的保证点
+    B->>D: 数据页延迟刷盘（后台异步）
+    Note over K: 定期做检查点，记录刷盘进度
+    K->>D: 刷脏页
+    K->>W: 写 checkpoint record
+    K->>W: 写 pg_control（最新检查点位置 + NextXID）
+    Note over C,D: ——— 此处掉电 / 内核崩溃 ———
+    C->>D: 实例重启
+    D->>W: 读 pg_control 取最新检查点位置
+    D->>W: 从该位置重放 WAL（redo）
+    W-->>D: 回放变更，重建一致状态
+    D-->>C: 数据库恢复可用
+```
+
+图解说明：
+
+- 客户端拿到「提交成功」的那一刻，WAL 已经落盘；数据页什么时候刷盘并不影响持久性——这是写前日志的全部意义。
+- 检查点的作用是「告诉未来的自己：重放可以从哪里开始」，`pg_control` 里的检查点位置就是重放的起点坐标。
+- 重放失败（缺段、段损坏、找不到检查点）不是数据丢了，而是**恢复路径断了**——此时才轮到 `pg_resetwal` 登场。
+
 ## 三、pg_resetwal 是什么、做了什么
 
 `pg_resetwal` 的作用可以概括为一句话：**丢弃 WAL 日志并重写控制文件，让实例"假装"上一次检查点就是当前状态，从而能重新启动**。
@@ -72,6 +144,29 @@ FATAL:  the database system is starting up  （反复重启）
 2. 清空 `pg_wal/` 目录下现有的 WAL 文件（**这些日志就此丢失**）；
 3. 重新生成 `pg_control`，把这些"下一个 XID / OID / 检查点"等字段重置为合理值；
 4. 如果某些 WAL 段文件缺失或控制文件不可读，通常需要 `-f` 强制执行。
+
+```mermaid
+flowchart TD
+    A[pg_resetwal -f $PGDATA] --> B[读取 pg_control<br/>取出 NextXID / OID / mxid / timeline]
+    B --> C{pg_control 可读?}
+    C -->|否| C1["-f 强制: 全部按推断值重置"]
+    C -->|是| D[沿用读到的值]
+    C1 --> E
+    D --> E[清空 pg_wal/ 目录<br/>★ 所有 WAL 段文件被删除]
+    E --> F[重写 pg_control<br/>检查点位置 = 当前状态<br/>NextXID 等字段重置]
+    F --> G[实例可以启动<br/>但跳过了一致性恢复]
+    G --> H[后果]
+    H --> H1[未落盘的已提交事务丢失]
+    H --> H2[半写的数据页可能仍损坏]
+    H --> H3[索引与数据不匹配]
+    H --> H4[复制/订阅/PITR 基线全部失效]
+```
+
+图解说明：
+
+- 整个流程的实质只有一句话：**删掉重放的原材料，然后告诉系统「不需要重放了」**。
+- 删的是过程（`pg_wal/`），保的是结果（`base/`），所以「事务已提交但还没刷盘」的那部分数据会永久消失。
+- 重写后的 `pg_control` 与旧的备份对照着看，是事后评估「丢了多少」的重要依据。
 
 ### 为什么要以 postgres 用户运行
 
@@ -141,6 +236,32 @@ pg_resetwal -f $PGDATA
 因此，**执行完 `pg_resetwal` 之后不应长期继续使用该实例**。标准做法是：启动 → 全量逻辑导出 → 新建干净集群 → 导入 → 校验 → 切换业务。
 
 ## 五、完整处置流程
+
+### 0. 流程总览
+
+```mermaid
+flowchart TD
+    A[实例起不来] --> B[确认故障性质<br/>dmesg / df -h / df -i / 日志]
+    B --> C{是不是磁盘层面问题?}
+    C -->|是: 空间满/坏块/文件系统错| C1[先修磁盘/空间<br/>再谈数据库]
+    C -->|否| D[pg_controldata 记录现状<br/>pg_waldump 看 WAL]
+    D --> E[停库 + 整目录物理备份<br/>★ 不可跳过]
+    E --> F{常规恢复走得通吗?}
+    F -->|正常启动/单用户模式/校验和检查| F1[修复后正常启动<br/>不需要 resetwal]
+    F -->|走不通| G[pg_resetwal -n 预演<br/>→ pg_resetwal -f 执行]
+    G --> H[启动并立即全量导出<br/>pg_dumpall / pg_dump -Fc]
+    H --> I[initdb 新建干净集群<br/>换端口启动]
+    I --> J[导入 + 数据校验<br/>行数/金额/最新数据比对]
+    J --> K[修复残留索引损坏<br/>REINDEX TABLE/DATABASE]
+    K --> L[切换连接串到新实例<br/>旧目录保留一段时间]
+    L --> M[复盘根因<br/>坏块?掉电?误删?<br/>备份与 PITR 是否可用]
+```
+
+图解说明：
+
+- 流程的铁律是**备份在最前、`pg_resetwal` 在中、导出重建在后**，任何一步跳过都会把「可挽回」变成「不可挽回」。
+- `pg_resetwal` 之后的标准形态是「旧库只用来导出，新库才是干活的」，不是「修好了继续用」。
+- 复盘的最后一项（备份与 PITR 是否可用）才是真正的结论：能走到这一步，通常说明备份体系有洞。
 
 ### 第 1 步：确认故障性质
 
@@ -283,7 +404,39 @@ REINDEX SYSTEM mydb;
 10. **磁盘层面问题优先解决**：如果底层磁盘仍在报错，继续使用该实例只是把问题延后。更换磁盘、重建 RAID、校验文件系统之后再谈恢复。
 11. **真正的防线是备份**：有 `pg_basebackup` + WAL 归档（PITR）的话，可以恢复到故障前任意时间点，完全不需要 `pg_resetwal`。所有"最后手段"都是备份缺失的代价。
 
-## 七、命令速查
+## 七、文件损坏排查决策树
+
+```mermaid
+flowchart TD
+    A[实例启动失败 / 查询报错] --> B{看日志的错误类型}
+    B -->|could not locate a valid checkpoint| C[检查点丢失<br/>查 pg_wal 段是否缺失/被删]
+    B -->|invalid record length at ...| D[WAL 段损坏<br/>pg_waldump 定位坏段]
+    B -->|invalid page in block N| E[数据页损坏<br/>pg_checksums --check 扫全库]
+    B -->|incorrect checksum in data file| E
+    B -->|could not open file base/...| F[文件缺失<br/>可能被误删或文件系统损坏]
+    B -->|No space left on device| G[磁盘/inode 满<br/>清理空间后重启]
+    B -->|could not find left sibling| H[索引损坏<br/>REINDEX TABLE]
+    B -->|the database system is starting up| I[残留 postmaster.pid<br/>确认进程已停后删除]
+    C --> J{常规手段能修吗?}
+    D --> J
+    E --> J
+    F --> J
+    G --> J
+    H --> H1[单用户模式 REINDEX<br/>先试这个，别急着 resetwal]
+    I --> I1[删 pid 文件后重启<br/>成本最低]
+    J -->|能: 清空间/删pid/单用户修复| K[恢复后校验并继续使用]
+    J -->|不能: 备份后 pg_resetwal| L[resetwal → 导出 → 新集群重建]
+    H1 --> K
+    I1 --> K
+```
+
+图解说明：
+
+- 决策树从「错误类型」起步而不是从「工具」起步：日志里的报错短语直接指向该用哪一类手段。
+- `could not find left sibling` 与 `invalid page in block` 是两类问题——前者多为索引损坏（可 `REINDEX` 修好，数据没事），后者是数据页本身坏了（要接受丢数据）。
+- 树的最右侧（`pg_resetwal`）是终点而不是起点，任何走到这里的路径都必须先经过备份分支。
+
+## 八、命令速查
 
 ```bash
 # 身份与数据目录
@@ -313,7 +466,7 @@ pg_ctl -D /var/lib/pgsql/data_new -o "-p 5433" start
 psql -p 5433 -U postgres -f /backup/full.sql
 ```
 
-## 八、常见诱因与预防措施
+## 九、常见诱因与预防措施
 
 导致磁盘文件异常、进而需要动用到 `pg_resetwal` 的典型诱因，以及对应的预防手段：
 
@@ -329,7 +482,7 @@ psql -p 5433 -U postgres -f /backup/full.sql
 
 一条重要原则：**没有验证过恢复的备份，等于没有备份**。定期在备用机器上做一次完整恢复演练，比任何事后抢救都有效。
 
-## 九、小结
+## 十、小结
 
 - PostgreSQL 依赖 WAL + 检查点保证崩溃可恢复；WAL 或控制文件损坏会让实例在启动重放阶段直接失败。
 - `pg_resetwal`（旧名 `pg_resetxlog`）通过清空 `pg_wal/` 并重写 `pg_control`，让实例跳过一致性恢复重新启动，代价是**丢弃未落盘的事务**并可能留下不一致的数据页与索引。

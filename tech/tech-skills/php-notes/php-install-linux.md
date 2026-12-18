@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Php<Linux 环境安装>
 
+> **一句话**：Linux 上装 PHP 不是装「一个软件」，而是把 Nginx、PHP-FPM、MySQL 三个独立组件用配置连成一条链路——故障定位也按层来：打不开看 Nginx，502 看 FPM，PHP 报错看扩展，数据库报错看账号与字符集。
+
 ## 一、背景：为什么要单独讲 Linux 上的 PHP 环境
 
 Windows 上可以用 AppServ、XAMPP 这类集成包一键搞定，但在服务器领域，**Linux 才是 PHP 的主战场**。原因有三：
@@ -39,6 +41,39 @@ Windows 上可以用 AppServ、XAMPP 这类集成包一键搞定，但在服务�
 
 > 重要认知：**PHP-FPM 是一个独立的服务**（进程名通常是 `php-fpm` 或 `php-fpm8.1` 之类），它默认监听 `127.0.0.1:9000`（TCP 方式）或一个 Unix Socket 文件（`/run/php/php-fpm.sock` 之类）。Nginx 配置里的 `fastcgi_pass` 必须和 FPM 的 `listen` 配置严格一致，**两者对不上是最经典的 502 错误来源**。
 
+### 2.1 请求链路与分层定位
+
+```mermaid
+sequenceDiagram
+    participant B as 浏览器
+    participant N as Nginx (:80)
+    participant F as PHP-FPM 进程池 (:9000 或 socket)
+    participant P as PHP 脚本
+    participant M as MySQL (:3306)
+
+    B->>N: GET /index.php
+    N->>N: 命中 location 中匹配 php 文件的规则
+    N->>F: FastCGI 请求（fastcgi_pass 指定的地址）
+    alt fastcgi_pass 与 listen 不一致
+        F--xN: 无响应
+        N-->>B: 502 Bad Gateway
+    else 正常
+        F->>F: 从 pm 池中取一个子进程
+        F->>P: 执行脚本
+        P->>M: PDO / mysqli 查询
+        M-->>P: 结果集
+        P-->>F: 输出
+        F-->>N: FastCGI 响应
+        N-->>B: HTTP 200 + HTML
+    end
+```
+
+图解说明：
+
+- 这条链有四个可独立出问题的环节：Nginx 监听与路由、FPM 的监听地址与进程池、PHP 扩展与配置、MySQL 账号与字符集。
+- 502 的含义非常具体：**Nginx 活着，但它联系不上 FPM**——问题一定在中间那一环，不在 PHP 代码里。
+- 静态资源（图片、JS、CSS）根本不经过 FPM，由 Nginx 直接返回，这也是「图片能出但 PHP 报 500」这类现象的原因。
+
 ### 3. 扩展（extension）
 
 PHP 核心只提供基础能力，数据库、图像、压缩、加密等能力都要靠扩展。扩展以动态库形式存在（`.so` 文件），由 `php.ini` 中的 `extension=` 指令加载。常见扩展：
@@ -66,9 +101,73 @@ Linux 上 PHP 的配置是分层的，容易搞混：
 
 > 具体路径与文件名**随发行版和 PHP 版本而变**，务必用下面「验证」一节的命令查出来，不要凭记忆改文件。
 
+### 4.1 配置的分层与「改哪个文件生效在哪」
+
+```text
+PHP 运行时读的配置文件（php --ini 输出）
+
+  Scan for additional .ini files in:      ← 扩展配置目录（可多目录，逗号分隔）
+      /etc/php/8.1/fpm/conf.d/           ← FPM 用
+      /etc/php/8.1/cli/conf.d/           ← CLI 用
+  Loaded Configuration File:             ← 主配置
+      /etc/php/8.1/fpm/php.ini           ← ★ CLI 和 FPM 可能是两份不同的文件！
+
+  ┌────────────────────┬──────────────────────┬──────────────────┐
+  │ 影响对象            │ 改哪里               │ 生效方式          │
+  ├────────────────────┼──────────────────────┼──────────────────┤
+  │ 命令行 php -v/-m   │ CLI 的 php.ini       │ 立即生效          │
+  │ FPM 跑的 Web 脚本   │ FPM 的 php.ini       │ restart php-fpm  │
+  │ 扩展是否加载        │ conf.d/*.ini         │ restart php-fpm  │
+  │ 进程池(pm.*)/超时   │ php-fpm.d/www.conf   │ restart php-fpm  │
+  │ 监听地址 listen     │ php-fpm.d/www.conf   │ restart php-fpm  │
+  │ 静态文件/路由/上传  │ nginx.conf          │ nginx -s reload  │
+  │ 数据库连接与字符集   │ my.cnf + 应用代码     │ 改配置需重启服务   │
+  └────────────────────┴──────────────────────┴──────────────────┘
+
+  验证手段：
+    php --ini          → 看 CLI 实际读哪几个文件
+    phpinfo() 页面     → 看 FPM 实际读哪几个文件（★ 判断 FPM 侧只能靠它）
+```
+
+图解说明：
+
+- 最容易踩的坑是「改了 `php.ini` 却没生效」：CLI 和 FPM 常常各有一份 `php.ini`，你改的可能不是 FPM 在读的那份。
+- `conf.d/*.ini` 是扩展加载的地方——扩展没装包、没写 `extension=`、或 `.so` 不在 `extension_dir`，三者任一都会导致扩展缺失。
+- 记住三条生效方式：**PHP 配置要重启 FPM，Nginx 配置只要 reload，MySQL 配置要重启数据库**。
+
 ## 三、详细安装：包管理器方式（推荐）
 
 绝大多数场景用发行版自带源就够了，稳定性好、升级方便。
+
+### 0. 安装流程图
+
+```mermaid
+flowchart TD
+    A[确定发行版与版本<br/>cat /etc/os-release] --> B{安装方式}
+    B -->|包管理器| C[yum/apt 安装<br/>nginx php-fpm php-cli<br/>+ mysql/gd/curl/xml/zip/opcache]
+    B -->|源码编译| C2[见第四节：依赖 → configure<br/>→ make → make install]
+    C --> D[systemctl enable --now<br/>nginx 与 php-fpm]
+    C2 --> D2[★ 需手工写 systemd unit<br/>源码包不自动创建]
+    D --> E[安装数据库<br/>mariadb/mysql-server<br/>+ mysql_secure_installation]
+    D2 --> E
+    E --> F[创建业务库与最小权限账号<br/>utf8mb4 + appuser]
+    F --> G[配置 FPM 进程池 www.conf<br/>user / listen / pm.max_children]
+    G --> H["配置 Nginx server 块<br/>root + location 匹配 php 文件<br/>fastcgi_pass 必须与 listen 一致"]
+    H --> I[nginx -t 语法检查<br/>nginx -s reload]
+    I --> J{验证}
+    J -->|php -v / php -m / php --ini| K[CLI 侧正常]
+    J -->|info.php 出 PHP 信息页| L[Web 链路打通]
+    J -->|dbtest.php 连接成功| M[数据库链路打通]
+    K --> N[删除 info.php / dbtest.php 探针]
+    L --> N
+    M --> N
+```
+
+图解说明：
+
+- 流程分成「装三件套 → 建账号 → 配 FPM → 配 Nginx → 三重验证」五段，每段都有明确的产出物。
+- 最容易出错的是 G→H 之间：`fastcgi_pass` 与 FPM 的 `listen` 必须逐字符一致，这是 502 的头号来源。
+- 验证分三层做（CLI、HTTP、数据库），哪一层不通就回到哪一段去查，不要混着试。
 
 ### 1. 安装 Web 服务器与 PHP
 
@@ -139,6 +238,63 @@ FLUSH PRIVILEGES;
 ## 四、详细安装：源码编译方式（需要定制时）
 
 需要指定特殊编译参数、开启非常规扩展或追求极致性能时，才走源码编译路线。编译耗时较长，且**依赖包、参数名随 PHP 版本变化，一切以目标版本的官方安装文档为准**。
+
+### 编译依赖关系图
+
+```text
+                        ┌───────────────────────────┐
+                        │  编译器与构建工具          │
+                        │  gcc  gcc-c++  make       │
+                        │  autoconf                 │
+                        └────────────┬──────────────┘
+                                     │ 缺一不可，缺了 configure 直接停
+        ┌────────────────────────────┼────────────────────────────┐
+        │                            │                            │
+        ▼                            ▼                            ▼
+ ┌──────────────┐            ┌──────────────┐            ┌──────────────┐
+ │ 基础库 -devel │            │ 协议/加密     │            │ 图像/压缩     │
+ │ libxml2-devel │            │ openssl-devel│            │ libjpeg-devel│
+ │ libcurl-devel│            │ oniguruma    │            │ libpng-devel │
+ │ readline-dev  │            │ (mbstring)   │            │ freetype-dev │
+ │ sqlite-devel  │            │              │            │ libzip-devel │
+ │ libxslt-devel │            │              │            │ bzip2-devel  │
+ └──────┬───────┘            └──────┬───────┘            └──────┬───────┘
+        │                            │                            │
+        └────────────────┬───────────┴───────────┬────────────────┘
+                         ▼                       ▼
+                  ┌──────────────────────────────────┐
+                  │       ./configure                 │
+                  │  --prefix=/usr/local/php          │
+                  │  --enable-fpm                     │
+                  │  --with-mysqli --with-pdo-mysql   │
+                  │  --enable-mbstring --with-curl     │
+                  │  --enable-opcache ...             │
+                  └────────────────┬─────────────────┘
+                                   │
+                                   ▼
+                     ┌───────────────────────────┐
+                     │  make -j 4 && make install │
+                     │  → /usr/local/php/bin/php  │
+                     │  → sbin/php-fpm             │
+                     └───────────┬───────────────┘
+                                 │
+                                 ▼
+                     ┌───────────────────────────┐
+                     │ 手工配置 systemd unit      │
+                     │ （源码包不自动创建服务文件） │
+                     └───────────────────────────┘
+
+  缺依赖时的典型报错：
+    error: Package requirements (libxml2 >= 2.7.0) were not met
+    error: Package requirements (libcurl >= 7.10.0) were not met
+    → 对应的 -devel 包没装（或装了但 pkg-config 找不到）
+```
+
+图解说明：
+
+- 依赖是分层的三块：构建工具、基础库、协议/图像库，任何一块缺失都会让 `configure` 直接失败而不是编译中途报错。
+- 报错里的 `Package requirements (...) were not met` 就是一张「缺什么包」的清单，照着装 `-devel` 版本即可。
+- `--with-fpm-user` 指定的运行用户必须在编译前就存在，否则编译能过、服务却起不来——这是「装完才发现 FPM 不动」的常见原因。
 
 ```bash
 # 1. 安装编译依赖（CentOS/RHEL 系示例，具体包名以版本为准）
@@ -358,6 +514,37 @@ date.timezone = Asia/Shanghai
 - `display_errors = Off`（生产环境），错误写日志而不是回显给用户。
 - 数据库端口 3306 不要对公网开放。
 - `disable_functions` 可按需禁用 `exec`、`system`、`passthru` 等命令执行函数（注意可能影响 composer、图像处理等正常功能）。
+
+### 7.1 常见失败原因决策树
+
+```mermaid
+flowchart TD
+    A[Linux PHP 环境异常] --> B{页面完全打不开?}
+    B -->|是| B1["查 Nginx: systemctl status nginx<br/>nginx -t 语法检查<br/>端口 80 是否被占<br/>防火墙/安全组"]
+    B -->|否| C{502 Bad Gateway?}
+    C -->|是| C1{Nginx 能连上 FPM 吗?}
+    C1 -->|fastcgi_pass 与 listen 不一致| C2["改成完全一致<br/>TCP 127.0.0.1:9000 或 socket 路径"]
+    C1 -->|socket 权限不足| C3[listen.owner/group/mode<br/>保证 nginx 用户可访问]
+    C1 -->|pm.max_children 打满| C4[调大 pm.max_children<br/>注意别超内存]
+    C1 -->|SELinux 拦截| C5[临时 setenforce 0 验证<br/>正式环境配策略不关 SELinux]
+    C -->|否| D{403 Forbidden?}
+    D -->|是| D1["目录权限: chown/chmod 站点目录<br/>查 nginx.conf 的 user 指令"]
+    D -->|否| E{PHP 500 / 扩展报错?}
+    E -->|是| E1[php -m 看扩展是否加载<br/>php --ini 查 CLI 用的哪个 ini<br/>★ FPM 侧改完要重启]
+    E -->|否| F{上传大文件 413/失败?}
+    F -->|是| F1["三处一起调: php.ini 上传限制<br/>+ www.conf 超时 + nginx client_max_body_size"]
+    F -->|否| G{数据库连接失败?}
+    G -->|是| G1[账号 host 是否匹配 127.0.0.1<br/>密码对不对 / 字符集 utf8mb4]
+    G -->|否| H{时间差 8 小时?}
+    H -->|是| H1[php.ini 的 date.timezone<br/>+ timedatectl 系统时区]
+    H -->|否| I[逐层用 info.php / dbtest.php 探针定位]
+```
+
+图解说明：
+
+- 树的分支顺序就是排查成本从低到高的顺序：先看服务状态与配置语法，再看链路连接，最后才看应用层细节。
+- 502 分支的四个原因覆盖了绝大多数情况，`fastcgi_pass` 与 `listen` 不一致是第一位。
+- 「改了 php.ini 没生效」的根因是 **CLI 与 FPM 可能读不同的 php.ini**，而 `php -m` 只验证 CLI——所以判断 FPM 侧的真实状态必须看 `phpinfo()` 页面。
 
 ## 八、小结
 

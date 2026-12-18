@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Idea git 从主分支合并代码
 
+> **一句话**：先更新引用（Fetch）再合并（Merge/Rebase）——「Already up to date」几乎总是因为本地的 `origin/master` 还是旧的。
+
 ## 一、背景与问题
 
 在多人协作的项目里，我们通常不会直接在 `master`（或 `main`）分支上写业务代码，而是从主分支拉出一个特性分支（feature branch）进行开发。开发周期可能持续几天到几周，这期间主分支上会被其他同事合入新的提交。于是就出现了一个必须处理的问题：**怎样把主分支上最新的代码合并到自己的开发分支上**，让自己的分支跟上节奏，从而避免最后一次性合并时出现大量冲突。
@@ -31,6 +33,28 @@ source: OneNote 本地全文索引导出
 
 正因为 `origin/master` 是本地缓存，**只执行 Merge 而不先 Fetch，十有八九得到 Already up to date 的结论**，因为 Git 认为 `master`（你本地那个旧的）没变化。
 
+```text
+        远端 origin                    本地仓库
+  ┌────────────────────┐      ┌──────────────────────────────┐
+  │ master:  A─B─C─D─E │      │ origin/master: A─B─C   ← 缓存 │
+  │                    │      │                              │
+  └─────────┬──────────┘      │ master:        A─B     ← 陈旧 │
+            │                 │                              │
+            │   git fetch     │ feature/order:  A─B─F─G      │
+            └────────────────▶│  （fetch 后 origin/master    │
+                              │    才前进到 D─E）             │
+                              └──────────────────────────────┘
+
+   不 fetch 就 merge → Git 拿旧的 origin/master（C）去比 → "Already up to date"
+   fetch 之后 merge → 才有 C、D、E 三条提交可合 → "Merged 3 commits"
+```
+
+图解说明：
+
+- `origin/master` 不是远端的实时状态，而是**你上次 fetch 时的快照**；它不会自己更新。
+- IDEA 里点 Merge 合并的是本地这份缓存，所以「远端明明有更新」和「Already up to date」可以同时成立。
+- 同一个道理适用于 Pull：Update Project（Ctrl+T）里已经包含了 fetch，所以它不会出现这个误区。
+
 ### 2.2 三种「把主分支代码拿过来」的方式
 
 | 方式 | 是否产生新提交 | 历史形态 | 适用场景 |
@@ -40,6 +64,38 @@ source: OneNote 本地全文索引导出
 | Cherry-pick（拣选） | 会为每个被拣选的提交生成新提交 | 视情况 | 只要某一个/某几个提交 |
 
 GitHub 上一张广为流传的图就是用 `merge`、`rebase`、`squash` 三种策略对比把同一个特性分支并入主分支后历史的差异。
+
+```text
+起点：master 在 C，特性分支有 F、G
+
+  A ─ B ─ C                 master
+          ╲
+           F ─ G            feature/order
+
+① Merge（在 feature 上 git merge origin/master）
+   A ─ B ─ C ────── M       M = 合并提交，两个父提交
+          ╲        ╱
+           F ─ G ──         → 保留完整并行历史，节点最多
+
+② Rebase（在 feature 上 git rebase origin/master）
+   A ─ B ─ C ─ F' ─ G'      F/G 被重放，哈希改变
+                     ▲
+              feature ┘     → 线性、干净，但不再是原提交
+
+③ Squash（合并时压成一条）
+   A ─ B ─ C ─ S            S = F+G 的内容合成一条
+                     ▲
+              feature ┘     → 只有一个节点，历史最简，但丢了 F/G 的粒度
+
+④ Cherry-pick（只要其中一条）
+   A ─ B ─ C ─ G'           只搬 G 的改动，生成新哈希
+```
+
+图解说明：
+
+- 四种策略的**文件内容结果基本一致**，差别在历史形状：Merge 留分叉，Rebase 变线性，Squash 压成一条，Cherry-pick 只取其一。
+- 节点越多历史越真实但越难读；节点越少越干净但越难追溯「当初为什么这么改」。
+- 选择哪个不是技术问题而是**团队约定**——同一个仓库里混用多种策略会让 `git log --graph` 变得难以阅读。
 
 ### 2.3 Merge 的两种模式
 
@@ -64,6 +120,37 @@ GitHub 上一张广为流传的图就是用 `merge`、`rebase`、`squash` 三种
 ### 3.1 标准流程（推荐做法）
 
 假设你在 `feature/order` 分支上，主分支叫 `master`，远程叫 `origin`。
+
+```mermaid
+flowchart TD
+    A[当前在 feature/order] --> B{工作区干净吗?<br/>git status}
+    B -->|有未提交改动| C[Commit 或 Stash / Shelve]
+    C --> D[Git → Fetch<br/>只更新 origin/master]
+    B -->|干净| D
+    D --> E[预演：git log HEAD..origin/master<br/>git diff --stat]
+    E --> F{分支只有我一个人用吗?}
+    F -->|是，且想保持线性| G[Git → Rebase<br/>Onto 选 origin/master]
+    F -->|否，或要走公共历史| H[Git → Merge Changes<br/>来源选 origin/master]
+    G --> I{有冲突?}
+    H --> I
+    I -->|是| J[三栏对比解决<br/>Apply / Mark as Resolved]
+    J --> K[Continue Rebase 或自动提交 merge]
+    I -->|否| K
+    K --> L{走的是 rebase 吗?}
+    L -->|是，且分支推送过| M[git push --force-with-lease]
+    L -->|否| N[git push]
+    M --> O[合并完成]
+    N --> O
+    E -.->|想放弃| P[git merge --abort / rebase --abort]
+```
+
+图解说明：
+
+- 流程的前三步（干净 → fetch → 预演）不能省：它们决定了后面合并的内容是否是你以为的那一份。
+- **走 rebase 还是 merge 在动手前就要决定**，因为一旦推送给别人就很难回头。
+- `--abort` 系列是安全出口，只在合并/变基进行中有效；已经完成再反悔就得靠 reflog。
+
+
 
 **第 1 步：提交或暂存你手头的工作**
 
@@ -185,6 +272,34 @@ Hey!
 
 用 `Accept Left` / `Accept Right` / `Accept Both` 按钮，或直接在中栏手改，改完点 `Apply` / `Mark as Resolved`。全部冲突解决完后点 `Merge` / `Continue`，IDEA 会自动生成合并提交。
 
+```text
+   ┌────────────────┬──────────────────────┬────────────────┐
+   │  左栏 Local     │   中栏 Result（可编辑） │  右栏 Remote    │
+   │  (你的分支)      │                      │ (origin/master)│
+   ├────────────────┼──────────────────────┼────────────────┤
+   │ 1  import ...  │ 1  import ...        │ 1  import ...  │
+   │ 2              │ 2                    │ 2              │
+   │ 3  title="Hey" │ 3  title=??          │ 3  title="Hi"  │
+   │ 4              │ 4                    │ 4              │
+   └────────────────┴──────────────────────┴────────────────┘
+        ▲                    ▲                    ▲
+   Accept Left         手改 / Accept Both    Accept Right
+
+   冲突块在文件里长这样：
+        <<<<<<< HEAD
+        Hey!
+        =======
+        Hi!
+        >>>>>>> origin/master
+   解决 = 删掉三行标记，保留你想要的内容（可以两边都要、可以重写）
+```
+
+图解说明：
+
+- 三栏分别对应三方合并的 ours / result / theirs，中栏是唯一会被写入磁盘的那一栏。
+- `Accept Left` / `Accept Right` 是**整块**取舍，不是整份文件；文件级的取舍要用 `git checkout --ours|--theirs <file>`。
+- 解决完必须让 Git 知道：`git add`（或 IDEA 的 Mark as Resolved）之后才算「已解决」，否则提交会被拒绝。
+
 命令行手改冲突的流程：
 
 ```bash
@@ -236,6 +351,27 @@ git merge-tree $(git merge-base feature/order origin/master) feature/order origi
 ```
 
 `git merge-tree` 在较新的 Git 版本中可以直接用旧式三参数形式做「虚拟合并」，只输出结果不动工作区；更新的版本还提供了 `--write-tree` 等选项，具体以具体版本为准。
+
+```text
+差集语法：  A..B  = 「在 B 上、但不在 A 上」的提交
+
+   A ── B ── C ── D ── E        ← origin/master
+          ╲
+           F ── G                ← feature/order（HEAD）
+
+   git log feature/order..origin/master   →  C  D  E   （主分支比我多的）
+   git log origin/master..feature/order   →  F  G       （我比主分支多的）
+   git diff --stat feature/order origin/master → 文件级差异统计
+   git merge-tree $(git merge-base A B) A B → 不落盘的冲突预演
+
+   两边都没写的提交不会出现在任何一个差集里（它们是共同祖先）
+```
+
+图解说明：
+
+- `..` 是**减法**，顺序写反结果就反：`A..B` 回答的是「B 有而 A 没有」，不是「A 到 B 之间」。
+- 预演的价值在于**零风险**：diff / log / merge-tree 都不动工作区，可以放心反复执行。
+- 真正合并前能先看到「主分支会带来哪几条提交、动哪几个文件」，冲突的规模和位置就基本可预期了。
 
 ## 四、典型示例
 
@@ -317,6 +453,29 @@ git log --oneline -1 origin/master
 git log --oneline -1 master
 ```
 
+```mermaid
+sequenceDiagram
+    participant U as 你（IDEA）
+    participant LM as 本地 master
+    participant OM as origin/master（缓存）
+    participant O as 远端真实 master
+    Note over O: 远端已有 C、D、E 三条新提交
+    Note over OM: 缓存还停在 C
+    U->>LM: Git → Merge Changes → 选 master
+    LM-->>U: Already up to date ❌
+    Note over U: 因为本地 master / origin/master 都是旧的
+    U->>O: Git → Fetch（或 Ctrl+T Update Project）
+    O->>OM: 更新到 D、E
+    U->>LM: 再次 Merge Changes → 选 origin/master
+    LM-->>U: Merged 3 commits from origin/master ✅
+```
+
+图解说明：
+
+- 同一个「Already up to date」，在没 fetch 时是**假象**，fetch 后才是**真结论**。
+- 判断依据永远是本地的 `origin/master` 指向哪：`git log --oneline -1 origin/master` 一眼就能看出来。
+- 养成「合并前先 fetch」的习惯，这类困惑就完全消失；IDEA 的 Ctrl+T 已经把 fetch 包在里面。
+
 ### 5.2 No tracked branch configured for the current branch
 
 说明当前分支没有关联的 upstream，pull 时不知道从哪拉。解决：
@@ -388,6 +547,48 @@ git config --global core.fileMode false
 4. **动手前先预演**：`git log A..B`、`git diff --stat`、`git merge-tree` 都能提前看清风险。
 5. **保命手段是 reflog**：几乎所有「合并搞错了」都能用 `git reflog` + `git reset` 找回。
 6. 合并是团队协作的高频操作，**流程约定（是否 rebase、是否 --no-ff、是否 squash）比命令本身更重要**，务必与团队保持一致。
+
+```mermaid
+mindmap
+  root((IDEA 把主分支<br/>合并进特性分支))
+    前置
+      工作区要干净
+      Commit 或 Stash / Shelve
+      Stash 跟仓库走 Shelf 不产生对象
+    第一步永远是更新
+      Git → Fetch
+      或 Ctrl+T Update Project
+      只更新 origin/master
+    预演
+      log A..B 差集
+      diff --stat
+      merge-tree 冲突预演
+    选策略
+      Merge 保留历史适合公共分支
+      Rebase 线性适合本地未共享
+      Cherry-pick 只要单条
+      Squash 压成一条
+    冲突
+      三栏对比界面
+      Accept Left / Right / Both
+      中栏可直接手改
+      add 后才能提交
+    推送
+      merge 走普通 push
+      rebase 走 --force-with-lease
+      保护分支禁止强推
+    常见坑
+      Already up to date 是没 fetch
+      No tracked branch 是没 upstream
+      CRLF 导致满屏差异
+      误在 master 上合并用 reflog 救
+```
+
+图解说明：
+
+- 八个分支就是一次完整合并的八个环节，**顺序不能乱**：不更新就合并等于合并了旧东西。
+- 「预演」这一支是新手最容易跳过、但收益最高的：三条只读命令就能提前看清风险。
+- 「常见坑」里的三条几乎都源于同一个根因——**本地的引用没更新**，看到症状先查 `origin/master`。
 
 ## 相关笔记
 

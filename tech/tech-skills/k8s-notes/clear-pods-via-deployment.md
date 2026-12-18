@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # 通过Deployment清空pod
 
+> **一句话**：清空 Pod = 把 `spec.replicas` 改成 0，Deployment / ReplicaSet / 历史版本**全部保留**，随时一条命令拉回来——比删 Deployment 安全，也比它可逆。
+
 通过Deployment清空pod
 
 ## 1. 背景与是什么
@@ -53,6 +55,42 @@ Deployment
 4. Pod 进入 `Terminating`，kubelet 按优雅退出流程停止容器；
 5. 全部 Pod 结束后，Deployment 对象仍在，`spec.replicas=0`，**没有任何 Pod 处于运行态**。
 
+```text
+kubectl scale deployment/myapp --replicas=0 -n pro  之后发生了什么
+
+  ① apiserver 写期望值：Deployment.spec.replicas = 0
+              │
+              ▼
+  ② deployment-controller 把 0 同步给当前主 ReplicaSet
+              │
+              ▼
+  ③ replicaset-controller 发现「期望 0 ≠ 实际 3」→ 逐个删 Pod
+              │
+        ┌─────┼─────┐
+        ▼     ▼     ▼
+     Pod-a  Pod-b  Pod-c   →  Terminating → 优雅退出 → 消失
+
+  ④ 结束状态（对比「删除 Deployment」）
+
+     清空（scale 0）                       删除 Deployment
+     ──────────────────────────           ──────────────────────────
+     Deployment  ✓ 保留（配置还在）         Deployment  ✗ 消失
+     ReplicaSet  ✓ 保留（历史版本还在）     ReplicaSet  ✗ 消失
+     selector    ✓ 保留                     selector    ✗ 消失
+     模板/镜像   ✓ 保留                     模板/镜像   ✗ 消失
+     可回滚      ✓ rollout undo 仍可用      可回滚      ✗ 无从恢复
+     恢复成本    一条 scale 命令             恢复成本    得重写 YAML 重新部署
+     ──────────────────────────           ──────────────────────────
+     Pod  0 个                             Pod  0 个
+```
+
+图解说明：
+
+- 清空只动**一个字段**（`spec.replicas`），其余全部原封不动，所以它是「停服」而不是「下线」。
+- 关键差别在最下面两行：两者最终都是 0 个 Pod，但**恢复成本天差地别**——清空一条命令就能回来，删除得重写 YAML。
+- 因为 ReplicaSet 和历史版本都保留，`kubectl rollout undo` 在清空期间依然可用，恢复时能直接回到指定版本。
+- 如果 Deployment 上挂有 HPA，HPA 会**立刻把 replicas 改回去**——这是「清不干净」最常见的原因，见 3.7。
+
 ### 2.2 为什么 scale 到 0 是「安全」的
 
 - **它是声明式的**：不是「杀掉进程」，而是「告诉控制器我不要副本了」。控制器会按正常删除流程（SIGTERM → 宽限期 → SIGKILL）处理，容器有机会执行 preStop 钩子、关闭连接池、刷盘；
@@ -72,6 +110,41 @@ Deployment
 6. kubelet 上报终止完成，apiserver 移除 Pod 对象。
 
 对应到 `kubectl scale` 上：命令本身很快返回（它只负责写期望值），但 Pod 的实际消失要等上面这个流程走完。
+
+```mermaid
+sequenceDiagram
+    participant U as kubectl
+    participant A as apiserver
+    participant RS as replicaset-controller
+    participant EP as Endpoints 控制器
+    participant K as kubelet
+    participant C as 容器(PID 1)
+    U->>A: scale --replicas=0
+    A-->>U: deployment.apps/myapp scaled（立刻返回）
+    RS-->>A: watch 到期望 0
+    RS->>A: 删除 Pod-a
+    A->>A: 打 deletionTimestamp（宽限期 = terminationGracePeriodSeconds）
+    par 并行进行
+        A->>EP: 通知 Pod 正在删除
+        EP->>EP: 从 Endpoints / EndpointSlice 摘除
+    and
+        A->>K: 下发删除事件
+        K->>C: 执行 lifecycle.preStop 钩子
+        K->>C: 发送 SIGTERM
+        C->>C: 关连接池 / 刷盘 / 等待在途请求
+        K->>K: 等待宽限期（默认 30s）
+        K->>C: 超时未退出 → SIGKILL
+    end
+    K->>A: 上报 Pod 已终止
+    A->>A: 从 etcd 移除 Pod 对象
+```
+
+图解说明：
+
+- 注意 `par` 那一段：**摘除 Endpoints 与终止容器是并行的**，不是先摘干净再停，所以窗口期内仍可能有请求打进来——`preStop: sleep 5` 这类缓冲就是为这个窗口设计的。
+- `kubectl scale` 返回只代表「期望值写入成功」，**不代表 Pod 已经消失**，此时 `kubectl get pod` 还能看到 `Terminating`。
+- SIGTERM 处理不好是最常见的「缩容慢」原因：用 `sh -c` 包一层启动的进程收不到信号，只能等宽限期满被 SIGKILL。
+- `terminationGracePeriodSeconds` 设得过大（比如 300s）会让清空耗时很久，批量操作时要留意总耗时与 `--timeout` 的关系。
 
 ### 2.4 `--timeout` 的作用
 
@@ -196,6 +269,33 @@ kubectl delete hpa myapp -n pro
 kubectl scale deployment/myapp --replicas=0 -n pro
 ```
 
+```text
+HPA 与手动 scale 在抢同一个字段（Deployment.spec.replicas）
+
+  你 ──────► scale --replicas=0 ──────┐
+                                      ├──► Deployment.spec.replicas
+  HPA ─────► 按 CPU 指标算出目标副本 ──┘
+  （每 15s 调谐一次）
+
+  时间线：
+    t=0   你写 0          → replicas=0，Pod 开始终止
+    t=15s HPA 调谐         → 看到 CPU 指标，判定"需要 3 个"
+          HPA 写 3         → 控制器立刻补建 3 个 Pod  ← 白清一场
+    t=30s HPA 再调谐       → 又写 3 …
+
+  正确顺序：
+    ① 先 kubectl delete hpa myapp -n pro     （停止对手）
+    ② 再 kubectl scale ... --replicas=0      （清空才生效）
+    ③ 恢复时：先 scale 回目标值，再重建 HPA
+```
+
+图解说明：
+
+- HPA 不是「偶尔建议」，而是**周期性写同一个字段**的控制器，所以手动 scale 一定会被它覆盖回来。
+- 判断是否存在 HPA 很简单：`kubectl get hpa -n pro`；注意 HPA 也可能由 Helm/Operator 管理的流水线重新创建回来。
+- 除了 HPA，还有自定义 Operator、其他 GitOps 控制器（Argo CD 会把 drift 改回去）也会抢 `spec.replicas`，排查「清不干净」时要一并看。
+- 恢复顺序反过来：先手动 scale 到目标值确认服务正常，最后才把 HPA 建回来，否则 HPA 会按冷启动时的异常指标乱扩。
+
 ## 4. 典型示例（含输出说明）
 
 ```bash
@@ -294,6 +394,31 @@ kubectl rollout status deployment/myapp -n pro
 
 只有当「必须完全停止服务」时才用 scale 到 0，例如变更窗口期要防止写脏数据、或者要彻底释放节点资源。
 
+```text
+三个操作的「可用副本数」随时间变化（3 副本服务）
+
+scale --replicas=0        rollout restart           kubectl drain node
+─────────────────        ───────────────           ──────────────────
+副本                       副本                       副本
+ 3 ┤████                    3 ┤████████████            3 ┤██████
+ 2 ┤████                    2 ┤  ████  ████            2 ┤      ████
+ 1 ┤████                    1 ┤    ████  ██            1 ┤        ██
+ 0 ┤████▁▁▁▁▁▁▁             0 ┤                      0 ┤
+   └──────────►             └──────────►             └──────────►
+   瞬间归零 ❌                始终 ≥2 ✅               其他节点上仍有 2 ✅
+   流量完全中断               逐个替换，基本无感         本节点排空，服务不中断
+
+   全部 Pod 一起停             新起一个 → 停一个          把 Pod 迁到别的节点
+   历史版本保留               逐个滚动替换              节点腾空可维护
+```
+
+图解说明：
+
+- 三条曲线最本质的区别是**「可用副本数会不会掉到 0」**：只有 scale 到 0 会掉到 0，这就是它「必须完全停服」的原因。
+- 「冷重启」需求应该选 `rollout restart`——它逐个替换，多副本下业务基本无感，而 scale 0 再 scale 回来必然有一段真空期。
+- `drain` 是**节点级**操作，目标是让某台机器空出来，Pod 会被迁到别处，服务本身不受影响。
+- 常见误用：为了「让应用重新加载 ConfigMap」而 scale 到 0——正确做法是 `rollout restart`，不会造成停服。
+
 ### 6.2 与 PodDisruptionBudget 的关系
 
 **PDB 限制的是「自愿中断」的数量**。手动 `kubectl delete pod`、节点维护导致的驱逐都算自愿中断；而 scale 到 0 属于修改期望副本数，PDB **不会阻止**它——PDB 保护的是「同时被中断的 Pod 不超过某个数量」，不是「Pod 不能被缩容到 0」。
@@ -322,6 +447,28 @@ sudo crictl ps | grep myapp
 ```
 
 第 2 步如果长期有 Pod 处于 `Terminating`，说明优雅退出卡住；第 4 步如果 Endpoint 仍非空，说明有其他 Pod 匹配了同一个 selector（比如同 label 的另一个 Deployment），需要先理清标签归属。
+
+```mermaid
+flowchart TD
+    A[scale 到 0 执行完毕] --> B["① kubectl get deploy myapp -n pro<br/>READY 是否 0/0"]
+    B -->|不是 0/0| B1[期望值没写进去<br/>或 HPA 抢回去了]
+    B -->|0/0| C["② kubectl get pods -n pro -l app=myapp<br/>Pod 是否全部消失"]
+    C -->|有 Terminating| C1[优雅退出卡住<br/>查 preStop / SIGTERM / 宽限期]
+    C -->|空| D["③ kubectl get rs -n pro -l app=myapp<br/>ReplicaSet 副本是否也是 0"]
+    D -->|非 0| D1[Deployment 没同步过去<br/>查事件 ScalingReplicaSet]
+    D -->|0| E["④ kubectl get endpoints myapp -n pro<br/>Endpoints 是否为空"]
+    E -->|非空| E1[有别的 Pod 匹配同一 selector<br/>理清标签归属]
+    E -->|空| F["⑤ 登节点 crictl ps | grep myapp<br/>有无残留容器"]
+    F -->|有| F1[孤儿容器<br/>手工清理]
+    F -->|无| G[✅ 清空彻底完成]
+```
+
+图解说明：
+
+- 这五步是**由逻辑到物理**的顺序：期望值 → 控制器 → Pod 对象 → 网络入口 → 宿主机容器，每一步都比上一步更「底层」。
+- 第 ②③ 步的差别值得注意：Deployment 的 replicas=0 不代表 ReplicaSet 一定同步成功，事件里 `Scaled down replica set ... to 0` 才是控制器真正动作的证据。
+- 第 ④ 步是最容易被忽略的：Endpoints 非空意味着**流量还会打进来**，即使 Pod 都不见了，服务也可能报错。
+- 第 ⑤ 步是防御性核对：正常流程不会有残留容器，但如果之前有人用过 `--force --grace-period=0`，就可能留下孤儿。
 
 ### 6.4 批量清空时的保护措施
 
@@ -371,6 +518,34 @@ kubectl scale deployment/myapp --replicas=1 -n pro
 kubectl get pods -n pro -l app=myapp -w
 kubectl scale deployment/myapp --replicas=3 -n pro
 ```
+
+```mermaid
+sequenceDiagram
+    participant U as 你
+    participant D as Deployment
+    participant P as 新 Pod
+    participant SVC as Endpoints
+    participant M as 监控/上游
+    U->>D: scale --replicas=1
+    D->>P: 创建 1 个 Pod（用当前模板 = 停服期间可能已变更）
+    P->>P: 冷启动：JVM 预热 / 连接池建立 / 缓存加载
+    P-->>SVC: readinessProbe 通过 → 开始接流量
+    U->>M: 观察延迟、错误率、依赖连通性
+    M-->>U: 指标正常
+    U->>D: scale --replicas=3
+    D->>P: 补建 2 个 Pod
+    P-->>SVC: 陆续就绪
+    U->>M: 再次确认 QPS 与延迟
+    M-->>U: 稳定 → 恢复完成
+    Note over U,M: 最后才重建 HPA，否则它会按冷启动的异常指标乱扩
+```
+
+图解说明：
+
+- 恢复不是「一条命令就完事」：模板在停服期间可能被改过（镜像、ConfigMap），拉起来的是**新版本**，要确认这是想要的。
+- 分步恢复的核心是**控制流量冲击**：冷缓存 + 未预热的 JVM 会让第一个请求非常慢，全量拉起容易瞬间打满。
+- 依赖顺序不能颠倒：数据库、缓存、注册中心要在业务 Pod 之前起来，否则会看到一串连接失败。
+- **HPA 一定放在最后建**：恢复初期 CPU 通常飙高（预热期），HPA 看到会立刻扩到 max。
 
 ### 6.6 记录与可追溯
 
