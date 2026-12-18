@@ -9,6 +9,8 @@ source: OneNote 本地全文索引导出
 
 默认端口范围
 
+> **一句话**：Kubernetes 的 NodePort 默认落在 **30000-32767**（由 kube-apiserver 的 `--service-node-port-range` 决定），由 kube-proxy 在**所有节点**上转发；排查端口问题按「范围是否合规 → Endpoint 是否为空 → 防火墙 → kube-proxy」的顺序走。
+
 ## 1. 背景与是什么
 
 在 Kubernetes 里，「端口」是个高频出问题的点：服务访问不通、端口冲突、客户端连不上、负载均衡健康检查失败，很多时候排查到最后就是端口范围或端口映射没搞清。
@@ -60,6 +62,61 @@ spec:
 
 访问链路是：`客户端 → 节点IP:30080 → kube-proxy 规则 → Service 转发 → PodIP:8080`。
 
+```text
+端口三元组：谁在哪儿听
+
+  外部客户端                 节点（每台）              Service（集群内）         Pod
+      |                          |                           |                   |
+      |--- <节点IP>:30080 ------>|                           |                   |
+      |      nodePort            |                           |                   |
+      |                          |-- kube-proxy DNAT ------>|                   |
+      |                          |      ClusterIP:80        |                   |
+      |                          |        port              |--- PodIP:8080 --->|
+      |                          |                           |    targetPort     |
+      |                          |                           |                   |
+
+  port        ：Service 自己的端口，集群内访问 ClusterIP:port 用它
+  targetPort  ：流量最终落到 Pod 的哪个容器端口（可写端口号或容器端口 name）
+  nodePort    ：节点上监听的端口，只有 NodePort / LoadBalancer 才有意义
+
+  典型错配：容器里 nginx 听 8080，Service 写 targetPort: 80
+            → 连接能建立但没有响应 / 502
+```
+
+图解说明：
+
+- 三个端口处在链路的三个不同位置，**改任何一个都只影响那一段**，所以排查时先确认是哪一段断了。
+- `port` 只在集群内有意义；`nodePort` 才是外部入口；`targetPort` 必须与容器**实际监听**的端口一致。
+- 用端口 `name` 代替数字写 `targetPort`，可以让 Service 与容器端口解耦，改端口时不用两边同步改。
+
+### 2.1.1 端口范围在机器上的样子
+
+```text
+  节点端口空间 0 ────────────────────────────────────────────────── 65535
+
+  0 ─ 1023      特权端口（需 root）：sshd 22 / nginx 80 / https 443
+  1024 ─ 10259  控制面组件：kubelet 10250 / scheduler 10259 / controller 10257
+  2379 / 2380   etcd（仅 Master）
+  6443          kube-apiserver
+  ...
+  30000 ──────────────────────────────────────────────── 32767
+  │◄──────────── NodePort 默认区间（2768 个端口）───────────────►│
+  │   已分配：30080(myapp)  31234(myapp2)  30100(pay)          │
+  │   已分配：healthCheckNodePort（externalTrafficPolicy: Local） │
+  32768 ─ 65535  留给宿主机自定义服务
+
+  超出范围的报错：
+  The Service "myapp" is invalid: spec.ports[0].nodePort:
+  Invalid value: 8080: provided port is not in the valid range.
+  The range of valid ports is 30000-32767
+```
+
+图解说明：
+
+- 默认把 NodePort 放在 30000 以上，是为了**避开特权端口与常见服务端口**，既减少冲突也不需要 root 权限去监听。
+- 一个端口同一时刻只能被一个 Service 占用，显式指定时必须落在范围内且未被占用，否则创建/更新直接失败。
+- 区间只有 2768 个端口，大规模集群要提前做端口台账（按业务分号段），或者改用 Ingress 收敛入口。
+
 ### 2.2 nodePort 的分配机制
 
 NodePort 的分配由 apiserver 内置的端口分配器完成，规则是：
@@ -103,6 +160,32 @@ NodePort 的实际转发由每台节点上的 **kube-proxy** 负责：
 
 - iptables 模式：在 nat 表的 PREROUTING/OUTPUT 链上生成规则，把 `<节点IP>:<nodePort>` 的流量 DNAT 到后端 Pod；
 - IPVS 模式：创建一个虚拟服务（类似 LVS），把 nodePort 作为 virtual service 的端口，性能更好、规则更清晰。
+
+```mermaid
+sequenceDiagram
+    participant C as 外部客户端
+    participant N1 as 节点 A（有 Pod）
+    participant N2 as 节点 B（无 Pod）
+    participant KP as kube-proxy（每节点）
+    participant P as Pod（目标）
+    Note over C,P: 场景一：连到有 Pod 的节点
+    C->>N1: <节点A IP>:30080
+    N1->>KP: PREROUTING → KUBE-NODEPORTS
+    KP->>P: DNAT 到 PodIP:8080（可能做 SNAT）
+    P-->>C: 响应
+    Note over C,P: 场景二：连到没有 Pod 的节点（默认 externalTrafficPolicy: Cluster）
+    C->>N2: <节点B IP>:30080
+    N2->>KP: KUBE-NODEPORTS 同样命中
+    KP->>P: 跨节点转发到 PodIP:8080（源 IP 被 SNAT 丢失）
+    P-->>C: 响应
+    Note over C,P: 改成 Local 后，节点 B 上没有本地 Pod → 连接被拒绝
+```
+
+图解说明：
+
+- 默认 `externalTrafficPolicy: Cluster` 下，**任意节点 IP:nodePort 都能访问**，因为 kube-proxy 会跨节点转发——这解释了「我连了一个没有 Pod 的节点也能通」。
+- 代价是跨节点转发会做 SNAT，**客户端源 IP 丢失**，日志里看到的来源变成节点 IP。
+- 改 `Local` 可保留源 IP，但没本地 Pod 的节点会直接拒绝连接，必须配合 LB 健康检查或客户端重试。
 
 **关键点：只要集群里存在一个 NodePort Service，所有节点（包括没有该 Pod 的节点）都会监听/转发这个 nodePort**（默认 `externalTrafficPolicy: Cluster`）。这是 NodePort 最大的特点，也是很多「为什么我连了一个没有 Pod 的节点也能访问」的疑问的答案。
 
@@ -334,7 +417,40 @@ NodePort 默认对所有能路由到节点的客户端开放。生产环境务�
 | hostPort 容器 | 用户指定 | 所在节点 | 不受 NodePort 范围限制 |
 | Ingress Controller | 80 / 443 | 入口节点 | 通常通过 NodePort 或 LoadBalancer 对外 |
 
-排查「连不上」时，先判断目标端口属于哪一类，再决定用什么工具验证。
+```text
+集群端口全景（按暴露面分层，具体数值随版本与安装方式变化）
+
+  ┌─ 公网 / 外部可路由 ────────────────────────────────────────┐
+  │  NodePort  30000-32767   每台节点   ★本文讨论范围             │
+  │  Ingress   80 / 443      入口节点   通常经 NodePort/LB 暴露  │
+  │  LoadBalancer 端口       由云厂商分配                        │
+  └─────────────────────────────────────────────────────────────┘
+  ┌─ 仅控制面节点 ─────────────────────────────────────────────┐
+  │  kube-apiserver 6443    所有 kubectl 请求入口，必须可达且受控  │
+  │  etcd 2379 / 2380       2379 客户端访问，2380 节点间同步       │
+  │  kube-scheduler 10259   健康检查接口                          │
+  │  kube-controller-manager 10257  健康检查接口                  │
+  └─────────────────────────────────────────────────────────────┘
+  ┌─ 每台节点 ─────────────────────────────────────────────────┐
+  │  kubelet 10250          节点代理，权限高，禁止暴露公网         │
+  │  hostPort / hostNetwork 端口  用户指定，不受 NodePort 限制    │
+  └─────────────────────────────────────────────────────────────┘
+  ┌─ 仅集群内部（Pod 网段）─────────────────────────────────────┐
+  │  CoreDNS 53             集群 DNS                            │
+  │  Service ClusterIP:port 虚拟 IP，仅集群内可达                │
+  └─────────────────────────────────────────────────────────────┘
+
+  判断顺序：目标端口在哪一层 → 用对应工具验证
+    外部 → curl / 浏览器 + 防火墙检查
+    节点 → ss -lntp / iptables -t nat -L / ipvsadm -ln
+    集群内 → kubectl exec 进 Pod 访问 ClusterIP:port
+```
+
+图解说明：
+
+- 把端口按「暴露面」分层后，很多「连不上」的问题一眼就能定位到该查哪一层。
+- 需要重点保护的是 kubelet 10250 与 apiserver 6443：前者权限极高，绝不能暴露到公网。
+- 集群内部端口（ClusterIP、CoreDNS）只能在 Pod 里验证，在节点上 curl 往往测不到。
 
 ### 6.2 排查端口问题的标准流程
 
@@ -389,6 +505,33 @@ kubectl port-forward svc/myapp 8888:80 -n pro
 - 端口冲突风险显著上升，调度到同一节点的多个 hostNetwork Pod 监听同端口会启动失败；
 - 常见于需要节点网络能力的组件（部分 CNI 插件、监控采集器、Ingress Controller）。
 
+```text
+三类「占用节点端口」的方式（排查端口冲突时必须一起看）
+
+  ① NodePort（Service 管理）
+     范围 30000-32767（可改），kube-proxy 在【所有节点】上转发
+     冲突报错：provided port is already allocated
+
+  ② hostPort（Pod 声明）
+     任意端口，不受 NodePort 范围限制，只在【该 Pod 所在节点】生效
+     冲突表现：Pod 调度不到 / 启动失败；同一节点两个同 hostPort 的 Pod 无法共存
+     副作用：会干扰调度器对端口资源的判断，官方一般不推荐
+
+  ③ hostNetwork: true（Pod 直接用宿主机网络栈）
+     容器监听什么端口就占什么端口，完全绕过 kube-proxy
+     常见于 CNI 插件、监控采集器、Ingress Controller
+     不能再叠加 hostPort；同节点多个 hostNetwork Pod 监听同端口会失败
+
+  排查口诀：ss -lntp 看监听 → 确认是谁（进程 / kube-proxy / 容器）
+            → 判断属于 ①②③ 哪一类 → 对应改 Service / 改 Pod / 换节点
+```
+
+图解说明：
+
+- 三者的共同点是「都会占用节点端口空间」，所以排查冲突时只看 Service 是会漏判的。
+- NodePort 是**全节点**生效，hostPort/hostNetwork 只在**单节点**生效，后者更容易出现「换个节点就好了」的诡异现象。
+- 生产上优先用 Service + Ingress，让节点端口的占用尽量集中在少数几个入口组件上。
+
 也就是说，**NodePort 范围之外，还有 hostNetwork 与 hostPort 这两类「抢占节点端口」的来源**，排查端口占用时要把它们一并算进去。
 
 ### 6.5 端口规划的建议
@@ -408,6 +551,40 @@ NodePort 范围只是集群网络配置的一小块，实际规划时还要一�
 - **节点网段**：物理网络已规划的地址段。
 
 三者与 NodePort 一起构成集群的网络设计。任何一项改动都要评估对存量服务的影响，尤其是 Service CIDR 变更几乎等同于「重建集群」，**不要在运行中的集群上随意修改**。
+
+```mermaid
+flowchart TD
+    A[访问 NodePort 不通] --> B{报错发生在哪一层?}
+    B -->|创建 Service 就失败| C{报的是什么?}
+    C -->|not in the valid range| D[nodePort 超出 30000-32767<br/>改端口或改 apiserver 参数]
+    C -->|already allocated| E[端口被其他 Service 占用<br/>换端口或让集群自动分配]
+    B -->|创建成功但连不上| F{Endpoint 里有东西吗?}
+    F -->|空| G[selector 选不到 Pod<br/>kubectl get endpoints / 核对 labels]
+    F -->|有| H{节点上端口被接管了吗?}
+    H -->|没有| I[kube-proxy 异常<br/>查 kube-proxy Pod 日志与模式]
+    H -->|有| J{防火墙/安全组放行了吗?}
+    J -->|没放行| K[firewall-cmd / 云安全组放行该端口]
+    J -->|放行了| L{容器真的在监听 targetPort 吗?}
+    L -->|没有| M[kubectl exec 进 Pod 用 ss -lntp 确认<br/>targetPort 写错是最常见原因]
+    L -->|有| N[检查 NetworkPolicy / 多网卡路由不对称]
+    B -->|只有某几个节点能访问| O[节点是否 Ready / kube-proxy 是否在该节点运行]
+    B -->|改了范围不生效| P[apiserver 只在启动时读参数<br/>必须重启；多控制面要保持一致]
+    D --> Q[复测 curl -I http://节点IP:nodePort/]
+    E --> Q
+    G --> Q
+    I --> Q
+    K --> Q
+    M --> Q
+    N --> Q
+    O --> Q
+    P --> Q
+```
+
+图解说明：
+
+- 分叉点是「创建失败」还是「创建成功连不上」，前者只可能是范围或占用问题，后者要逐层往下查。
+- Endpoint 为空是最高频的原因：**端口通了但没有后端**，表现为连接被拒或超时，而不是 404。
+- 越往后越偏向环境问题（防火墙、NetworkPolicy、路由），所以先确认前四层再动网络配置。
 
 ## 7. 小结
 

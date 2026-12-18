@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # JavaScript<E4Xa>
 
+> **一句话**：E4X 把 XML 提升为语言的原生类型，让「写 XML 像写对象字面量、查 XML 像读属性」；它是 ECMA-357 的可选扩展，今天几乎无人支持，但作为「语言级文档模型」的设计案例仍然值得理解。
+
 ## 一、背景：E4X 是怎么来的
 
 2002 年，由 BEA Systems 为首的几家公司建议为 ECMAScript 增加一项扩展，以便在这门语言中添加原生的 XML 支持。2004 年 6 月，E4X（ECMAScript for XML）以 ECMA-357 标准的形式发布；2005 年 12 月又发布了修订版。E4X 本身不是一门语言，它只是 ECMAScript 语言的可选扩展。就其本身而言，E4X 为处理 XML 定义了新的语法，也定义了特定于 XML 的对象。
@@ -57,6 +59,28 @@ doc.item[0].toString();   // "only one"
 
 **输出说明**：`typeof` 对 XML 与 XMLList 都返回 `"xml"`，所以不能靠 `typeof` 区分二者；判断数量要用 `length()`，取单个要用下标。
 
+```mermaid
+flowchart TD
+    A[一段 E4X 代码里的值] --> B{typeof 是什么?}
+    B -->|总是 "xml"| C{instanceof 谁?}
+    C -->|XMLList| D["一组节点<br/>length() 看数量<br/>可 for each 遍历"]
+    C -->|XML| E["单个节点<br/>nodeKind() 看种类"]
+    D --> F{有几项?}
+    F -->|0 项| G[空列表: 取下标得到 undefined]
+    F -->|1 项| H[仍然要写 [0] 才是 XML]
+    F -->|多项| I[下标或谓词再筛选]
+    E --> J{是元素吗?}
+    J -->|是| K[有子元素 / 特性 / 文本]
+    J -->|不是| L[可能是 text / comment<br/>processing-instruction / attribute]
+    H --> M[只有下标取值才落到单个 XML]
+```
+
+图解说明：
+
+- `typeof` 对两者都返回 `"xml"`，这是 E4X 最反直觉的一点：区分只能靠 `instanceof` 和「有没有 `length()` 语义」。
+- `x.item` 永远是 XMLList，哪怕只有一个匹配项，所以「取第一个」必须写成 `x.item[0]`。
+- 单个节点内部再靠 `nodeKind()` 区分元素、文本、注释、处理指令与特性。
+
 ### 2.2 字面量语法
 
 E4X 的 XML 字面量直接写在代码里，不需要引号：
@@ -92,6 +116,41 @@ greeting.toString();     // "Hello, Nicholas!"
 
 - 字面量是**编译期**构造的，因此书写非法 XML（如标签不匹配）会导致脚本**语法错误**（无法通过解析），而不是运行时异常。
 
+```text
+一份 XML 字面量在引擎眼里是什么
+
+源码:   var order = <order id="1001">
+                       <item name="book" price="59"/>
+                       <item name="pen"  price="5"/>
+                     </order>;
+
+编译期: XML 解析器按 XML 规则解析这段「无引号代码」
+        ├─ 标签必须匹配, 特殊字符要写实体 (&lt; &amp; ...)
+        ├─ 不合法 → 直接语法错误, 脚本根本不执行
+        └─ 合法   → 生成 XML 对象, 挂到变量 order 上
+
+运行时对象:
+  order            ──> XML  (nodeKind = "element", name = order)
+    ├─ @id         ──> XML  (nodeKind = "attribute", 值 "1001")
+    ├─ item        ──> XMLList (2 项)
+    │    ├─ [0]    ──> XML  <item name="book" price="59"/>
+    │    │    ├─ @name  "book"
+    │    │    └─ @price "59"
+    │    └─ [1]    ──> XML  <item name="pen" price="5"/>
+    │         ├─ @name  "pen"
+    │         └─ @price "5"
+    └─ (空白文本节点是否保留, 由 XML.ignoreWhitespace 决定)
+
+嵌入表达式:
+  <msg>Hello, {name}!</msg>   →  花括号内按 JS 求值后写回文档
+```
+
+图解说明：
+
+- 字面量里的内容走的是 XML 规则而不是 JS 规则，所以实体转义、标签闭合都按 XML 要求来，非法写法在**编译期**就失败。
+- 特性（`@id`）与子元素（`item`）在对象模型里是并列的访问入口，这就是为什么 `order.@id` 和 `order.item` 语法形式一致。
+- `{表达式}` 是字面量与普通 JS 代码之间的桥，动态内容靠它注入；但用户输入直接拼进来会破坏文档结构。
+
 ### 2.3 访问元素、特性与后代
 
 E4X 的访问语法与对象属性访问高度统一：
@@ -122,6 +181,36 @@ doc.user[0].@*.length();    // 1（该元素上所有特性的数量）
 ```
 
 **输出说明**：依次得到 2、`1`、`张三`、2、`李四`、1。注意 `doc..name` 用的是「后代」操作符 `.`，它把整棵子树都算上，这正是 E4X 相比 DOM 最省事的地方。
+
+```text
+访问语法与「在树上走多远」的对照
+
+文档:  <root>
+         <user id="1"><name>张三</name></user>
+         <user id="2"><name>李四</name></user>
+       </root>
+
+语法            走多远            匹配结果
+---------------------------------------------------------------
+doc.user        直接子元素        2 个 <user>
+doc.*           全部直接子元素    2 个 <user>(通配)
+doc..name       全部后代          2 个 <name>(跨层!)
+doc..*          全部后代元素      4 个
+doc.user[0].@id 特性              "1"
+doc.user[0].@*  该元素全部特性    1 个
+doc.child("item") 等价于 doc.item  按名取子元素
+doc.children()  全部子节点        含文本/注释, 不只是元素
+
+DOM 里要写递归才能做到的事, E4X 一行:
+  「找出所有 name 元素的文本」 →  doc..name
+  「找出 id=1 的 user」        →  doc.user.(@id == "1")
+```
+
+图解说明：
+
+- `.` 与 `..` 的差别就是「直接子」与「任意后代」，等价于 XPath 的 `/` 与 `//`。
+- `@` 前缀专用于特性，`@*` 一次取全部特性，这是它与 XPath 最像也最顺手的地方。
+- `children()` 返回的是**全部子节点**（含文本与注释），与只含元素的 `x.*` 不同，做「数一数有几个元素」时别用错。
 
 ### 2.4 节点类型与内容判断
 
@@ -163,6 +252,33 @@ xml.toXMLString();    // "<root><item>Hello</item></root>"（完整序列化）
 - `toXMLString()`：返回**完整的 XML 序列化文本**（包含标签与特性）。
 
 当 XML 对象被用在需要字符串的上下文（如字符串拼接、`alert()`）时会自动调用 `toString()`，因此很容易在「想输出标记」的地方得到「只有文本」的结果。要输出完整 XML，务必显式调用 `toXMLString()`。
+
+```text
+toString() 与 toXMLString() —— 以及 XML / XMLList 的差异
+
+对象                    toString()              toXMLString()
+-------------------------------------------------------------
+<root><item>Hello</item></root>
+  (单个 XML)            "Hello"                 "<root><item>Hello</item></root>"
+
+<item>a</item><item>b</item>
+  (XMLList)             "ab"(各项文本拼接)       "<item>a</item><item>b</item>"
+
+<root/>  空元素         ""                      "<root/>"
+
+上下文自动转换:
+  alert(xml)            → 走 toString()   → 只有文本, 标记全丢
+  "" + xml              → 走 toString()   → 同上
+  JSON.stringify?       → 取决于序列化实现, 不要指望
+
+记住: 想要「带标签的完整文本」永远显式写 toXMLString()
+```
+
+图解说明：
+
+- 两个方法名字接近但语义完全不同：一个是「字符串值」（文本），一个是「序列化结果」（标记）。
+- XMLList 的 `toString()` 会把各项文本直接拼接起来，既不是 JSON 数组也不是完整文档，最容易产生意外输出。
+- 隐式字符串转换无处不在（拼接、`alert`、模板字符串），所以「输出标记」这件事必须显式声明，不能靠上下文。
 
 ### 2.6 命名空间
 
@@ -345,6 +461,28 @@ doc.children().length();    // 忽略空白后只剩 1 个子元素
 - DOM 修改节点必须手动插入文档树，E4X 修改就地生效，不需要「插入」这一步。
 - 反过来，DOM 的优势在于**所有环境都支持**、且与 HTML 页面共用同一套 API；E4X 只能作用于 XML，且引擎支持极为有限。
 
+```mermaid
+flowchart LR
+    A[同一个需求<br/>取 price>10 的条目] --> B[DOM 写法]
+    A --> C[E4X 写法]
+    B --> B1[getElementsByTagName 拿集合]
+    B1 --> B2[for 循环遍历]
+    B2 --> B3[getAttribute 转数字判断]
+    B3 --> B4[push 进结果数组]
+    B4 --> B5[再遍历结果数组渲染]
+    C --> C1["doc.item.(@price > 10)"]
+    C1 --> C2[直接得到 XMLList]
+    C2 --> C3[for each 遍历渲染]
+    D[修改节点] --> E[DOM: 创建 + 设置 + appendChild<br/>必须手动插入文档树]
+    D --> F[E4X: doc.item[0].@id = '2'<br/>就地生效]
+```
+
+图解说明：
+
+- DOM 的思路是「先取集合、再逐个判断、最后自己收集」，E4X 的思路是「把条件写进路径」，表达力差距主要体现在这一步。
+- DOM 的修改必须手动把节点插回文档树，E4X 的赋值就地生效，这省掉了大量样板代码。
+- 但 DOM 换来的是通用性：同一套 API 能处理 HTML 文档，且所有现代环境都支持——工程上这一点远胜过表达力。
+
 ## 三、典型示例：处理一份订单 XML
 
 ```js
@@ -421,6 +559,35 @@ if (doc.getElementsByTagName("parsererror").length > 0) {
 ```
 
 **输出说明**：与 E4X 版本相比，DOM 版本更冗长，但它是所有现代浏览器都支持的标准方案。
+
+```mermaid
+mindmap
+  root((E4X 的今天))
+    曾支持过
+      Firefox 早期版本
+      ActionScript 3 / Flex
+      部分服务端引擎如 Rhino
+    现实约束
+      ECMA-357 可选扩展
+      不支持引擎里直接语法错误
+      必须与普通脚本拆分文件
+      现代浏览器基本移除
+    替代方案
+      解析 → DOMParser
+      序列化 → XMLSerializer
+      查询 → querySelectorAll / XPath
+      遍历修改 → 标准 DOM API
+      数据交换 → JSON
+    保留价值
+      语言级文档模型的设计案例
+      读懂老代码与 Flex 遗留项目
+```
+
+图解说明：
+
+- E4X 的「退出历史」不是技术失败，而是「XML 不再是 Web 传输主角」与「可选扩展维护成本」共同作用的结果。
+- 它在不支持的引擎里表现为**语法错误**而非运行时失败，这意味着混用时必须把含字面量的代码拆到独立文件。
+- 替代方案的映射是一一对应的：E4X 的每个便利操作都有标准 DOM 的等价物，只是更冗长。
 
 ## 五、常见问题与注意事项
 

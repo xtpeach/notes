@@ -33,6 +33,41 @@ date -s "20200326 20:16:00"
 
 ---
 
+> **一句话**：更新时间必须按「先定时区 → 再同步时钟 → 最后写回硬件时钟」的顺序；只同步不定时区，时钟是准的但显示仍差 8 小时。
+
+## 两个时钟、时区与 NTP 的全景
+
+```mermaid
+flowchart LR
+    subgraph 硬件层
+      RTC[硬件时钟 RTC<br/>主板电池维持<br/>hwclock -r]
+    end
+    subgraph 内核层
+      SYS[系统时钟<br/>内核按 UTC 计时<br/>date 读的是它]
+    end
+    subgraph 时区层
+      TZ[/etc/localtime<br/>指向 zoneinfo/Asia/Shanghai]
+    end
+    subgraph NTP 层
+      N[NTP 服务器<br/>ntp1.aliyun.com]
+      C[chronyd / ntpd / ntpdate]
+    end
+    RTC -->|开机时 --hctosys<br/>读入初始值| SYS
+    SYS -->|关机或 clock -w<br/>--systohc 写回| RTC
+    N -->|UDP 123 报文| C
+    C -->|step 跳变 或 slew 渐进| SYS
+    SYS --> T1[UTC 绝对时间]
+    TZ --> T2[本地时间偏移 +08:00]
+    T1 --> D[date 显示的本地时间]
+    T2 --> D
+```
+
+图解说明：
+
+- 系统时钟本身按 UTC 计时，**时区只影响显示**；所以「时间不准」有两种完全不同的病因：时钟偏了，或时区配错了。
+- 硬件时钟与系统时钟开机时同步一次，之后各走各的；`clock -w` 的作用就是把调好的系统时间固化到 RTC，避免下次开机回到旧值。
+- NTP 层负责把系统时钟拉准；`ntpdate` 是跳变（一次到位），`chronyd` 默认是渐进调整（应用几乎无感）。
+
 ## 一、背景：服务器时间为什么重要
 
 Linux 服务器的时间不是"看着准就行"的问题，它直接参与系统的正常运行：
@@ -79,6 +114,39 @@ ls /usr/share/zoneinfo/Asia/
 
 在 RHEL/CentOS 7 及以后、Ubuntu 16.04 及以后，普遍使用 `timedatectl` 管理，它会同时维护 `/etc/localtime` 和 `/etc/timezone`（Debian 系）。
 
+### 2.2.1 时区是怎么决定「显示什么」的
+
+```text
+/usr/share/zoneinfo/            ← tzdata 包提供的时区数据库
+├── Asia/
+│   ├── Shanghai                ← UTC+8
+│   ├── Tokyo                   ← UTC+9
+│   └── Kolkata                 ← UTC+5:30
+├── Europe/London
+└── UTC
+
+/etc/localtime  ──(符号链接)──▶ /usr/share/zoneinfo/Asia/Shanghai
+                 或（实体文件拷贝）
+
+内核按 UTC 走时 ──┐
+                  ├─▶ 本地时间 = UTC + 时区偏移
+时区偏移 +08:00 ──┘
+
+举例：系统时钟 UTC = 12:16
+  /etc/localtime → Asia/Shanghai  → date 显示 20:16 CST   ✓
+  /etc/localtime → UTC            → date 显示 12:16 UTC   ✗ 差 8 小时
+  /etc/localtime → America/New_York → date 显示 07:16 EDT ✗ 差 13 小时
+
+关键结论：ntpdate 同步的是 UTC 绝对时间，时钟会被修正为正确值；
+          显示对不对，取决于 /etc/localtime 指向哪里。
+```
+
+图解说明：
+
+- 时区文件只是「偏移量 + 夏令时规则」的数据，本质是一张换算表，不含任何时间信息。
+- 这就是原文强调「不改时区就同步不对」的原因：时钟已经准了，但换算表用错了，`date` 显示自然不对。
+- 判断时区是否正确最快的办法是看 `date` 输出里的时区缩写（`CST`）与 `timedatectl` 的 `Time zone` 行，不要只看 `ls -l /etc/localtime`（实体文件时看不到指向）。
+
 ### 2.3 NTP 与时间同步机制
 
 NTP（Network Time Protocol，网络时间协议）通过与上游时间服务器交换带时间戳的报文，估算网络往返延迟并修正本机时钟。它的目标是让本机时间与标准时间保持在很小的误差内（通常局域网内可到毫秒级）。
@@ -104,6 +172,61 @@ Linux 上实现 NTP 的常见组件：
 - 如果 `/etc/localtime` 仍指向 `UTC` 或 `America/New_York`，那么时钟本身是准的，显示出来却差 8 小时甚至更多。
 
 所以正确顺序是：**先定时区，再做时间同步，最后确认显示正确**。
+
+### 2.4.1 一次 NTP 同步的时序
+
+```mermaid
+sequenceDiagram
+    participant C as 本机 ntpdate / chronyd
+    participant S as NTP 服务器<br/>ntp1.aliyun.com UDP 123
+    Note over C: 本机时间 T1，记录发送时刻
+    C->>S: 报文（带 T1）
+    S->>S: 收到时刻 T2，发送时刻 T3
+    S-->>C: 应答（带 T1 T2 T3）
+    Note over C: 收到时刻 T4
+    Note over C: 往返延迟 = (T4 − T1) − (T3 − T2)<br/>时钟偏移 offset ≈ ((T2 − T1) + (T3 − T4)) / 2
+    alt 偏移很大
+        C->>C: step 跳变：直接把系统时钟改到正确值<br/>日志可能出现「时间倒流」
+    else 偏移在阈值内
+        C->>C: slew 渐进：微调频率慢慢追上<br/>应用几乎无感
+    end
+```
+
+图解说明：
+
+- NTP 不是简单地「问一下现在几点」，而是用**四个时间戳**估算出网络往返延迟并扣除它，从而得到更准的偏移量。
+- 往返延迟不对称（去程慢回程快）时估算会有误差，所以用多个上游源、选延迟低的源能提高精度。
+- 跳变与渐进的区别决定了业务影响：偏差大时一次性跳变会让日志时间戳倒流、定时任务提前或延后，生产环境更推荐渐进。
+
+### 2.4.2 step 与 slew 的行为对比
+
+```text
+时间轴（真实时间从左到右）
+
+step 跳变（ntpdate / chronyc makestep）
+  本机:  10:00:00  10:00:01  10:00:02
+                              ↓ 瞬间跳 +1 小时
+         11:00:03  11:00:04  11:00:05
+  现象:  日志时间戳倒流 / 重复
+         超时判定提前失效（基于时间差的锁、连接池）
+         cron 可能漏跑或重复执行
+
+slew 渐进（ntpd / chronyd 默认）
+  本机:  10:00:00  10:00:01.05  10:00:02.10  10:00:03.16 ...
+                          ↑ 每秒多走一点点，速率变化极小
+  现象:  应用无感，逐步追上正确时间
+         代价: 偏差很大时收敛需要一段时间
+
+选择建议:
+  初次部署 / 偏差极大 / 离线环境 → 先 step 一次到位
+  生产环境持续运行             → 用 chronyd 渐进
+```
+
+图解说明：
+
+- 跳变的风险不在于时钟本身，而在于**依赖时间差的应用**：分布式锁过期、连接池超时、日志聚合的告警窗口都可能误判。
+- 渐进调整通过微调时钟频率来追赶，速率变化极小，绝大多数应用察觉不到，但偏差极大时收敛较慢。
+- 实践上的折中是：先用 `chronyc makestep` 一次性拉平，再交给 `chronyd` 持续渐进维护。
 
 ## 三、详细用法
 

@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # JavaScript<简介>
 
+> **一句话**：JavaScript 是运行在宿主环境（主要是浏览器）里的脚本语言，由 ECMAScript 语言核心 + DOM + BOM 三部分组成；名字里的 "Java" 只是 1995 年的一次市场借势。
+
 ## 背景：JavaScript 是什么，为什么会有它
 
 JavaScript 诞生于 1995 年。当时，它的主要目的是处理以前由服务器端语言（如 Perl）负责的一些输入验证操作。在 JavaScript 问世之前，必须把表单数据发送到服务器端才能确定用户是否没有填写某个必填域、是否输入了无效的值。Netscape Navigator 希望通过 JavaScript 来解决这个问题。在人们普遍使用电话拨号上网的年代，能够在客户端完成一些基本的验证任务绝对是令人兴奋的。毕竟，拨号上网的速度之慢，导致了与服务器的每一次数据交换事实上都成了对人们耐心的一次考验。
@@ -31,6 +33,24 @@ JavaScript 从一个简单的输入验证器发展成为一门强大的编程语
 
 第二年，ISO/IEC（International Organization for Standardization and International Electrotechnical Commission，国际标准化组织和国际电工委员会）也采用了 ECMAScript 作为标准（即 ISO/IEC 16262）。自此以后，浏览器开发商就开始致力于将 ECMAScript 作为各自实现的基础，也在不同程度上取得了成功。
 
+```mermaid
+flowchart LR
+    A[1995 LiveScript<br/>为 Navigator 2 开发] --> B[发布前改名 JavaScript<br/>借势 Java 营销]
+    B --> C[1996 微软 IE3 内置 JScript<br/>两种实现并存 无标准]
+    C --> D[1997 ECMA-262 第 1 版<br/>TC39 标准化 ECMAScript]
+    D --> E[1998 ISO/IEC 16262<br/>成为国际标准]
+    E --> F[2009 第 5 版<br/>JSON 严格模式 高级属性]
+    F --> G[ES2015 起按年发布<br/>通称 ES6+]
+    C -.浏览器大战.-> H[W3C 制定 DOM<br/>HTML5 收纳 BOM]
+    H --> G
+```
+
+图解说明：
+
+- 整条主线的驱动力是「分裂」：JavaScript 与 JScript 两套实现并存，才逼出了 ECMA 标准化；标准统一后，语言才有可能按年稳定演进。
+- 虚线那条支线是「能力层」的演进：DOM 由 W3C 标准化、BOM 由 HTML5 收纳，与语言核心是两条独立的线。
+- 起点是「客户端表单校验」，终点是通用编程语言——理解这一点，就能明白为什么 ECMAScript 本身不定义输入输出，而要把 I/O 交给宿主。
+
 ## 二、JavaScript 的实现：三个组成部分
 
 虽然 JavaScript 和 ECMAScript 通常都被人们用来表达相同的含义，但 JavaScript 的含义却比 ECMA-262 中规定的要多得多。一个完整的 JavaScript 实现应该由下列三个不同的部分组成：
@@ -47,6 +67,25 @@ JavaScript 从一个简单的输入验证器发展成为一门强大的编程语
 | DOM | W3C / WHATWG | 文档（HTML/XML）的节点树与操作接口 | 依赖宿主提供文档 |
 | BOM | 无统一标准，HTML5 部分收录 | 浏览器窗口、地址栏、屏幕、弹窗等 | 强依赖浏览器 |
 
+```mermaid
+flowchart TD
+    J[一个完整的 JavaScript 实现] --> E[ECMAScript 核心<br/>由 ECMA-262 定义]
+    J --> D[DOM 文档对象模型<br/>由 W3C / WHATWG 定义]
+    J --> B[BOM 浏览器对象模型<br/>无完整标准 HTML5 部分收录]
+    E --> E1[语法 类型 语句<br/>关键字 操作符 对象]
+    D --> D1[把文档映射成节点树<br/>增 删 改 查 节点]
+    B --> B1[window location navigator<br/>screen history 弹窗]
+    E -.与宿主无关.-> H[可移植到 Node<br/>浏览器等任何宿主]
+    D --> H2[必须有文档才能用]
+    B --> H3[强依赖具体浏览器]
+```
+
+图解说明：
+
+- ECMAScript 是「语言本身」，它不定义输入输出，所以同一份核心可以跑在浏览器、Node 等完全不同的宿主里。
+- DOM 与 BOM 是宿主附加的能力层：前者依赖文档，后者依赖浏览器窗口；换宿主（Node）这两块就不存在了。
+- 判断某个 API 属于哪一层，决定了它「能不能移植、要不要做浏览器兼容」：越靠 ECMAScript 越安全，越靠 BOM 差异越大。
+
 ### 2.1 ECMAScript
 
 由 ECMA-262 定义的 ECMAScript 与 Web 浏览器没有依赖关系。实际上，这门语言本身并不包含输入和输出定义。ECMA-262 定义的只是这门语言的基础，而在此基础之上可以构建更完善的脚本语言。我们常见的 Web 浏览器只是 ECMAScript 实现可能的宿主环境之一。宿主环境不仅提供基本的 ECMAScript 实现，同时也会提供该语言的扩展，以便语言与环境之间对接交互。而这些扩展——如 DOM，则利用 ECMAScript 的核心类型和语法提供更多更具体的功能，以便实现针对环境的操作。其他宿主环境包括 Node（一种服务端 JavaScript 平台）和 Adobe Flash。
@@ -60,6 +99,31 @@ JavaScript 从一个简单的输入验证器发展成为一门强大的编程语
 - 保留字
 - 操作符
 - 对象
+
+```mermaid
+mindmap
+  root((ECMAScript 语言核心))
+    语法
+      表达式与语句
+      严格模式
+      模块
+    类型
+      原始类型
+      引用类型
+    操作符
+    关键字与保留字
+    内置对象
+      Object
+      Array
+      JSON
+      Promise
+```
+
+图解说明：
+
+- 这张脑图就是 ECMA-262 的「目录」：标准只规定这些内容，I/O、文件、网络、DOM 都不在其中。
+- 越靠近中心的部分（语法、类型）越稳定、各引擎一致；越靠外的部分（内置对象的新增方法）越依赖引擎版本。
+- 排查「某语法能不能用」时，先问它属于这张图的哪一层：语法层要靠构建期转译，内置对象层通常用 Polyfill 补齐即可。
 
 ECMAScript 就是对实现该标准规定的各个方面内容的语言的描述。JavaScript 实现了 ECMAScript，Adobe ActionScript 同样也实现了 ECMAScript。
 
@@ -182,6 +246,20 @@ DOM3 级则进一步扩展了 DOM，引入了以统一方式加载和保存文�
 
 > 注意：在阅读 DOM 标准的时候，可能会看到 DOM0 级（DOM Level 0）的字眼。实际上，DOM0 级标准是不存在的；所谓 DOM0 级只是 DOM 历史坐标中的一个参照点而已。具体说来，DOM0 级指的是 Internet Explorer 4.0 和 Netscape Navigator 4.0 最初支持的 DHTML。今天口语里说的“DOM0 事件”，通常指 `element.onclick = fn` 这种直接赋值的事件处理方式，以区别于 `addEventListener` 的“DOM2 事件”。
 
+```mermaid
+flowchart LR
+    L0[DOM0 参照点<br/>IE4 与 Navigator4 的 DHTML<br/>无正式标准] --> L1[DOM1 1998<br/>Core 与 HTML 两模块<br/>只解决表示文档结构]
+    L1 --> L2[DOM2<br/>Views Events Style<br/>Traversal and Range]
+    L2 --> L3[DOM3<br/>Load and Save<br/>Validation 核心扩展]
+    L1 --> M[其他语言专用 DOM<br/>SVG MathML SMIL XUL]
+```
+
+图解说明：
+
+- DOM1 的目标只有「把文档表示成树」，DOM2 才开始叠加交互能力（事件、样式、遍历），DOM3 再补上序列化与校验。
+- 每一级都是「在上一级基础上叠加模块」，不是推翻重来，所以老 API 一直有效。
+- DOM0 那一格是虚的：它没有标准文档，只是为了给「浏览器各自实现的 DHTML」一个历史坐标。
+
 #### 2.2.3 其他 DOM 标准
 
 除了 DOM 核心和 DOM HTML 接口之外，另外几种语言还发布了只针对自己的 DOM 标准。下面列出的语言都是基于 XML 的，每种语言的 DOM 标准都添加了特定语言相关的新方法和新接口：
@@ -215,6 +293,26 @@ Internet Explorer 3 和 Netscape Navigator 3 有一个共同的特色，那就�
 - 像 XMLHttpRequest 和 IE 的 ActiveXObject 这样的自定义对象。
 
 由于没有 BOM 标准可以遵循，因此每个浏览器都有自己的实现。虽然也存在一些事实标准，例如要有 window 对象和 navigator 对象等，但每个浏览器都会为这两个对象乃至其他对象定义自己的属性和方法。现在有了 HTML5，BOM 实现的细节有望朝着兼容性越来越高的方向发展。
+
+```mermaid
+flowchart TD
+    subgraph 浏览器宿主环境
+      W[window 全局对象]
+      W --> DOC[document<br/>DOM 入口]
+      W --> NAV[navigator location screen history]
+      W --> TIMER[setTimeout setInterval<br/>requestAnimationFrame]
+      DOC --> TREE[节点树<br/>元素 文本 注释]
+    end
+    S[script 标签或模块] --> EN[JS 引擎<br/>执行 ECMAScript]
+    EN -->|访问宿主接口| W
+    EN -->|语法与内置对象| CORE[ECMAScript 核心<br/>与宿主无关]
+```
+
+图解说明：
+
+- 脚本本身只是 ECMAScript，它没有任何「摸到页面」的能力；一切页面与窗口操作都要经过 `window` 这层宿主接口。
+- `document` 是 DOM 的入口，它挂在 `window` 下——所以「DOM 是 BOM 的一个分支」这种说法在对象结构上是成立的。
+- 画清这张图的实际价值：同一段 ECMAScript 代码放进 Node 就找不到 `window`、`document`，因为换了一个宿主。
 
 一个典型的 BOM 结构（层级关系）如下：
 
@@ -252,9 +350,49 @@ history.back();
 
 > 实践提示：在日常开发中，不要试图通过 `navigator.userAgent` 里的“JavaScript 1.x”版本号判断语言能力——它既不准确也不可靠。判断能力应采用特性检测（feature detection），例如 `if ('fetch' in window)`。
 
+```text
+「版本号」与「特性检测」的两条路
+
+  路 A：靠版本号推断（脆弱）
+    UA 字符串 ──► "JavaScript 1.8" ──► 假定支持某特性
+                        │
+                        └─► 厂商可改写 UA、版本序列已停更、同一版本实现有差异
+                              ⇒ 结论随时失效，且失效时不会报错
+
+  路 B：靠特性检测（推荐）
+    代码 ──► typeof fetch === "function" ? ──► 是：直接用
+                                            └─► 否：走降级分支
+                        │
+                        └─► 只问「我要用的能力在不在」，与浏览器身份无关
+                              ⇒ 浏览器升级后自动适配
+```
+
+图解说明：
+
+- 路 A 的问题不在于「不准」，而在于**失效时没有信号**：UA 被改写或版本序列停止维护后，代码会安静地走错分支。
+- 路 B 把判断收敛到「一个具体能力」，因此结论与浏览器身份、版本号、UA 格式都解耦。
+- 路 B 的代价是要为不支持的环境准备降级分支——但这正是「能力检测」本该承担的显式成本。
+
 ## 四、典型示例：特性检测与宿主环境探测
 
 下面这段代码把 ECMAScript / DOM / BOM 三层的能力检测方式集中在一起示范：
+
+```mermaid
+flowchart TD
+    A[要写一段依赖某能力的代码] --> B{检测哪一层?}
+    B -->|语言核心| C[typeof Promise === function<br/>typeof Map === function]
+    B -->|文档接口| D[querySelector in document<br/>classList in element]
+    B -->|宿主对象| E[typeof fetch === function<br/>localStorage 试探写入]
+    C --> F[语法不支持只能转译或降级]
+    D --> G[缺接口可用 Polyfill 或换实现]
+    E --> H[缺宿主能力必须走降级分支]
+```
+
+图解说明：
+
+- 三层检测的「可补救程度」不同：语言层可以靠转译/Polyfill，DOM 层常常能找等价 API，宿主层（存储、网络）缺失时往往只能降级。
+- 检测宿主能力要**试探真实行为**（如 `localStorage` 用 try/catch 写入），因为属性存在不代表可用（隐私模式下会抛异常）。
+- 永远检测「马上要用的那个能力」，不要检测浏览器身份再去推断能力。
 
 ```js
 // 1) 语言层（ECMAScript）：判断语法/内置对象是否存在

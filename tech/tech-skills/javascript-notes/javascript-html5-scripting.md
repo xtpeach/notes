@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # JavaScript<HTML5脚本编程>
 
+> **一句话**：HTML5 把一批「原本要靠 hack 才能做到」的能力纳入标准——跨文档消息、原生拖放、媒体播放、历史状态管理；用它们的共同前提是安全校验与能力检测。
+
 HTML5 规范定义了很多新 HTML 标记。为了配合这些标记的变化，HTML5 规范也用显著篇幅定义了很多 JavaScript API。定义这些 API 的用意就是简化此前实现起来困难重重的任务，最终简化创建动态 Web 界面的工作。
 
 ## 一、背景与定位
@@ -23,6 +25,42 @@ HTML5 规范定义了很多新 HTML 标记。为了配合这些标记的变化�
 此外，HTML5 还标准化了约束校验（Constraint Validation）、`classList`、`dataset` 等与表单和 DOM 相关的脚本接口。这些能力各有边界，但共同点是把“以前要写几十行 hack 才能做到的事情”变成“调用一个 API”。
 
 需要注意：HTML5 是一个持续演进的“活标准”，各家浏览器对其中 API 的支持进度并不一致。涉及版本敏感的行为时，应当以具体版本为准，并尽量用能力检测（feature detection）而不是 UA 嗅探来决定分支。
+
+```mermaid
+mindmap
+  root((HTML5 脚本能力))
+    跨文档消息 XDM
+      postMessage 发送
+      message 事件接收
+      校验 event.origin
+      targetOrigin 安全阀
+    原生拖放
+      draggable 特性
+      七个拖放事件
+      dataTransfer 数据载体
+      目标默认不可放置
+    媒体元素
+      audio / video
+      HTMLMediaElement
+      canPlayType 探测
+      加载与播放事件
+    历史状态管理
+      pushState / replaceState
+      popstate 事件
+      event.state 状态对象
+      SPA 路由基石
+    其他标准化接口
+      约束校验
+      classList / dataset
+      requestAnimationFrame
+      全屏 API
+```
+
+图解说明：
+
+- 四大块能力解决的是四类不同问题：跨窗口通信、拖拽交互、媒体播放、URL 与视图解耦。
+- 「其他标准化接口」虽然零散，但把此前大量 jQuery 时代的 hack（类名拼接、`data-*` 读取、动画帧调度）变成了原生 API。
+- 它们的共同点是**无需插件、与 DOM 深度集成**，但支持进度不一致，使用前应做能力检测。
 
 ## 二、跨文档消息传递（XDM）
 
@@ -86,6 +124,32 @@ window.addEventListener("message", function (event) {
 ```
 
 **校验 `event.origin` 是使用 XDM 的铁律**。任何窗口（包括你不认识的第三方页面）都可以给你发 `message`，如果不校验来源就直接把 `event.data` 拼进 `innerHTML` 或 `eval`，就等于打开了一个跨站脚本（XSS）入口。
+
+```mermaid
+sequenceDiagram
+    participant A as 父页面 app.example.com
+    participant I as iframe  trusted.example.com
+    Note over A,I: 不同源, DOM 互相不可访问
+    A->>A: 获取 iframe.contentWindow
+    A->>I: postMessage(data, "https://trusted.example.com")
+    Note over I: 浏览器核对 targetOrigin
+    alt origin 匹配
+        I-->>I: 触发 message 事件
+        I->>I: 第一件事: 校验 event.origin
+        I->>I: 解析 data(优先 JSON + try-catch)
+        I->>I: 用 textContent 渲染, 不用 innerHTML
+        I->>A: event.source.postMessage("已收到", event.origin)
+        A->>A: 同样校验 origin 后再处理回复
+    else origin 不匹配
+        I-->>I: 消息被浏览器直接丢弃
+    end
+```
+
+图解说明：
+
+- XDM 只传递数据、不允许操作对方文档，这是同源策略边界仍然成立的前提。
+- 发送方的 `targetOrigin` 与接收方的 `event.origin` 是两道独立的闸门，两边都写具体源才能形成闭环。
+- 收到消息后的三条安全动作缺一不可：校验来源、解析包异常、渲染用 `textContent`。
 
 ### 2.4 与 JSON 的配合
 
@@ -157,6 +221,33 @@ target.addEventListener("drop", function (event) {
 }, false);
 ```
 
+```mermaid
+sequenceDiagram
+    participant S as 被拖动元素(draggable=true)
+    participant D as 放置目标
+    Note over S: 按下并开始移动
+    S->>S: dragstart —— 唯一能 setData 的时机
+    S->>S: 设置 effectAllowed / setDragImage
+    S->>D: 鼠标进入目标范围
+    D->>D: dragenter —— 必须 preventDefault
+    S->>D: 在目标上移动
+    D->>D: dragover —— 必须 preventDefault<br/>可设置 dropEffect 做视觉反馈
+    S->>D: 鼠标移出又移入
+    D->>D: dragleave / dragenter 交替
+    alt 在目标上释放
+        D->>D: drop —— getData 读取数据<br/>preventDefault 阻止默认行为
+        S->>S: dragend —— 无论成功与否都触发
+    else 在目标外释放
+        S->>S: dragend —— dataTransfer 数据被清空
+    end
+```
+
+图解说明：
+
+- 拖放是两套事件并行：`dragstart` / `drag` / `dragend` 在源元素上，`dragenter` / `dragover` / `dragleave` / `drop` 在目标元素上。
+- `dragenter` 与 `dragover` 里不调用 `preventDefault()`，目标就永远是「不可放置」的，`drop` 事件根本不会触发——这是拖不进去最常见的原因。
+- 数据只能在 `dragstart` 里写入，`dragend` 之后 `dataTransfer` 会被清空，指望在异步回调里读它一定是空的。
+
 ### 3.3 dataTransfer 对象
 
 拖放过程中的数据载体是事件对象的 `dataTransfer` 属性，它只在拖放事件期间有效。主要成员：
@@ -184,6 +275,34 @@ source.addEventListener("dragstart", function (event) {
 ```
 
 只有 `dragstart` 事件里可以设置数据；`dragend` 之后 `dataTransfer` 中的数据会被清空，因此不要指望在异步回调里还读得到它。
+
+```text
+dataTransfer 的生命周期与成员分工
+
+时间轴:
+  dragstart ─────────> dragover ─────────> drop ─────────> dragend
+     │                    │                  │                │
+   可写                 只读/改效果          只读             数据已清空
+   setData            dropEffect          getData          读不到任何值
+   effectAllowed      types               files
+   setDragImage
+
+成员:
+  数据通道   : setData / getData / clearData / types / files
+  效果协商   : effectAllowed(在 dragstart 声明)  ←→  dropEffect(在 dragover 声明)
+  视觉       : setDragImage(image, x, y)
+
+数据格式:
+  早期 IE    : "text"      / "URL"
+  标准写法   : "text/plain" / "text/uri-list"
+  实战做法   : 两种都写一遍, 兼容老代码
+```
+
+图解说明：
+
+- `dataTransfer` 是「事件期间有效」的临时载体，跨事件、跨异步回调读取都会得到空数据。
+- `effectAllowed` 与 `dropEffect` 是一对协商机制：源声明允许什么操作，目标在 `dragover` 里决定实际效果，二者共同决定鼠标指针样式。
+- 写数据只在 `dragstart`，读数据只在 `drop`，中间过程只能读 `types` 来决定要不要高亮目标。
 
 ## 四、媒体元素
 
@@ -276,6 +395,35 @@ video.addEventListener("error", function () {
 }, false);
 ```
 
+```mermaid
+flowchart TD
+    A[设置 src 或多个 source] --> B[loadstart]
+    B --> C[progress 周期性触发<br/>缓冲进度]
+    C --> D[loadedmetadata<br/>duration / videoWidth 可读]
+    D --> E[loadeddata]
+    E --> F{能播放了吗?}
+    F -->|canplay| G[可以开始播放]
+    G --> H[canplaythrough<br/>能流畅播完]
+    F -->|缓冲不足| I[waiting<br/>播放被迫暂停]
+    I --> C
+    G --> J[play → playing]
+    J --> K[timeupdate 刷新进度条]
+    K --> L{用户操作}
+    L -->|暂停| M[pause]
+    L -->|跳转| N[seeked]
+    L -->|改倍速| O[ratechange]
+    L -->|播完| P[ended]
+    C --> Q{加载失败?}
+    Q -->|是| R[error 事件<br/>读 video.error 码]
+    Q -->|网络卡住| S[stalled]
+```
+
+图解说明：
+
+- 加载事件按「元数据 → 首帧 → 可播放 → 可流畅播完」的顺序推进，`duration` 必须等到 `loadedmetadata` 之后才有值。
+- `waiting` 与 `playing` 的交替就是「转圈」现象的来源，进度条和加载动画应当挂在这两个事件上。
+- `timeupdate` 触发频率由浏览器决定，不要指望它每帧触发，做进度条足够，做逐帧动画则应使用 `requestAnimationFrame`。
+
 ## 五、历史状态管理
 
 ### 5.1 为什么需要它
@@ -321,6 +469,54 @@ window.addEventListener("popstate", function (event) {
 
 1. 直接在地址栏输入 URL、刷新页面时不会触发 `popstate`，首次加载的逻辑要单独处理。
 2. `event.state` 可能是 `null`（初始记录项），代码里务必做判空。
+
+```mermaid
+sequenceDiagram
+    participant U as 用户
+    participant H as 浏览器历史栈
+    participant P as 页面脚本
+    Note over H,P: 首次加载 /home
+    P->>H: replaceState({route:'home'}, '', '/home')
+    P->>P: render('home')
+    U->>P: 点击「关于」链接
+    P->>P: preventDefault() 阻止整页跳转
+    P->>H: pushState({route:'about'}, '', '/about')
+    Note over H: 历史栈 = [/home, /about]
+    P->>P: render('about') —— 界面要自己更新
+    U->>H: 点击浏览器「后退」
+    H-->>P: popstate 事件, event.state={route:'home'}
+    P->>P: render(event.state.route)
+    U->>H: 点击「前进」
+    H-->>P: popstate, event.state={route:'about'}
+    P->>P: render('about')
+    Note over H,P: 直接在地址栏输入 /about 或刷新<br/>不会触发 popstate, 需服务端 fallback
+```
+
+图解说明：
+
+- `pushState` / `replaceState` 只改 URL 和历史栈，**不会刷新页面也不会触发 `popstate`**，界面必须由脚本自己更新。
+- `popstate` 只在用户点击前进/后退或脚本调用 `history.back()` 等时触发，首次加载与刷新都要单独处理。
+- 首次加载用 `replaceState` 补上初始状态，是让后退行为一致的小技巧，否则第一条记录的 `event.state` 会是 `null`。
+- 服务端必须能把 `/about` 之类的地址指回同一个 HTML（SPA fallback），否则直接访问会 404。
+
+```mermaid
+stateDiagram-v2
+    [*] --> 首页: 直接加载
+    首页 --> 关于页: pushState
+    关于页 --> 详情页: pushState
+    详情页 --> 关于页: 后退 → popstate
+    关于页 --> 首页: 后退 → popstate
+    首页 --> 关于页: 前进 → popstate
+    关于页 --> 详情页: 前进 → popstate
+    详情页 --> 详情页: replaceState(改参数不新增记录)
+    首页 --> 首页: replaceState(补初始状态)
+```
+
+图解说明：
+
+- 历史栈是一条线性序列，`pushState` 追加一项并把指针后移，`replaceState` 只改当前项不移动指针。
+- 后退/前进只是在栈上移动指针并触发 `popstate`，页面本身从不卸载。
+- 需要「改地址但不该新增后退步骤」时用 `replaceState`，典型场景是筛选条件、分页参数这类不该让后退按钮变啰嗦的更新。
 
 ### 5.4 完整示例：极简路由
 

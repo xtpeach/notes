@@ -9,6 +9,8 @@ source: OneNote 本地全文索引导出
 
 Docker 执行容器内命令
 
+> **一句话**：`docker exec` 是在**运行中的容器**里另起一个新进程（不是新容器），它与主进程平级、共享同一套命名空间，命令退出后容器照常运行。
+
 ```bash
 docker exec -it timescaledb psql -U postgres -f /home/db.sql
 ```
@@ -31,6 +33,32 @@ Docker 提供了 `docker exec` 来完成这件事。
 1. **不创建新容器**，也不重启目标容器。命令作为容器内的一个**新进程**加入容器已有的命名空间（PID、Mount、Network、IPC、UTS 等），因此它能看到容器的文件系统、进程、网络，和容器主进程共享同一套视图。
 2. **不影响容器主进程（PID 1）**。`exec` 启动的命令退出后，容器依然继续运行；只有 PID 1 退出，容器才会停止。
 
+```mermaid
+sequenceDiagram
+    participant U as 宿主机终端
+    participant CLI as docker CLI
+    participant D as dockerd
+    participant CD as containerd / runc
+    participant P as 容器内命名空间
+    U->>CLI: docker exec -it c psql -f /home/db.sql
+    CLI->>D: POST /containers/c/exec (REST over unix socket)
+    D->>D: 校验容器状态 = running
+    D->>CD: 创建 exec 实例（分配 tty / stdin）
+    CD->>P: setns() 加入容器的 PID/Mount/Net/IPC/UTS
+    P->>P: 在容器内启动新进程（与 PID 1 平级）
+    P-->>CD: 标准输出 / 退出码
+    CD-->>D: exec 结束
+    D-->>CLI: 透传输出与退出码
+    CLI-->>U: 打印结果，退出码 = 命令退出码
+    Note over P: 主进程 PID 1 不受影响，容器继续运行
+```
+
+图解说明：
+
+- `exec` 的本质是**让 runc 用 setns() 把新进程塞进容器已有的命名空间**，所以它看到的文件、进程、网络与容器完全一致。
+- 请求必须先过 dockerd 的状态校验：容器不是 running 就没有可加入的 namespace，于是直接报 `Container xxx is not running`。
+- 输出与退出码沿原路返回到宿主机终端，这正是 `exec` 能用于健康检查与 CI 判断的原因。
+
 ### 1.1 与另外两个命令的区别
 
 | 命令 | 作用 | 是否新建容器 | 典型场景 |
@@ -40,6 +68,50 @@ Docker 提供了 `docker exec` 来完成这件事。
 | `docker run` | 创建并启动一个**全新容器** | 是 | 跑一个新任务 |
 
 `docker attach` 需要特别小心：它接的是主进程的输入输出，**在 attach 里按 `Ctrl+C` 会把信号发给容器主进程，可能导致容器退出**。要安全地从 attach 脱离，用 `Ctrl+P` 然后 `Ctrl+Q`（默认 detach keys）。绝大多数「我想进容器看看」的场景，都应该用 `docker exec -it`，而不是 `attach`。
+
+```text
+容器内部进程视角（PID 由容器 namespace 编号）
+
+  PID 1  [容器主进程 postgres]  <== docker attach 接的是这一路的 stdio
+            |                    （Ctrl+C 会把 SIGINT 发给主进程，可能杀掉容器）
+            |-- PID 28 checkpointer
+            |-- PID 29 background writer
+            |
+  PID 1234 [docker exec 起的 psql]  <== 兄弟进程，独立 stdio，退出不影响主进程
+  PID 1250 [docker exec 起的 /bin/bash]
+
+docker exec   ：新起一个兄弟进程（安全，退出只是关掉自己）
+docker attach ：接管主进程的输入输出（危险，Ctrl+C = 杀主进程）
+docker run    ：另起一个全新的容器（新的 PID namespace、新的网络、新的可写层）
+```
+
+图解说明：
+
+- 从进程视角看，`exec` 出来的进程和主进程是**兄弟**而不是父子，所以互相之间没有生命周期依赖。
+- `attach` 危险的原因正是它接在 PID 1 的 stdio 上：你敲的 `Ctrl+C` 会变成发给主进程的 SIGINT。
+- `docker run` 是另一套命名空间，所以它的进程在容器里根本看不到彼此（除非 `--pid=container:x` 共享 PID namespace）。
+
+### 1.2 三个命令的选型
+
+```mermaid
+flowchart TD
+    A[我需要在容器里做事] --> B{要进的是不是<br/>已经跑起来的容器?}
+    B -->|是| C{要不要交互?}
+    C -->|要交互 shell / 全屏程序| D[docker exec -it c /bin/bash 或 sh]
+    C -->|只是执行一条命令| E[docker exec c 命令]
+    C -->|看主进程实时输出| F[docker attach c<br/>用 Ctrl+P Ctrl+Q 脱离]
+    B -->|否，容器已退出| G[docker logs c 看日志<br/>或 docker start 后再 exec]
+    B -->|镜像里根本没有 shell| H[docker run --rm --entrypoint sh 镜像<br/>或 docker cp 把文件拷出来]
+    E --> I{需要管道/重定向/变量?}
+    I -->|是| J[docker exec c sh -c '...'<br/>外层用单引号]
+    I -->|否| K[直接写命令即可]
+```
+
+图解说明：
+
+- 决策树的第一刀是「容器是否在运行」——不在运行就只剩 `logs` / `start` / `run` 三条路。
+- 第二刀是「要不要交互」，决定 `-it` 用不用；管道场景只能留 `-i`，去掉 `-t`。
+- 精简镜像没有 shell 是常见分支，此时只能「换个同镜像的临时容器」或「把文件拷出来看」。
 
 ## 二、语法与参数
 
@@ -80,6 +152,51 @@ docker exec [OPTIONS] CONTAINER COMMAND [ARG...]
 | `--detach-keys <keys>` | 自定义脱离终端的按键序列（默认 `ctrl-p,ctrl-q`） |
 
 > 说明：不同 Docker 版本的 `docker exec` 支持的选项会有增减（例如较新版本可能提供 `--interactive` 的简写差异、或新增 `-n`/`--name` 之类的实验性参数），**以 `docker exec --help` 输出为准**。
+
+### 2.4 `-d` / `-i` / `-t` 三个开关的组合效果
+
+```text
+             组合            有 STDIN?   有 TTY?   立即返回?   能拿退出码?
+  不加任何参数      exec c cmd     -          -         否          是
+  只有 -i          exec -i c cmd  是         -         否          是
+  只有 -t          exec -t c cmd  -          是        否          是
+  -it              exec -it c cmd 是         是        否          是
+  -d               exec -d c cmd  -          -         是          否
+
+  典型场景：
+    -it  → 进 shell、top、vim、psql 交互模式
+    -i   → 管道喂数据：docker exec -i c psql < f.sql
+    无   → 脚本取退出码：docker exec c pg_isready
+    -d   → 跑完就走、不关心结果：docker exec -d c /app/cleanup.sh
+
+  冲突提醒：-t 与管道同时出现 → 「the input device is not a TTY」或输出异常
+```
+
+图解说明：
+
+- `-i` 管输入、`-t` 管终端显示，两者互不依赖，只有交互场景才需要同时打开。
+- `-d` 是唯一「拿不到输出和退出码」的组合，所以它只能用于「不关心结果」的任务。
+- 在 CI、cron、管道这类**没有 TTY 的环境**里强行加 `-t` 是最常见的报错来源，去掉 `-t` 即可。
+
+### 2.5 常用选项一览
+
+```mermaid
+flowchart LR
+    EXEC[docker exec] --> U["-u user[:group]<br/>以谁的身份跑"]
+    EXEC --> W["-w dir<br/>工作目录"]
+    EXEC --> E["-e KEY=VAL / --env-file<br/>仅本次进程生效"]
+    EXEC --> P["--privileged<br/>扩展权限，慎用"]
+    EXEC --> K["--detach-keys<br/>自定义脱离按键"]
+    EXEC --> M["-d / -i / -t<br/>运行方式"]
+    U --> U1[默认取镜像的 USER<br/>非 root 时写不了 /etc、装不了软件]
+    E --> E1[不改主进程环境<br/>不写进容器配置]
+```
+
+图解说明：
+
+- `-u` 解决的是「权限不够」：官方镜像常把 USER 设成非 root，exec 默认继承这个身份。
+- `-e` 只影响**这一次 exec 起的进程**，不会改容器主进程的环境，也不会被写回容器配置。
+- `--privileged` 提权范围很大，生产排查尽量用更细粒度的 `--cap-add` 替代。
 
 ## 三、详细用法与机制
 
@@ -184,6 +301,29 @@ docker exec -it timescaledb psql -U postgres -f /sql/db.sql
 | `docker cp` + `-f` | 直观，脚本文件能被 `psql` 自己处理（如 `\i` 相对路径） | 容器重建后文件丢失 |
 | 管道 `<` | 不污染容器，文件最新 | 只能单文件；`-t` 可能导致输出异常 |
 | 挂载目录 | 一劳永逸 | 需在 `docker run`/compose 时配置 |
+
+```text
+方式一：docker cp（先搬文件，再 -f 执行）
+  宿主机 ./db.sql ──cp──> 容器 /home/db.sql ──exec -f──> psql 执行
+  特点：容器重建后文件丢失；适合临时执行一次
+
+方式二：管道 < （文件不落地）
+  宿主机 ./db.sql ──stdin 管道──> 容器内 psql（-i 保持 STDIN 打开）
+  特点：容器内不产生文件，文件永远是宿主机最新那份；只能单文件
+
+方式三：挂载目录（一次配置，长期使用）
+  宿主机 /data/sql ══volume/bind mount══> 容器 /sql ──exec -f /sql/db.sql──> psql
+  特点：需在 docker run / compose 时配置；最省事、最稳定
+
+注意：-f 的路径永远是「容器内路径」，写成宿主机路径只会得到
+      could not open file "...": No such file or directory
+```
+
+图解说明：
+
+- 三条路的分界点是「SQL 文件要不要出现在容器里」：cp 与挂载会，管道不会。
+- 管道方式必须保留 `-i`（保持 STDIN 打开），而 `-t` 通常要去掉，否则 TTY 语义会让重定向行为异常。
+- 长期方案选挂载，临时排查选 cp，自动化脚本选管道——这也是绝大多数 CI 初始化脚本的写法。
 
 同样的模式适用于其他数据库：
 
@@ -314,6 +454,57 @@ docker exec mycontainer sh -c 'cat /etc/passwd | cut -d: -f1'
 ```
 
 规律：**命令里出现 `|`、`>`、`*`、`$VAR`、`&&`、`;` 时，用 `sh -c '...'` 包起来**，并且外层用单引号避免宿主机 shell 提前展开变量。
+
+```text
+命令的解析链路（谁在什么时候解析）
+
+  宿主机 shell  ──解析──>  docker exec 的 argv  ──REST API──>  容器内直接 execve()
+       ^                                                            ^
+  外层引号、$VAR、* 在这里被展开                    这里不再有任何 shell，
+  （用单引号可阻止提前展开）                        | > * $ 全部是字面量参数
+
+错误：docker exec c ps aux | grep java
+      宿主机 shell 把 | 和 grep 截走 → 容器内只跑 `ps aux`，输出回宿主机再过滤
+      （能「碰巧」工作，但语义变了；且 grep 是宿主机的 grep）
+
+正确：docker exec c sh -c 'ps aux | grep java'
+      容器内先起 sh，sh 在容器里解析管道 → 用的是容器内的 grep
+
+引号选择：
+  '...'  宿主机不展开，$VAR 留给容器内 sh 展开  ← 推荐
+  "..."  宿主机先展开，容器内拿到的是结果值      ← 容易误用
+```
+
+图解说明：
+
+- 判断标准很简单：**`|` `>` `*` `$VAR` `&&` `;` 这些字符，宿主机 shell 会先抢走解析权**。
+- 不包 `sh -c` 时容器内是直接 execve，参数原样传给进程，shell 语法不会被解释。
+- 外层用单引号把 `$VAR` 留给容器内的 sh；若用双引号，变量会在宿主机侧就被替换成（可能为空的）值。
+
+### 3.10 排查「命令找不到 / 权限不够」的决策树
+
+```mermaid
+flowchart TD
+    A[exec 报错] --> B{报错内容?}
+    B -->|Container xxx is not running| C[容器已退出<br/>docker logs 看输出<br/>docker start 后再 exec]
+    B -->|executable file not found in $PATH| D{是拼写错误吗?}
+    D -->|是| E[改命令]
+    D -->|否| F{镜像里有 shell 吗?}
+    F -->|有| G["sh -c 'echo $PATH; ls /usr/bin'"]
+    F -->|没有<br/>distroless / scratch| H[docker run --rm --entrypoint sh 镜像<br/>或 docker cp 把文件拷出来]
+    B -->|the input device is not a TTY| I[去掉 -t，只留 -i]
+    B -->|Permission denied| J{要写的是哪类路径?}
+    J -->|系统目录 / 装软件| K[docker exec -u root c ...]
+    J -->|数据目录| L[确认容器内 UID 与文件属主一致]
+    B -->|exit 126| M[有文件但无执行权限<br/>chmod +x 或改用解释器调用]
+    B -->|exit 137| N[被 SIGKILL，多半 OOM<br/>docker stats / --memory 排查]
+```
+
+图解说明：
+
+- `not running` / `not a TTY` / `not found` / `Permission denied` 覆盖了 95% 的 exec 报错，按报错文本分叉最快。
+- `executable file not found` 有三种成因：拼写错、镜像里没这个程序、用了 shell 语法却没包 `sh -c`。
+- 退出码也是线索：126 = 不可执行，127 = 未找到，137 = 被 SIGKILL（常见于 OOM）。
 
 ## 四、典型示例与输出说明
 

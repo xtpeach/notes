@@ -7,6 +7,32 @@ source: OneNote 本地全文索引导出
 
 # Linux<增加新用户>
 
+> **一句话**：建用户的最小闭环是 `groupadd` → `useradd -g 组 -m 用户` → `passwd` → `id`；要注意 `useradd` 不设密码、`-G` 会覆盖附加组（必须用 `-aG`）、组变更要重新登录才生效。
+
+## 用户、组与权限的判定关系
+
+```mermaid
+flowchart TD
+    U[用户 xtpeach<br/>UID 1001] -->|主组 唯一| G1[组 xtpeach<br/>GID 1001]
+    U -->|附加组 可多个| G2[组 wheel<br/>GID 10]
+    U -->|附加组| G3[组 docker<br/>GID 998]
+    F[文件 /data/report.txt<br/>属主 属组 权限位] --> O{访问者 UID = 属主?}
+    O -->|是| P1[用 属主权限位 rwx]
+    O -->|否| O2{访问者的任意组 GID<br/>= 文件属组?}
+    O2 -->|是| P2[用 属组权限位 rwx]
+    O2 -->|否| P3[用 其他人权限位 rwx]
+    G1 --> O2
+    G2 --> O2
+    G3 --> O2
+    S[sudo 权限] -->|wheel / sudo 组<br/>+ /etc/sudoers 规则| G2
+```
+
+图解说明：
+
+- 权限判断只看**数字 ID**（UID/GID），名字只是给人看的；`/etc/passwd`、`/etc/group` 里存的就是名字到数字的映射。
+- 一个用户只有一个**主组**（创建文件的默认属组），但可以有多个**附加组**；判断文件权限时，主组和所有附加组都会被检查。
+- 这解释了为什么 `usermod -aG` 少了 `-a` 会把用户从原有附加组里全删掉——它是「整份替换附加组列表」，不是追加。
+
 ## 一、背景与适用场景
 
 Linux 是多用户操作系统，日常运维中「新增用户」是绕不开的基本操作。典型需求有：
@@ -67,6 +93,41 @@ xtpeach:x:1001:1001::/home/xtpeach:/bin/bash
 ```
 
 依次为：用户名 : 密码占位符（`x` 表示密码在 `/etc/shadow`） : UID : GID : 描述信息（GECOS） : 家目录 : 登录 Shell。
+
+### 2.3.1 `/etc/passwd` 与 `/etc/shadow` 字段对照图
+
+```text
+/etc/passwd 一行 7 个字段（0644，所有人可读）
+┌─────────┬───┬──────┬──────┬──────────┬───────────────┬───────────┐
+│ 用户名  │ x │ UID  │ GID  │  GECOS   │    家目录     │ 登录 Shell│
+└─────────┴───┴──────┴──────┴──────────┴───────────────┴───────────┘
+  xtpeach   x   1001   1001  运维工程师   /home/xtpeach   /bin/bash
+            │
+            └─ 密码占位符：x = 真密码在 /etc/shadow
+                           ! 或 * = 该账号无法用密码登录
+
+/etc/shadow 一行 9 个字段（0000/0400，仅 root 可读）
+┌─────────┬──────────────┬──────┬────┬───────┬────┬────┬────┬────┐
+│ 用户名  │  密码哈希     │上次改│最短 │最长有效│警告│宽限│失效│保留│
+└─────────┴──────────────┴──────┴────┴───────┴────┴────┴────┴────┘
+  xtpeach  $6$salt$hash... 19727   0   99999    7   空   空   空
+           │
+           ├─ $1$=MD5  $5$=SHA-256  $6$=SHA-512（现代默认）  $y$=yescrypt
+           └─ 开头加 ! 或 !! = 账号被锁定（useradd 刚建完就是这种状态）
+
+新建用户时的典型变化：
+  groupadd  → /etc/group  追加  xtpeach:x:1001:
+  useradd   → /etc/passwd 追加  xtpeach:x:1001:1001::/home/xtpeach:/bin/bash
+              /etc/shadow 追加  xtpeach:!!:...        ← 锁定，无密码
+              /etc/skel/*  拷贝到 /home/xtpeach/
+  passwd    → /etc/shadow 该行  !! → $6$salt$hash...  ← 解除锁定
+```
+
+图解说明：
+
+- `passwd` 文件里的 `x` 只是占位符，真正的哈希在 `shadow` 里；两文件权限不同（0644 vs 0400）正是为了防止哈希被所有人读到。
+- `useradd` 刚执行完时 shadow 里的密码字段是 `!!`，表示「锁定、不能用密码登录」，这就是为什么必须再执行 `passwd`。
+- 永远不要用编辑器直接改这四个文件，要用 `useradd`/`usermod`/`passwd`/`vipw`——它们会加锁并做一致性检查，写错格式可能导致所有用户都登不进。
 
 ## 三、命令详解
 
@@ -199,6 +260,37 @@ groups xtpeach         # 查看所属组
 finger xtpeach         # 若安装了 finger，可看更详细的信息
 ```
 
+### 3.5 创建用户的执行链路与每一步的产物
+
+```mermaid
+sequenceDiagram
+    participant R as root
+    participant G as /etc/group
+    participant P as /etc/passwd
+    participant S as /etc/shadow
+    participant H as /home 与 /etc/skel
+    R->>G: groupadd xtpeach
+    G-->>R: 追加 xtpeach:x:1001:
+    R->>P: useradd -g xtpeach -m xtpeach
+    P-->>R: 追加用户行（UID/GID/家目录/Shell）
+    R->>S: （同一命令写入）
+    S-->>R: 密码字段为 !!，账号锁定
+    R->>H: 复制 /etc/skel/.bashrc 等到家目录
+    H-->>R: /home/xtpeach 属主为 xtpeach:xtpeach
+    Note over R,S: 此时账号存在但无法用密码登录
+    R->>S: passwd xtpeach（交互输入两次）
+    S-->>R: !! 换成 $6$salt$hash，账号可用
+    R->>P: id xtpeach 核验
+    P-->>R: uid=1001 gid=1001 groups=...
+    Note over R: 可选：chage -d 0 强制首次登录改密<br/>usermod -aG wheel 追加附加组
+```
+
+图解说明：
+
+- 四条命令各写各的文件，缺任何一条都会留下「半成品账号」：没 `groupadd` 会直接报错，没 `passwd` 则账号存在但登不进。
+- `-m` 决定家目录是否创建，没写会导致登录时报 `Could not chdir to home directory`。
+- 收尾的 `id` 不是装饰：它是唯一能一次性确认 UID、主组、附加组三者都符合预期的命令。
+
 ## 四、完整示例
 
 ### 示例 1：创建普通登录用户（对应原笔记）
@@ -273,6 +365,28 @@ groupdel xtpeach
 ```
 
 删除前请确认该用户没有正在运行的进程（`ps -u xtpeach`），以及没有文件仍属该 UID（`find / -user 1001 2>/dev/null`），否则会留下「孤儿文件」（属主显示为数字 UID）。
+
+### 4.6 组变更为什么「不生效」
+
+```mermaid
+flowchart TD
+    A[usermod -aG wheel xtpeach] --> B[/etc/group 已写入 wheel:x:10:xtpeach/]
+    B --> C{当前已登录的会话}
+    C -->|会话仍持有旧的组列表| D[访问 wheel 组权限的资源<br/>仍然 Permission denied]
+    D --> E{怎么让权限生效?}
+    E -->|最稳妥| E1[退出重新登录<br/>重新建立会话，组列表刷新]
+    E -->|临时| E2[newgrp wheel<br/>当前 shell 临时切换主组]
+    E -->|脚本/服务| E3[重启进程<br/>进程启动时才会取新组]
+    B --> F[新建的会话/进程]
+    F --> G[立即拥有新组权限]
+    H[usermod -G wheel xtpeach<br/>漏了 -a] --> I[附加组列表被整体替换<br/>原有附加组全部丢失]
+```
+
+图解说明：
+
+- 组信息在**会话/进程启动时**被固化，改 `/etc/group` 不会 retroactively 影响已经在跑的进程和已登录的 shell。
+- 因此「改完组还是没权限」不是命令没生效，而是需要重新登录或重启服务。
+- 漏掉 `-a` 是这里最贵的错误：`usermod -G` 是覆盖语义，会把用户从其他附加组里一并移除。
 
 ## 五、常见问题与注意事项
 
@@ -379,6 +493,41 @@ echo 'umask 0027' >> ~/.bashrc
 
 家目录的初始权限由 `useradd` 根据 `/etc/login.defs` 的 `UMASK`（如 077 → 700，022 → 755）决定，**不同发行版默认值不同，以具体版本为准**。
 
+### 6.3.1 umask 与权限位的换算
+
+```text
+默认权限 = 基础权限 − umask（按位「与」的补码，不是十进制减法）
+
+文件基础权限 666   目录基础权限 777
+umask 0022（常见默认）        umask 0077（严格）
+  文件: 666 & ~022 = 644        文件: 666 & ~077 = 600
+  目录: 777 & ~022 = 755        目录: 777 & ~077 = 700
+       rw-r--r--                     rw-------
+       rwxr-xr-x                     rwx------
+
+权限位拆解（ls -l 的第一列）
+  -  rwx  r-x  r-x
+  │   │    │    └─ 其他人（other）
+  │   │    └────── 属组（group）
+  │   └─────────── 属主（user）
+  └─────────────── 类型：- 普通文件  d 目录  l 软链接
+
+  八进制换算：r=4  w=2  x=1
+  755 = 7(rwx) 5(r-x) 5(r-x)
+  644 = 6(rw-) 4(r--) 4(r--)
+
+家目录权限由 /etc/login.defs 的 UMASK 决定
+  UMASK 077 → /home/xtpeach 为 drwx------（仅本人可进）
+  UMASK 022 → /home/xtpeach 为 drwxr-xr-x（他人可遍历）
+  不同发行版默认值不同，以具体版本为准
+```
+
+图解说明：
+
+- umask 是「要屏蔽掉的位」，不是「要减去多少」；`666 - 022` 的直觉算法在带奇数 umask 时会算错，按位与才准确。
+- 文件与目录的基础权限不同（666 vs 777），同一个 umask 得到的结果也不一样，这是最常被忽略的一点。
+- 家目录权限直接由 `UMASK` 决定，多人共用机器时建议收紧到 700，避免他人遍历家目录里的敏感文件。
+
 ### 6.4 特殊权限位（SUID/SGID/Sticky）
 
 - **SUID（`s`，4xxx）**：执行该文件时以文件属主身份运行。典型例子 `/usr/bin/passwd`（普通用户改自己密码需临时写 `/etc/shadow`）。安全风险高，被提权漏洞利用的常见入口。
@@ -470,6 +619,51 @@ done
 - [ ] 已在变更单中登记账号归属人、用途、有效期
 
 ## 八、小结
+
+```mermaid
+mindmap
+  root((新增用户))
+    最小闭环
+      groupadd 建组
+      useradd -g -m 建用户
+      passwd 设密码
+      id 核验
+    关键参数
+      -m 建家目录
+      -g 主组 唯一
+      -G 附加组 会覆盖
+      -aG 追加 正确写法
+      -s Shell nologin
+      -r 系统账号
+    账号文件
+      passwd 7 字段 可读
+      shadow 9 字段 仅 root
+      group 组与成员
+      skel 家目录模板
+    密码与策略
+      useradd 不设密码
+      !! 表示锁定
+      chage -d 0 强制改密
+      pwquality 复杂度
+    权限
+      只看 UID GID 数字
+      主组 + 附加组
+      组变更需重新登录
+      sudoers 用 visudo
+    运维安全
+      服务账号 nologin
+      不建 UID 0 账号
+      最小权限少给 wheel
+      离职 userdel -r 清理
+```
+
+图解说明：
+
+- 六个分支从「怎么建」到「怎么管」，前三支是操作，后三支是长期维护与安全要求。
+- 「关键参数」里 `-G` 与 `-aG` 的差别是最容易踩的坑；「密码与策略」里 `!!` 的含义决定了为什么建完必须 `passwd`。
+- 最后一支是审计视角：账号能建更要能干净地删掉，残留的 authorized_keys、sudoers.d、crontab 都要一并清理。
+
+
 
 - 最小闭环：**`groupadd` 建组 → `useradd -g 组 -m 用户` 建用户并建家目录 → `passwd` 设密码 → `id` 核验**。
 - `useradd` 关键参数：`-m` 建家目录、`-g` 主组、`-G` 附加组、`-s` Shell、`-u` UID、`-c` 描述、`-r` 系统账号；**`useradd` 不设密码，必须再 `passwd`**。

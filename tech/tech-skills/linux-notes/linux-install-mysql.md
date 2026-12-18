@@ -7,6 +7,34 @@ source: OneNote 本地全文索引导出
 
 # Linux<安装 Mysql>
 
+> **一句话**：MySQL 安装本身不难，难在「版本体系差异」（5.5 / 5.7 / 8.0 写法不同）和「远程访问三要素」（防火墙 + 监听地址 + 账号 host 授权）这两个坑。
+
+## 安装路线全景
+
+```mermaid
+flowchart TD
+    A[检查是否已装<br/>yum list installed MySQL*] --> B{有旧版本或 MariaDB?}
+    B -->|有| B1[先卸载清理<br/>rpm -qa 逐个 rpm -e]
+    B -->|无| C[yum install mysql<br/>mysql-server mysql-devel]
+    B1 --> C
+    C --> D[改 /etc/my.cnf<br/>字符集 / 绑定地址]
+    D --> E[service 或 systemctl 启动]
+    E --> F[首次启动会初始化数据目录<br/>5.7+ 生成临时 root 密码]
+    F --> G[设 root 密码<br/>mysqladmin 或 ALTER USER]
+    G --> H[设开机自启<br/>chkconfig on / systemctl enable]
+    H --> I{需要远程访问?}
+    I -->|是| J[放行 3306 + bind-address=0.0.0.0<br/>+ GRANT 授权 + flush privileges]
+    I -->|否| K[本机验证即可]
+    J --> L[客户端 mysql -h 验证]
+    K --> L
+```
+
+图解说明：
+
+- 前三步（检查 → 卸载 → 安装）是「环境准备」，任何一步跳过都可能在后面冒出冲突包或端口占用。
+- 首次启动是隐藏关卡：5.5 及更早会初始化系统表，5.7+ 还会往错误日志里写一个**临时 root 密码**，不 grep 出来就登不进去。
+- 远程访问是最后也最容易翻车的一环，它需要三个独立条件同时成立（详见第四章的三要素图）。
+
 ## 一、背景与适用场景
 
 MySQL 是最常用的开源关系型数据库（RDBMS），在 Linux 上安装它是后端开发与运维的基本功。原笔记记录的是 **CentOS 6 时代 + yum 仓库自带的 MySQL 5.1/5.5** 的安装流程，因此里面的包名（`mysql`、`mysql-server`、`mysql-devel`）、启动方式（`service mysqld start`、`chkconfig`）、字符集配置项（`default-character-set=utf8`）都属于旧版本体系。
@@ -35,6 +63,33 @@ rpm -qa | grep -i mariadb
 yum -y remove mariadb-libs mariadb-server
 ```
 
+### 2.1.1 包之间的关系
+
+```text
+                ┌──────────────────────────────────────┐
+                │            应用程序 / 驱动            │
+                │  PHP / Python / Java (mysql-connector)│
+                └───────────────┬──────────────────────┘
+                                │ 依赖运行库
+                        ┌───────▼────────┐
+                        │   mysql-libs   │  运行库（libmysqlclient）
+                        └───────┬────────┘
+                                │
+        ┌───────────────────────┼───────────────────────┐
+        │                       │                       │
+┌───────▼────────┐    ┌─────────▼─────────┐   ┌─────────▼────────┐
+│     mysql      │    │   mysql-server    │   │   mysql-devel    │
+│  客户端命令     │    │  mysqld 守护进程   │   │  头文件 + 库      │
+│  mysql / mysqldump│  │  监听 3306        │   │  编译驱动时需要   │
+└────────────────┘    └───────────────────┘   └──────────────────┘
+```
+
+图解说明：
+
+- `mysql-server` 是唯一「跑起来占端口」的包；`mysql` 只是命令行客户端，`mysql-devel` 只有编译时才用得上。
+- `mysql-libs` 是被上面三者共同依赖的运行库，也是卸载时最容易把别的软件（PHP、Python 驱动）一起带走的一个。
+- CentOS 7+ 仓库里这些包名对应的其实是 MariaDB，两者二进制名相同（`mysqld`、`mysql`），所以混装冲突才特别隐蔽。
+
 ### 2.2 安装方式对比
 
 | 方式 | 特点 | 适用 |
@@ -56,6 +111,24 @@ yum -y remove mariadb-libs mariadb-server
 - 服务端配置：`character-set-server=utf8mb4` + `collation-server=utf8mb4_general_ci`（或 `utf8mb4_unicode_ci`）；
 - 客户端连接：`default-character-set=utf8mb4`（写在 `[client]` 段）。
 - **配置文件分节**：服务端项必须放在 `[mysqld]` 段，写在 `[client]` 段对服务端无效，这是最常见的踩坑点。
+
+### 2.3.1 乱码的三层：哪一层错就改哪一层
+
+```mermaid
+flowchart LR
+    A[客户端连接<br/>SET NAMES / --default-character-set] --> B[服务端<br/>character-set-server]
+    B --> C[库 / 表<br/>DEFAULT CHARSET]
+    C --> D[存储的字节]
+    D --> E[读出来显示]
+    E -.->|任一层不一致| F[乱码 / 问号 / 截断]
+    A -.->|三处都是 utf8mb4| G[中文与 emoji 正常]
+```
+
+图解说明：
+
+- 乱码永远是「链路某一层编码不一致」，不是 MySQL 的 bug；排查顺序按数据流方向走：连接 → 服务端变量 → 库表定义。
+- 只改 `my.cnf` 不会改动**已经建好的库和表**，它们保留创建时的 CHARSET，必须 `ALTER DATABASE/TABLE` 才会变。
+- `utf8`（实为 utf8mb3）与 `utf8mb4` 混用时，emoji 与部分生僻字会直接报 `Incorrect string value`，这是最典型的症状。
 
 ## 三、详细步骤（保留原笔记全部命令）
 
@@ -243,6 +316,27 @@ FLUSH PRIVILEGES;
 - `flush privileges;` 必须执行：让权限表变更立即生效（否则新密码在下次重载权限表前不生效）。
 - 修改完毕后，停掉 `mysqld_safe`/`mysqld`，正常启动服务。
 
+### 步骤 8.1 找回密码的流程与风险点
+
+```mermaid
+stateDiagram-v2
+    [*] --> 正常运行
+    正常运行 --> 跳过权限表: 停服务 + mysqld_safe --skip-grant-tables<br/>（务必同时 --skip-networking）
+    跳过权限表 --> 免密登录: 新开终端 mysql -u root
+    免密登录 --> 改密码: UPDATE user / ALTER USER
+    改密码 --> 刷新权限: FLUSH PRIVILEGES
+    刷新权限 --> 恢复正常: 停掉 mysqld_safe → 正常启动服务
+    恢复正常 --> [*]
+    跳过权限表 --> 危险窗口: 期间任何人可免密以任意身份登录
+    危险窗口 --> 恢复正常
+```
+
+图解说明：
+
+- 这条链上最危险的是「跳过权限表」这一段：它把整个实例变成无认证状态，所以必须断网或加 `--skip-networking`，并且用完立刻退出。
+- `FLUSH PRIVILEGES` 不能省：权限表改完后需要显式重载，否则新密码在下次重载前不生效（这是「明明改了还是登不进」的常见原因）。
+- 版本分叉在「改密码」这一步：5.6 及更早用 `password()` + `password` 字段，5.7 换成 `authentication_string`，8.0 只能 `ALTER USER`。
+
 ## 四、远程访问：开放端口与授权
 
 原笔记第 4 条与第 7 条都在讲远程访问，这里合并展开。
@@ -348,6 +442,38 @@ SHOW GRANTS FOR 'app'@'192.168.1.%';
 REVOKE ALL PRIVILEGES ON `mydb`.* FROM 'app'@'192.168.1.%';
 ```
 
+### 4.5 远程访问三要素：三层关卡缺一不可
+
+```mermaid
+sequenceDiagram
+    participant C as 客户端 Navicat
+    participant F as 主机防火墙<br/>iptables / firewalld
+    participant S as mysqld<br/>bind-address
+    participant A as 权限表<br/>mysql.user host
+    C->>F: 连接 目标IP:3306
+    alt 防火墙未放行 3306
+        F-->>C: 丢包 → Connection timed out
+    else 已放行
+        F->>S: 转交到本机 3306
+        alt bind-address=127.0.0.1
+            S-->>C: 只有本机能连 → 仍不通
+        else 0.0.0.0 且已监听
+            S->>A: 用 'user'@'来源host' 匹配账号
+            alt host 不是 % 或来源 IP
+                A-->>C: Access denied for user
+            else 匹配成功
+                A-->>C: 登录成功，可执行 SQL
+            end
+        end
+    end
+```
+
+图解说明：
+
+- 三道关卡是**串联**的，任何一道不过都表现为「连不上」，所以排查必须按防火墙 → 监听地址 → 账号 host 的顺序逐层验证。
+- 报错的形态能直接区分卡在哪一层：`timed out` 多半是防火墙丢包，`Access denied` 说明网络通了但账号 host 不匹配。
+- 授权改完必须 `flush privileges`；另外「用户身份 = 用户名 + host」，`'u'@'localhost'` 和 `'u'@'%'` 是两个不同账号，这是最容易混淆的一点。
+
 ## 五、Linux MySQL 的几个重要目录（原笔记第 5 条）
 
 原笔记记录（旧版 rpm 包布局）：
@@ -364,6 +490,33 @@ REVOKE ALL PRIVILEGES ON `mydb`.* FROM 'app'@'192.168.1.%';
 - `/var/lib/mysql/` 下每个数据库是一个同名目录，InnoDB 表现为 `ibdata1`（共享表空间）、`ib_logfile0/1`（重做日志）以及 `*.ibd`（独立表空间）；MyISAM 则是 `*.frm`（表结构）、`*.MYD`（数据）、`*.MYI`（索引）。**数据目录是备份与迁移的重点**。
 - `/usr/share/mysql` 里还有字符集文件、错误信息文件、初始化 SQL（如 `mysql_system_tables.sql`）。
 - **MySQL 5.7/8.0 的布局不同**：启动脚本改为 systemd 单元 `/usr/lib/systemd/system/mysqld.service`，可执行文件在 `/usr/sbin/mysqld`，配置在 `/etc/my.cnf` 与 `/etc/my.cnf.d/`，默认数据目录仍为 `/var/lib/mysql`。**以具体版本为准**。
+
+### 5.1 数据目录内部长什么样
+
+```text
+/var/lib/mysql/                     ← 数据目录（备份与迁移的重点）
+├── mysql/                          系统库：user / db / tables_priv 等权限表
+│   ├── user.frm / user.MYD / user.MYI   （MyISAM 时代的三件套）
+├── mydb/                           每个数据库一个同名目录
+│   ├── t_order.frm                 表结构定义
+│   ├── t_order.ibd                 InnoDB 独立表空间（数据 + 索引）
+│   └── db.opt                      库的字符集与排序规则
+├── ibdata1                         InnoDB 共享表空间（老版本数据字典也在此）
+├── ib_logfile0 / ib_logfile1       InnoDB 重做日志（redo log）
+├── mysql.sock                      本机连接用的 Unix socket
+└── ib_buffer_pool / auto.cnf       缓冲池信息、实例 UUID
+
+/etc/my.cnf  +  /etc/my.cnf.d/*.cnf  ← 配置（注意分节与 !includedir）
+/usr/bin/    mysql / mysqladmin / mysqldump
+/usr/sbin/   mysqld（5.7/8.0）
+/var/log/mysqld.log                 ← 错误日志，临时密码也在这里
+```
+
+图解说明：
+
+- 备份的核心对象就是 `/var/lib/mysql` 整个目录，但**在线直接 cp 目录并不安全**（有写入时可能拷到不一致状态），逻辑备份用 `mysqldump`、物理备份用 XtraBackup。
+- `mysql.sock` 决定了「本机怎么连」；报 `Can't connect through socket` 时，先看服务是否启动，再看配置里的 socket 路径是否与实际文件一致。
+- `.frm/.MYD/.MYI`（MyISAM）与 `.ibd`（InnoDB）是两套存储引擎的产物，混着出现很正常，迁移时要连同引擎一起考虑。
 
 ## 六、卸载 MySQL（原笔记第 6 条）
 
@@ -385,6 +538,31 @@ rm -rf /var/lib/mysql/*
 - MySQL 8.0 若用 `dnf remove mysql-community-server`，数据目录默认保留。
 
 ## 七、常见问题与注意事项
+
+```mermaid
+flowchart TD
+    A[MySQL 出问题] --> B{能连上吗?}
+    B -->|连不上| C{报错是什么?}
+    C -->|Can't connect through socket| C1[服务没启动 / socket 路径不一致<br/>/var/lib/mysql 权限不对]
+    C -->|Connection timed out| C2[防火墙或安全组拦了 3306]
+    C -->|Connection refused| C3[端口没有服务在听<br/>ss -lntp 确认]
+    B -->|能连但被拒| D[Access denied]
+    D --> D1[密码错 / host 不匹配<br/>SELECT host,user FROM mysql.user]
+    D --> D2[5.7+ 字段名变成 authentication_string]
+    B -->|能连但数据不对| E{现象}
+    E -->|中文乱码| E1[连接 / 服务端 / 库表 三层编码不一致]
+    E -->|my.cnf 不生效| E2[写错分节 / 被 includedir 覆盖 / 没重启]
+    E -->|认证插件报错| E3[8.0 caching_sha2_password<br/>老客户端不兼容]
+    E -->|启动失败| E4[数据目录属主不对<br/>chown -R mysql:mysql]
+```
+
+图解说明：
+
+- 「连不上 / 被拒 / 数据不对」三分法能把 10 类问题快速归位，避免在配置里乱改。
+- `timeout` 与 `refused` 的区别是关键分叉点：前者是被丢包（网络或防火墙），后者是到达了主机但端口没服务。
+- 「改了不生效」类问题几乎都是配置加载顺序或分节问题，用 `SHOW VARIABLES` 看运行时实际值比看文件更可靠。
+
+
 
 1. **`Can't connect to local MySQL server through socket '/var/lib/mysql/mysql.sock'`**。原因：服务没启动、socket 路径与配置不一致、或数据目录权限不对。排查：`systemctl status mysqld`、`ls -l /var/lib/mysql/mysql.sock`、看错误日志 `/var/log/mysqld.log`。
 2. **`Access denied for user 'root'@'localhost'`**。密码错、账号 host 不匹配、或账号被锁定。`SELECT host, user, authentication_string FROM mysql.user;` 确认；注意 5.7+ 的字段名变化。

@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Tomcat<Filter>
 
+> **一句话**：Filter 是 Servlet 规范给的「横切逻辑插槽」——在请求进 Servlet 前、响应出容器前各插一刀，链式编排，正序进、逆序出。
+
 ## 一、背景：为什么需要过滤器
 
 在 Web 应用里，有一类需求与具体业务无关，却几乎每个请求都要做：
@@ -64,6 +66,55 @@ source: OneNote 本地全文索引导出
 ```
 
 可以看到：**请求方向是正序（先 A 后 B 再 C），响应方向是逆序（先 C 后 B 再 A）**。这正是原文"最先截获客户端请求的过滤器将最后截获 Servlet/JSP 的响应信息"的含义。
+
+```mermaid
+sequenceDiagram
+    participant C as 客户端
+    participant A as Filter A
+    participant B as Filter B
+    participant D as Filter C
+    participant S as Servlet
+    C->>A: 请求
+    A->>A: 前置处理（doFilter 之前）
+    A->>B: chain.doFilter
+    B->>B: 前置处理
+    B->>D: chain.doFilter
+    D->>D: 前置处理
+    D->>S: chain.doFilter
+    S->>S: service() 业务处理
+    S-->>D: 返回
+    D->>D: 后置处理（doFilter 之后）
+    D-->>B: 返回
+    B->>B: 后置处理
+    B-->>A: 返回
+    A->>A: 后置处理
+    A-->>C: 响应
+```
+
+图解说明：
+
+- 整条链是**一次嵌套的调用栈**：`A.doFilter` 里调 `chain.doFilter`，后者又调 `B.doFilter`……Servlet 返回后调用栈逐层回退。
+- 「正序进、逆序出」不是容器特意排序，而是调用栈回退的自然结果——所以后置处理的顺序必然与前置相反。
+- 只有 `chain.doFilter` 被调用到的那一层才会继续向下；任一层不调用，请求就停在那里。
+- 后置处理是统计耗时、压缩响应、统一追加响应头的最佳位置，因为此时响应内容已经产生。
+
+```mermaid
+flowchart TD
+    R["请求进入 Filter"] --> F["执行 doFilter 之前的代码<br/>（前置处理）"]
+    F --> Q{"是否调用 chain.doFilter?"}
+    Q -->|是| N["交给下一个 Filter<br/>或最终 Servlet"]
+    N --> B["返回后执行 doFilter 之后的代码<br/>（后置处理）"]
+    B --> E["响应写回客户端"]
+    Q -->|否：鉴权失败/参数非法| X["直接 sendRedirect 或写错误码<br/>请求被短路"]
+    X --> E2["后续 Filter 与 Servlet 均不执行"]
+```
+
+图解说明：
+
+- 「短路」是 Filter 最有价值的能力之一：鉴权失败时不需要跑任何后续逻辑，也不该让请求继续下沉。
+- 短路时**必须自己把响应写完整**（状态码/重定向/错误页），否则客户端会拿到空响应。
+- 忘记调用 `chain.doFilter` 是最常见的低级 bug，表现为「页面一片空白且无异常」。
+- `finally` 块里的后置逻辑（耗时统计）不受短路影响，因为短路只是 `return`，`finally` 仍会执行。
 
 这个模型在代码上对应两个调用点：
 
@@ -127,6 +178,65 @@ public class MyFilter implements Filter {
 
 **重要提醒**：`doFilter` 里如果直接写响应而不调用 `chain.doFilter`，请求会被"短路"，后续过滤器和 Servlet 都不会执行。
 
+### 4.1 Filter 的生命周期与接口结构
+
+```mermaid
+stateDiagram-v2
+    [*] --> 已声明: web.xml &lt;filter&gt; 或 @WebFilter
+    已声明 --> 实例化: 应用启动，容器 new 一个实例
+    实例化 --> 已初始化: init(FilterConfig) 读取 init-param
+    已初始化 --> 拦截中: 每个匹配请求调用 doFilter
+    拦截中 --> 拦截中: 并发多线程同时调用，单实例多线程
+    拦截中 --> 已销毁: 应用停止/卸载
+    已销毁 --> [*]: destroy() 释放资源
+```
+
+图解说明：
+
+- `init` 与 `destroy` 在整个应用生命周期内**各只调用一次**，`doFilter` 才是每个请求都调用的。
+- 容器对同一个 `<filter>` 只创建**一个实例**，所有请求并发调用它的 `doFilter`——这就是不能用成员变量存请求状态的根本原因。
+- 初始化参数在 `init` 时读取后通常存成 `final` 字段，之后 `doFilter` 只读不写，因此是线程安全的。
+- `destroy` 是释放连接池、线程、缓存的时机；应用热部署时它也会被调用。
+
+```mermaid
+classDiagram
+    class Filter {
+        <<interface>>
+        +init(FilterConfig)
+        +doFilter(ServletRequest, ServletResponse, FilterChain)
+        +destroy()
+    }
+    class FilterConfig {
+        <<interface>>
+        +getFilterName()
+        +getInitParameter(String)
+        +getInitParameterNames()
+        +getServletContext()
+    }
+    class FilterChain {
+        <<interface>>
+        +doFilter(ServletRequest, ServletResponse)
+    }
+    class MyFilter {
+        -encoding
+        +init(FilterConfig)
+        +doFilter(req, resp, chain)
+        +destroy()
+    }
+    Filter <|.. MyFilter
+    MyFilter --> FilterConfig : init 时读取
+    MyFilter --> FilterChain : doFilter 时放行
+    FilterChain --> Filter : 指向下一个
+    FilterChain --> Servlet : 链尾
+```
+
+图解说明：
+
+- `FilterConfig` 只在 `init` 阶段有意义，是容器把 `<init-param>` 递给过滤器的通道。
+- `FilterChain` 是链式调用的关键，它内部持有「下一个是谁」的信息，可以是下一个 Filter，也可以是最终的 Servlet。
+- 应用开发者只实现 `Filter`，`FilterChain` 与 `FilterConfig` 由容器提供，不要自己实现。
+- 类图里的箭头方向说明了依赖关系：过滤器依赖容器提供的两个接口，容器负责把它们串起来。
+
 ## 五、在 web.xml 中部署过滤器
 
 ### 5.1 声明过滤器（`<filter>`）
@@ -178,6 +288,34 @@ public class MyFilter implements Filter {
 4. **默认匹配**：`/`，匹配所有未被其它规则命中的请求。
 
 同一个 `<filter-mapping>` 里可以同时写多个 `<url-pattern>` 或多个 `<servlet-name>`，表示"或"关系。
+
+```text
+url-pattern 四种匹配方式（与 Servlet 映射规则一致）
+
+请求路径 /book/list
+
+① 精确匹配   /book/list         ✔ 命中（优先级最高）
+② 前缀匹配   /book/*            ✔ 命中（次之，取最长前缀）
+             /book              ✘ 注意：/book/* 也能匹配 /book 本身
+③ 扩展名匹配 *.jsp              ✘ 路径不是 .jsp 结尾
+④ 默认匹配   /                  ✘ 只在前面都没命中时兜底
+
+同一个 mapping 里写多个 pattern = 「或」关系
+  <url-pattern>/book/*</url-pattern>
+  <url-pattern>/admin/*</url-pattern>   → 命中任意一个即过滤
+
+不支持的写法（常见错误）
+  ✘ 排除某路径：Servlet 规范没有 <exclude-url-pattern>
+     → 只能在 Filter 代码里判断白名单
+  ✘ /book/*.jsp 这种混合写法
+```
+
+图解说明：
+
+- 匹配优先级是「精确 > 最长前缀 > 扩展名 > 默认」，所以 `/book/*` 一定排在 `/*` 前面生效。
+- 过滤器的匹配发生在 Servlet 匹配**之前**，因此过滤器看到的是完整请求路径，Servlet 拿到的是去掉了前缀的部分。
+- 规范没有提供排除语法，这是工程上最常遇到的限制——白名单通常写成 `<init-param>` 配置，在代码里判断。
+- 注意 `/book/*` 匹配 `/book` 本身（规范规定如此），做白名单时容易漏掉这个边界。
 
 ### 5.4 过滤器顺序
 
@@ -335,6 +473,80 @@ MyFilterA: 响应返回
 - 需要在 Service/DAO 层织入横切逻辑（如事务），用 AOP。
 
 一个常见组合是：Filter 做编码与最外层鉴权，Interceptor 做细粒度权限，AOP 做事务和日志。
+
+### 7.1 Filter 与 Servlet 的对比
+
+| 维度 | Filter | Servlet |
+| --- | --- | --- |
+| 规范角色 | 横切拦截器，不产出业务内容 | 业务处理者，产出响应 |
+| 接口方法 | `init` / `doFilter` / `destroy` | `init` / `service` / `destroy` |
+| 调用方式 | 容器把 `FilterChain` 交给它，由它决定是否放行 | 容器直接调用 `service`，无链可放行 |
+| 匹配依据 | `<filter-mapping>` 的 `<url-pattern>` 或 `<servlet-name>` | `<servlet-mapping>` 的 `<url-pattern>` |
+| 数量关系 | 一个请求可命中 0..N 个 Filter | 一个请求最终命中 1 个 Servlet |
+| 生命周期 | 应用启动即初始化（早于 Servlet 加载） | 首次被请求时加载（懒加载，可用 `load-on-startup` 提前） |
+| 能否短路 | 能，不调用 `chain.doFilter` 即终止 | 不能 |
+| 能否访问静态资源 | 能，`/*` 也能拦到 DefaultServlet 的请求 | 需自己映射 |
+| 线程安全要求 | 单实例多线程，禁止保存请求级状态 | 同样单实例多线程，禁止保存请求级状态 |
+
+### 7.2 三层拦截的嵌套关系
+
+```mermaid
+flowchart TD
+    R["HTTP 请求"] --> F1["Filter 1<br/>编码设置"]
+    F1 --> F2["Filter 2<br/>最外层鉴权"]
+    F2 --> DS["DispatcherServlet<br/>（Spring MVC 的 Servlet）"]
+    DS --> I1["Interceptor preHandle"]
+    I1 --> C["Controller 方法"]
+    C --> A["AOP 切面<br/>事务/日志/缓存"]
+    A --> S["Service / DAO"]
+    S --> A2["AOP 后置"]
+    A2 --> C2["Controller 返回"]
+    C2 --> I2["Interceptor postHandle / afterCompletion"]
+    I2 --> F3["Filter 后置处理"]
+    F3 --> P["响应写回"]
+```
+
+图解说明：
+
+- 三层的位置关系是**由外到内**：Filter 在容器层、Interceptor 在 DispatcherServlet 内部、AOP 在方法调用层。
+- 越靠外越「通用」，越靠内越「业务」：编码、压缩、跨域在最外层；权限、参数校验在中间；事务、缓存在最内层。
+- Filter 看不到 `HandlerMethod`、看不到方法注解，所以做不了「按方法名鉴权」；Interceptor 可以。
+- 反过来，Filter 能拦到静态资源与 forward/include 请求，而 Interceptor 只对进入 DispatcherServlet 的请求生效。
+
+```mermaid
+mindmap
+  root((Filter 使用要点))
+    必做
+      调用 chain.doFilter
+      编码设置放最前
+      线程安全设计
+      配置化 init-param
+    常见用途
+      编码统一
+      登录鉴权
+      耗时统计
+      响应压缩
+      XSS 清洗
+      跨域头
+    坑
+      忘记 doFilter 空白页
+      成员变量存请求状态
+      注解顺序无保证
+      url-pattern 不支持排除
+      forward 请求默认不过滤
+      阻塞操作拖慢吞吐
+    与 Spring 整合
+      FilterRegistrationBean 设顺序
+      @Component 自动注册为 /*
+      拿 Bean 用 WebApplicationContextUtils
+```
+
+图解说明：
+
+- 「必做」三条是底线：放行、编码顺序、线程安全——任一条出错都会造成难以定位的线上问题。
+- 「坑」里的 `forward` 默认不过滤最隐蔽：站内转发后的请求不会重新走同一批 Filter，需要显式配 `<dispatcher>FORWARD</dispatcher>`。
+- Spring Boot 里用 `@Component` 注册 Filter 会得到 `/*` 映射且顺序不直观，务必改用 `FilterRegistrationBean` 显式设 `setOrder`。
+- 过滤器处在所有请求的必经之路上，任何同步 IO（查库、调接口）都会放大成全局延迟，重活要下沉或异步。
 
 ## 八、常见问题与注意事项
 

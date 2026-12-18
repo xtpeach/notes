@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # JavaScript<新兴的 API>
 
+> **一句话**：这些 API 都不属于 ECMAScript，而是浏览器各自独立规范提供的宿主能力（动画帧、页面可见性、文件读取、后台线程、服务端推送）；使用它们的前提永远是先做能力检测。
+
 随着 HTML5的出现，面向位来 Web 应用的 JavaScript API 也得到了极大的发展。这些 API 没有包含在 HTML5规范中，而是各自有各自的规范。但是，它们都属于“HTML5相关的 API”。无论如何，浏览器已经着手实现这些 API，而 Web 应用开发人员也都开始使用它们了。很多 API 都带有特定于浏览器的前缀，比如微软是 ms，而 Chrome 和 Safari 是 webkit。通过添加这些前缀，不同的浏览器可以测试还在开发中的新 API，不过请记住，去掉前缀之后的部分在所有浏览器中都是一致的。
 
 ## 背景：这些 API 从哪里来
@@ -21,6 +23,42 @@ source: OneNote 本地全文索引导出
 > 关于前缀：Firefox 使用 `moz` 前缀，Chrome 与 Safari 使用 `webkit` 前缀，微软（旧版 IE/Edge）使用 `ms` 前缀。这些前缀目前大多已经去掉，但在遗留代码与老版本浏览器中仍然会遇到。**具体去前缀的时间点以具体版本为准**。
 
 本篇覆盖五组 API：`requestAnimationFrame()`、Page Visibility API、File API、Web Workers、Server-Sent Events（SSE）。
+
+```mermaid
+mindmap
+  root((新兴的宿主 API))
+    requestAnimationFrame
+      把重绘时机交给浏览器
+      每帧都要重新请求
+      取消用 cancelAnimationFrame
+    Page Visibility
+      document.hidden
+      document.visibilityState
+      visibilitychange 事件
+    File API
+      File 与 FileList
+      Blob 与 slice 分片
+      FileReader 异步读取
+      createObjectURL
+    Web Workers
+      后台线程做耗时计算
+      postMessage 结构化克隆
+      不能访问 DOM
+    Server-Sent Events
+      EventSource 单向推送
+      事件流格式
+      自动重连 Last-Event-ID
+    共同前提
+      能力检测
+      前缀回退
+      以具体版本为准
+```
+
+图解说明：
+
+- 五组 API 解决的是五类不同的痛点：动画卡顿、后台浪费资源、无法读本地文件、主线程被阻塞、需要服务端主动推送。
+- 它们全部由宿主提供，因此都面临「支持不一致 + 历史上带前缀」的共同问题，落地前必须能力检测。
+- 最后一支是使用纪律：不要假设某能力一定存在，也不要把「带前缀的写法」当成永久方案。
 
 ## 一、requestAnimationFrame()
 
@@ -53,6 +91,27 @@ source: OneNote 本地全文索引导出
 - **与浏览器调度不协同**。定时器的触发时刻由 JS 引擎的定时器队列决定，并不与屏幕的垂直同步信号对齐，因此动画常常出现「一帧长一帧短」的抖动。同时，即使页面处于后台标签页，定时器仍可能继续触发，白白消耗 CPU 与电量。
 
 `requestAnimationFrame()` 的价值正在于此：它把「什么时候重绘」的决定权交给浏览器，浏览器会按照显示器的刷新节奏，在每一帧开始前调用你传入的回调。
+
+```mermaid
+sequenceDiagram
+    participant B as 浏览器调度
+    participant C as 你的回调
+    Note over B: 一帧约 16.7ms 60Hz
+    B->>C: 第 1 帧 传入 timestamp t0
+    C->>B: 计算进度并写样式
+    C->>B: requestAnimationFrame 请求下一帧
+    B->>C: 第 2 帧 传入 timestamp t1
+    C->>B: elapsed = t1 - t0 决定进度
+    C->>B: 再次请求
+    Note over B: 页面切到后台 回调被暂停或降频
+    B-->>C: 恢复可见后继续
+```
+
+图解说明：
+
+- 与 `setInterval` 的根本差别是：回调**由浏览器在重绘前调用**，因此天然与屏幕刷新对齐，不会出现「一帧长一帧短」。
+- 每一帧结束时都要**重新请求**，否则动画立刻停止——这是最容易漏写的一行。
+- 后台标签页会被暂停或降频，所以它不能当计时器用；按时间而不是按帧计算进度，才能在不同刷新率下保持同样速度。
 
 ### 1.3 基本用法
 
@@ -231,6 +290,29 @@ document.addEventListener("visibilitychange", function () {
 - **停止动画循环**：切到后台时 `cancelAnimationFrame`，回到前台重新启动。
 - **注意**：可见性描述的是「是否被用户看到」，与「窗口是否获得焦点」不是一回事。判断焦点仍应使用 `focus`/`blur` 事件。
 
+```mermaid
+stateDiagram-v2
+    [*] --> visible: 页面加载完成
+    visible --> hidden: 切到别的标签页 或最小化
+    hidden --> visible: 用户切回本页
+    hidden: document.hidden 为 true
+    visible: document.hidden 为 false
+    note right of hidden
+      在这里暂停轮询 动画 音视频
+      定时器会被浏览器降频
+    end note
+    note right of visible
+      恢复播放与轮询
+      注意 不等于拥有焦点
+    end note
+```
+
+图解说明：
+
+- 只有两个状态，切换时在 `document` 上触发 `visibilitychange`，判断依据是 `document.hidden` 或 `document.visibilityState`。
+- 「可见」不等于「有焦点」：窗口并排摆放时页面可见但焦点在别处，判断焦点仍要用 `focus`/`blur`。
+- 状态机给了暂停/恢复一个明确挂载点：进入 hidden 时停掉轮询、动画与音视频，回到 visible 时再启动。
+
 ## 三、File API
 
 ### 3.1 解决什么问题
@@ -340,6 +422,45 @@ input.addEventListener("change", function (event) {
 
 读取图片预览时使用 `readAsDataURL`：
 
+```mermaid
+classDiagram
+    class Blob {
+      +size
+      +type
+      +slice(start, end)
+    }
+    class File {
+      +name
+      +lastModifiedDate
+    }
+    class FileList {
+      +length
+      +item(i)
+    }
+    class FileReader {
+      +result
+      +error
+      +readAsText()
+      +readAsDataURL()
+      +readAsArrayBuffer()
+      +abort()
+    }
+    class URL {
+      +createObjectURL(blob)
+      +revokeObjectURL(url)
+    }
+    Blob <|-- File
+    FileList "1" o-- "many" File
+    FileReader ..> Blob : 异步读取
+    URL ..> Blob : 生成临时对象地址
+```
+
+图解说明：
+
+- `File` 继承自 `Blob`，所以 `slice()` 分片、`createObjectURL()` 这些能力对文件同样可用——大文件分片上传就建立在这条继承关系上。
+- `FileList` 是类数组（来自 `input.files` 或 `dataTransfer.files`），它只是入口，真正干活的只有 `FileReader`。
+- `FileReader` 是**异步**的：结果只在 `load` 事件之后才可用，读取途中可以用 `abort()` 取消。
+
 ```js
 var reader = new FileReader();
 reader.onload = function (evt) {
@@ -443,6 +564,26 @@ self.onmessage = function (event) {
 
 输出说明：主线程把数组发给 Worker，Worker 排序后回传，主线程在 `onmessage` 中拿到 `[1,2,3,4,5]`；主线程在此期间不会被阻塞。
 
+```mermaid
+sequenceDiagram
+    participant M as 主线程 window
+    participant W as Worker 线程 self
+    M->>W: new Worker 注册 onmessage
+    M->>W: postMessage 数据 结构化克隆
+    Note over M: 主线程继续响应事件与渲染 不被阻塞
+    W->>W: 在自己的全局作用域里做耗时计算
+    W->>M: postMessage 结果
+    M->>M: onmessage 拿到结果 再更新 DOM
+    Note over W: Worker 里没有 document 无法改界面
+    M->>W: terminate 结束线程
+```
+
+图解说明：
+
+- 两边**不共享内存**：消息会被结构化克隆，所以改一边的对象不会影响另一边（代价是大数组的拷贝开销，可用 Transferable 转移缓冲区）。
+- Worker 拿不到 `document`，任何界面更新都必须 `postMessage` 回主线程由主线程执行。
+- 主线程不被阻塞是全部价值所在：排序、图像处理、加密这类重计算都适合搬进 Worker。
+
 ### 4.3 传递数据
 
 `postMessage` 的数据会被**结构化克隆**（structured clone），而不是共享引用。这意味着：
@@ -536,6 +677,31 @@ data: 指定重连间隔（毫秒）
 ```
 
 说明：`data:` 行的内容会被拼成一条消息（多行以换行连接），以空行结束；`event:` 指定的事件名需要用 `addEventListener` 监听；`id:` 用于断线重连时告诉服务器「我收到哪了」（服务器应把它作为 `Last-Event-ID` 请求头读出来）。
+
+```text
+一次 SSE 会话的生命周期
+
+  浏览器                                   服务器
+    │── GET /events ───────────────────────►│
+    │◄─ 200 Content-Type: text/event-stream ─│
+    │◄─ data: 第一条消息 ───────────────────│  ← 空行代表一条结束
+    │◄─ event: add / data: 新增 ────────────│  ← 自定义事件 用 addEventListener
+    │◄─ id: 42 / data: 带 ID ───────────────│  ← 记录进度
+    │                                       │
+    │ ✂ 网络中断                             │
+    │── GET /events  Last-Event-ID: 42 ────►│  ← 浏览器自动重连并带上进度
+    │◄─ 补发 42 之后的消息 ──────────────────│
+    │                                       │
+    └─ source.close()  → 不再重连            │
+
+  关键约束：单向 只支持文本 连接数有限 必须关闭缓冲
+```
+
+图解说明：
+
+- 整条通道是「一次 HTTP 请求 + 持续写入响应」，浏览器侧只负责解析事件流并触发事件。
+- `id:` 与 `Last-Event-ID` 是一对：有了它，服务器才能在重连后补发遗漏消息，否则客户端会出现消息缺口。
+- `close()` 之后不会自动重连；如果在 `onerror` 里决定放弃重连，也必须显式调用 `close()`。
 
 ### 5.3 自定义事件
 

@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Tomcat<启动过程>
 
+> **一句话**：Tomcat 启动就是 `Bootstrap` 读 `server.xml` 把一张「Server → Service → Connector/Engine → Host → Context → Wrapper」的对象树搭出来，再自顶向下逐层 init/start，最后阻塞在 shutdown 端口上等命令。
+
 ## 一、结构
 
 Tomcat 最顶层容器叫 Server，代表整个服务器，Server 中包含至少一个 Service，用于具体提供服务，Service 主要包含：Connector 和 Container，前者处理链接并提供 Socket 与 request 和 response 的转换，Container 用于封装和管理 Servlet，以及具体处理 request 请求。
@@ -41,7 +43,54 @@ Server（org.apache.catalina.Server，StandardServer）
 | Context | `org.apache.catalina.Context` | `StandardContext` | `<Context>` 或自动部署 |
 | Wrapper | `org.apache.catalina.Wrapper` | `StandardWrapper` | `web.xml` 的 `<servlet>` |
 
-### 1.2 三条主线
+### 1.2 组件层级全景图
+
+```mermaid
+flowchart TD
+    S["Server（StandardServer）<br/>整个 Tomcat 实例"]
+    S --> SV["Service（StandardService）"]
+    SV --> C1["Connector :8080<br/>HTTP/1.1"]
+    SV --> C2["Connector :8009<br/>AJP/1.3"]
+    SV --> E["Engine（StandardEngine）<br/>顶层容器，唯一"]
+    C1 -.协议处理.-> E
+    C2 -.协议处理.-> E
+    E --> H1["Host localhost<br/>虚拟主机"]
+    E --> H2["Host www.a.com"]
+    H1 --> CX1["Context /myapp<br/>一个 Web 应用"]
+    H1 --> CX2["Context ''（ROOT）"]
+    CX1 --> W1["Wrapper（一个 Servlet）"]
+    CX1 --> W2["Wrapper（另一个 Servlet）"]
+```
+
+图解说明：
+
+- 一条 Service 里 **Connector 可以有多个、Engine 只能有一个**；多个 Connector 共用同一个 Engine，所以同一套应用能被多种协议访问。
+- 请求是**从上往下分发**的：Engine 按 `Host` 头选 Host，Host 按路径前缀选 Context，Context 按映射表选 Wrapper（Servlet）。
+- 反过来，响应沿着同一条树**从下往上**逐层返回，最后由 Connector 写回 Socket。
+- 左边虚线表示 Connector 与 Engine 之间不是父子关系，而是「Connector 拿到请求后调用 `service.getContainer().getPipeline()`」这种引用关系。
+
+```text
+一图记住「谁包含谁」与「谁调用谁」
+
+包含关系（配置/对象树）：
+  Server ⊃ Service ⊃ { Connector ×N , Engine ⊃ Host ⊃ Context ⊃ Wrapper }
+
+调用关系（请求路径）：
+  Connector ──> Engine ──> Host ──> Context ──> Wrapper ──> Servlet
+     ↑                                                   │
+     └────────────── 响应逐层返回 ────────────────────────┘
+
+数量关系：
+  1 Server : N Service : N Connector : 1 Engine : N Host : N Context : N Wrapper
+```
+
+图解说明：
+
+- 「包含关系」决定 `server.xml` 怎么写，「调用关系」决定请求怎么走，两者不要混为一谈。
+- 数量关系里唯一是「1」的是 Service → Engine，这是 Tomcat 结构中最容易被忽略的硬约束。
+- Wrapper 不在 `server.xml` 里出现，它由 `WEB-INF/web.xml` 的 `<servlet>` 或 `@WebServlet` 注解在 Context 启动时生成。
+
+### 1.3 三条主线
 
 理解 Tomcat 的结构要抓住三条主线：
 
@@ -91,7 +140,46 @@ Bootstrap.main(args)
 - **`setAwait(true)`**：Tomcat 启动完成后，Server 线程会阻塞在 `await()` 上监听 shutdown 端口（默认 8005）。这就是 `startup.sh` 返回而进程仍然存活的原因。
 - **`Digester`**：`Catalina.load()` 使用 Tomcat 的 `Digester`（基于 SAX 的规则驱动 XML 解析器）把 `server.xml` 的每个元素映射成对应的对象，并通过 `setNext` 规则建立父子关系。这是"server.xml 就是对象结构"的技术实现。
 
-### 2.2 观察启动过程
+### 2.2 启动时序图
+
+```mermaid
+sequenceDiagram
+    participant SH as startup.sh
+    participant BS as Bootstrap
+    participant CA as Catalina
+    participant SV as StandardServer
+    participant SVC as StandardService
+    participant CN as Connector
+    participant CT as Container(Engine/Host/Context)
+    SH->>BS: main(args)
+    BS->>BS: 初始化类加载器<br/>common/catalina/shared
+    BS->>BS: new Bootstrap().init()
+    BS->>CA: 创建 Catalina 实例 → catalinaDaemon
+    BS->>CA: setAwait(true)
+    BS->>CA: load(args)
+    CA->>CA: Digester 解析 conf/server.xml
+    CA->>SV: 创建 Server 对象图
+    CA->>SV: server.init()
+    SV->>SVC: 逐个 service.init()
+    SVC->>CN: connector.init()
+    SVC->>CT: engine.init()
+    BS->>CA: start()
+    CA->>SV: server.start()
+    SV->>SVC: service.start()
+    SVC->>CN: connector.start()（绑定端口、起线程池）
+    SVC->>CT: engine.start()（部署各 Context）
+    CT-->>SV: 全部就绪
+    SV->>SV: await() 阻塞监听 shutdown 端口
+```
+
+图解说明：
+
+- 时序分**两大段**：`load` 阶段只解析配置、建对象、调 `init`，端口**还没监听**；`start` 阶段才真正绑定端口、部署应用。
+- 类加载器在 `Bootstrap` 里最先初始化，因为后面 `Digester` 要用它来加载 `StandardXxx` 实现类。
+- 最后的 `await()` 是「进程为什么不退出」的答案：`startup.sh` 早就返回了，是 Server 线程一直阻塞在 shutdown 端口上。
+- 任何一层 `startInternal()` 抛异常都会让状态机进入 `FAILED`，整条链路启动中断——排查启动卡住就是看日志停在哪一层。
+
+### 2.3 观察启动过程
 
 ```bash
 # 前台启动，日志直接输出到控制台，便于观察
@@ -111,7 +199,7 @@ INFO: Server startup in [xxx] milliseconds
 
 `Starting ProtocolHandler` 是 Connector 的 start，`Deploying web application` 是 Context 的 start，最后的 `Server startup in` 意味着整条链路启动完毕。
 
-### 2.3 `startup.sh` 与 `catalina.sh run` 的区别
+### 2.4 `startup.sh` 与 `catalina.sh run` 的区别
 
 | 命令 | 是否后台 | 日志去向 | 适用场景 |
 | --- | --- | --- | --- |
@@ -191,6 +279,82 @@ public abstract class LifecycleBase implements Lifecycle {
 ```
 
 这就是为什么各个 `StandardXxx` 类里看不到 `start()` 的业务代码，而是在 `startInternal()` / `stopInternal()` / `initInternal()` / `destroyInternal()` 中实现。
+
+### 3.2.1 生命周期状态机
+
+```mermaid
+stateDiagram-v2
+    [*] --> NEW: new 对象
+    NEW --> INITIALIZING: init()
+    INITIALIZING --> INITIALIZED
+    INITIALIZED --> STARTING_PREP: start()
+    STARTING_PREP --> STARTING: startInternal()
+    STARTING --> STARTED
+    STARTED --> STOPPING_PREP: stop()
+    STOPPING_PREP --> STOPPING: stopInternal()
+    STOPPING --> STOPPED
+    STOPPED --> DESTROYING: destroy()
+    DESTROYING --> DESTROYED
+    DESTROYED --> [*]
+    STARTING --> FAILED: 抛异常
+    STOPPING --> FAILED: 抛异常
+    NEW --> STARTING_PREP: 未 init 直接 start，会自动先 init
+```
+
+图解说明：
+
+- 状态迁移全部由 `LifecycleBase` 的 `setStateInternal()` 驱动，子类只管实现 `initInternal/startInternal/stopInternal/destroyInternal`。
+- `NEW → STARTING_PREP` 有一条「捷径」：`start()` 发现还没 `init()` 会先替你调用，所以 `server.start()` 不必显式先 `init()`。
+- 每次状态变化都会广播 `LifecycleEvent` 给所有 `LifecycleListener`——这就是 `<Listener>` 能插入初始化动作的原因。
+- 进入 `FAILED` 后组件不可再用，这也是「一个 Context 启动失败导致整个应用不可用」的状态依据。
+
+### 3.2.2 生命周期与容器的类结构
+
+```mermaid
+classDiagram
+    class Lifecycle {
+        <<interface>>
+        +init()
+        +start()
+        +stop()
+        +destroy()
+        +addLifecycleListener()
+        +getState()
+    }
+    class LifecycleBase {
+        <<abstract>>
+        #initInternal()
+        #startInternal()
+        #stopInternal()
+        #destroyInternal()
+        -setStateInternal()
+    }
+    class ContainerBase {
+        <<abstract>>
+        +addChild()
+        +findChild()
+        +getPipeline()
+        #backgroundProcess()
+    }
+    class StandardEngine
+    class StandardHost
+    class StandardContext
+    class StandardWrapper
+    Lifecycle <|.. LifecycleBase
+    LifecycleBase <|-- ContainerBase
+    ContainerBase <|-- StandardEngine
+    ContainerBase <|-- StandardHost
+    ContainerBase <|-- StandardContext
+    ContainerBase <|-- StandardWrapper
+    ContainerBase --> Pipeline
+```
+
+图解说明：
+
+- 接口 `Lifecycle` 定义「什么时候能做什么」，抽象类 `LifecycleBase` 定义「状态机怎么走」，`ContainerBase` 补上「容器共有的能力」。
+- 四个 `StandardXxx` 容器是兄弟关系，都从 `ContainerBase` 继承，因此**容器树靠 `addChild` 通用地搭建**，与具体层级无关。
+- `ContainerBase` 持有一条 `Pipeline`，所以任何一级容器都可以挂 `<Valve>`。
+- `backgroundProcess()` 是那条后台线程的入口，`reloadable`、Session 清理都靠它。
 
 `LifecycleState` 枚举定义的状态：
 
@@ -336,6 +500,52 @@ Engine Pipeline
                                             └─ 创建 FilterChain → Filter → Servlet
 ```
 
+### 6.1.1 管道嵌套的执行顺序图
+
+```mermaid
+flowchart TD
+    R["Connector 拿到请求"] --> EV1["Engine Pipeline<br/>自定义 Valve"]
+    EV1 --> EB["StandardEngineValve（basic）"]
+    EB --> HV1["Host Pipeline<br/>自定义 Valve"]
+    HV1 --> HB["StandardHostValve（basic）"]
+    HB --> CV1["Context Pipeline<br/>自定义 Valve"]
+    CV1 --> CB["StandardContextValve（basic）"]
+    CB --> WV["Wrapper Pipeline<br/>StandardWrapperValve（basic）"]
+    WV --> FC["创建 FilterChain"]
+    FC --> F1["Filter 1"] --> F2["Filter 2"] --> S["Servlet.service()"]
+    S -.响应原路返回.-> WV
+```
+
+图解说明：
+
+- 每一层 Pipeline 的**最后**一站一定是 basic Valve，它负责「把请求交给下一层容器」，不能被删除。
+- 请求是**单向向下的嵌套调用栈**：Engine 的 basic 调 Host 的 Pipeline，Host 的 basic 调 Context 的 Pipeline……一直到 Servlet。
+- 响应则是**调用栈自然回退**的结果：Servlet 返回后，`getNext().invoke()` 逐层返回，自定义 Valve 里 `chain` 之后的代码依次执行。
+- 这与 FilterChain 完全同构，只是 Tomcat 把它做成了**多层**，而 Servlet 规范只有一层。
+
+```text
+用「调用栈」理解管道（数字为执行顺序）
+
+  Connector.invoke()
+   └─ 1  EngineValve(自定义) 前置
+       └─ 2  StandardEngineValve  ← basic，调 Host 管道
+           └─ 3  HostValve(自定义) 前置
+               └─ 4  StandardHostValve ← basic
+                   └─ 5  ContextValve(自定义) 前置
+                       └─ 6  StandardContextValve ← basic
+                           └─ 7  StandardWrapperValve ← basic
+                               └─ 8  FilterChain → Servlet
+                           └─ 9  ContextValve 后置
+                   └─ 10 HostValve 后置
+           └─ 11 EngineValve 后置
+```
+
+图解说明：
+
+- 奇数层是自定义 Valve 的**前置**处理，9/10/11 是对应的**后置**处理，顺序正好倒过来。
+- 因此「耗时统计」这类逻辑写在 `getNext().invoke()` 前后各一行即可，天然覆盖整条链。
+- 想让某个 Valve 生效在哪个层级，就把它配置在哪个容器下（Engine / Host / Context / Wrapper）。
+
 ### 6.2 核心代码结构
 
 ```java
@@ -479,6 +689,32 @@ Socket 读写         解析请求行/头/体        CoyoteRequest → HttpServl
 
 > 不同 Tomcat 版本支持的 `protocol` 取值与默认 IO 模型可能不同，**以具体版本文档为准**。
 
+### 7.1.1 Connector 内部三段式与线程模型
+
+```mermaid
+flowchart LR
+    subgraph EP["Endpoint（TCP/IP 层）"]
+        A["Acceptor 线程<br/>accept 新连接"]
+        P["Poller 线程<br/>事件轮询可读/可写"]
+        TP["线程池<br/>maxThreads/minSpareThreads"]
+        A --> P --> TP
+    end
+    subgraph PR["Processor（HTTP 层）"]
+        H["Http11Processor<br/>解析请求行/头/体<br/>Keep-Alive 处理"]
+    end
+    subgraph AD["Adapter（适配层）"]
+        CA["CoyoteAdapter<br/>CoyoteRequest → HttpServletRequest"]
+    end
+    TP --> H --> CA --> CT["Container Pipeline"]
+```
+
+图解说明：
+
+- 三层职责严格分离：Endpoint 只认字节流、Processor 只认 HTTP、Adapter 只做 Servlet 化——这也是「Connector 同时实现 TCP/IP 和 HTTP」的落点。
+- **一个请求独占一个线程**直到响应完成，因此 `maxThreads` 直接决定并发处理上限；Keep-Alive 空闲连接只占连接名额、不占线程。
+- Acceptor 只负责接收连接，真正的读写事件由 Poller 轮询后派发给线程池，避免一个线程被单个连接拖住。
+- `maxConnections` 与 `acceptCount` 决定「连接太多时怎么办」：前者是同时持有的连接上限，后者是超出后进内核队列的长度，队列满即直接拒绝。
+
 ### 7.2 请求在 Connector 内的流转
 
 以 NIO 模式为例：
@@ -547,6 +783,44 @@ public Connector(String protocol) {
 8. **`startInternal` 抛异常会导致整体启动失败**：容器启动是自顶向下的，一个 Context 启动失败可能影响整个 Host 的部署（具体行为取决于 `deployXML`/`autoDeploy` 与异常处理配置，**以具体版本为准**）。
 9. **性能排查思路**：先定位是 Connector 层（连接数、线程池、排队）还是容器层（Filter、Servlet 业务逻辑）。`Thread` 堆栈和访问日志的 `%D`（耗时）是主要手段。
 10. **版本差异**：本文涉及的类名、默认参数、生命周期方法在 Tomcat 各版本间有差异（特别是 8.5 → 9 → 10 的 `javax` → `jakarta` 迁移）。实践时**以具体版本的官方文档和源码为准**。
+
+## 八.1 启动问题排查思路
+
+```mermaid
+mindmap
+  root((Tomcat 启动问题))
+    卡住不动
+      看 catalina.out 最后一行
+      shutdown 端口被占
+      应用初始化阻塞
+      数据库/远程配置等待
+    启动后立即退出
+      容器里用了 startup.sh
+      改用 catalina.sh run
+      主进程已退出
+    Server startup 后仍 404
+      应用没部署成功
+      appBase/docBase 路径
+      Deployment 日志有异常
+      defaultHost 不匹配
+    OutOfMemoryError Metaspace
+      reloadable=true
+      autoDeploy=true
+      频繁热部署
+      ClassLoader 无法回收
+    Address already in use
+      8080 冲突
+      8005 冲突
+      8009 冲突
+      多实例未改端口
+```
+
+图解说明：
+
+- 排查第一步永远是**看 `catalina.out` 最后一行**，它能直接告诉你卡在类加载、Connector 绑定端口还是某个 Context 的部署。
+- 「启动成功但 404」与「启动失败」是两类问题：前者说明容器活着，问题在部署位置或访问路径。
+- Metaspace 泄漏几乎都是热部署导致的，生产环境把 `reloadable` 和 `autoDeploy` 都关掉能直接消灭这一类故障。
+- 三个端口（8080/8005/8009）在同机多实例时必须全改，其中 8005 冲突最隐蔽——会表现为「实例被别的实例误关」。
 
 ## 九、小结
 

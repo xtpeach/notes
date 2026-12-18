@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Tomcat<server.xml>
 
+> **一句话**：`server.xml` 就是 Tomcat 运行时对象图的声明式描述——XML 的嵌套关系等于对象的父子关系，属性等于 setter 调用。
+
 ## 一、server.xml 是什么
 
 `conf/server.xml` 是 Tomcat 的**主配置文件**。Tomcat 启动时由 `Catalina` 类解析这个文件，用它描述的组件结构在 JVM 里搭出整个服务器：监听哪些端口、用什么协议、有哪些虚拟主机、每个应用放在哪里。
@@ -38,6 +40,54 @@ source: OneNote 本地全文索引导出
                 └── <Context>     Web 应用（可以有多个）
                      └── <Wrapper>  Servlet（由容器自动生成，不在配置里直接写）
 ```
+
+```mermaid
+flowchart TD
+    SRV["&lt;Server port shutdown&gt;<br/>整个 Tomcat 实例"]
+    SRV --> L["&lt;Listener/&gt; ×N<br/>生命周期监听器"]
+    SRV --> GNR["&lt;GlobalNamingResources&gt;<br/>全局 JNDI 资源"]
+    SRV --> SVC["&lt;Service name&gt;<br/>Connector 组 + 一个容器"]
+    SVC --> CN1["&lt;Connector port=8080&gt;<br/>HTTP/1.1"]
+    SVC --> CN2["&lt;Connector port=8443&gt;<br/>HTTPS"]
+    SVC --> CN3["&lt;Connector port=8009&gt;<br/>AJP/1.3"]
+    SVC --> ENG["&lt;Engine defaultHost&gt;<br/>顶层容器（唯一）"]
+    ENG --> RL["&lt;Realm/&gt; 认证域"]
+    ENG --> VL["&lt;Valve/&gt; 阀门"]
+    ENG --> HST["&lt;Host name appBase&gt;<br/>虚拟主机"]
+    HST --> CTX["&lt;Context path docBase&gt;<br/>Web 应用"]
+    CTX -.运行时自动生成.-> WR["&lt;Wrapper&gt;<br/>Servlet（不在 server.xml 里写）"]
+```
+
+图解说明：
+
+- 只有 `<Engine>` 及其下的 `<Host>`/`<Context>` 是**容器**；`<Server>` 和 `<Service>` 不是容器，所以不能挂 `<Valve>`。
+- `<Connector>` 挂在 `<Service>` 下、与 `<Engine>` 平级——这就是「多个入口共用一个容器」的配置表达。
+- `<Listener>` 和 `<GlobalNamingResources>` 是 `<Server>` 的直接子元素，位置不能挪到 `<Service>` 里。
+- `<Wrapper>` 那一层是虚线：它由应用自己的 `WEB-INF/web.xml` 或 `@WebServlet` 生成，不在 `server.xml` 中出现。
+
+```text
+元素父子关系速查（✔ = 允许，✘ = 不允许）
+
+父元素            允许的子元素
+──────────────────────────────────────────────
+<Server>          <Listener> ✔  <GlobalNamingResources> ✔  <Service> ✔
+                  <Connector> ✘  <Engine> ✘  <Valve> ✘
+<Service>         <Connector> ✔  <Engine> ✔（且必须只有一个）
+                  <Listener> ✘  <Valve> ✘
+<Engine>          <Host> ✔  <Realm> ✔  <Valve> ✔  <Listener> ✔
+<Host>            <Context> ✔  <Valve> ✔  <Alias> ✔
+<Context>         <Resource> ✔  <ResourceLink> ✔  <Environment> ✔
+                  <Valve> ✔  <Manager> ✔  <Realm> ✔  <Listener> ✔
+
+记忆法：越往下的层，能挂的「横切组件」（Valve/Realm/Listener）越多；
+        越往上的层（Server/Service）只负责装配，不参与请求处理。
+```
+
+图解说明：
+
+- `<Valve>` 最早只能出现在 Engine 这一层，往下每一级容器都能挂；它的作用范围就是它所在的那一层。
+- `<Server>` 与 `<Service>` 上写 `<Valve>` 会被忽略或报错，这是原文「Server/Service 自身不是容器」那条注记的实际后果。
+- `<Context>` 下挂的 `<Resource>`（数据源）只对本应用可见，`<GlobalNamingResources>` 才是全局的。
 
 用一段完整的最小配置举例：
 
@@ -125,6 +175,30 @@ shutdown 端口是**无认证**的，任何能连到该端口的人都可以关�
 - `<Listener>`：生命周期监听器，用于在各生命周期阶段执行初始化动作。常见的有 `VersionLoggerListener`（打印版本信息）、`JreMemoryLeakPreventionListener`（防止 JRE 内存泄漏）、`ThreadLocalLeakPreventionListener`（防止 ThreadLocal 泄漏）、`AprLifecycleListener`（APR/native 库相关）。
 - `<GlobalNamingResources>`：全局 JNDI 资源，最常见的用途是定义 `UserDatabase`，供 `UserDatabaseRealm` 做认证。
 
+### 3.4 shutdown 端口的工作方式
+
+```mermaid
+sequenceDiagram
+    participant U as 运维/脚本
+    participant SH as shutdown.sh
+    participant P as Server（8005）
+    participant E as Engine/Host/Context
+    U->>SH: 执行 shutdown.sh
+    SH->>P: 连接 8005，发送 "SHUTDOWN"
+    P->>P: await() 读到命令，退出阻塞
+    P->>E: 逐层触发 stop()（先 Context 后 Host 后 Engine）
+    E-->>P: 资源释放完成
+    P->>P: destroy()，JVM 退出
+    Note over P: 端口无认证，谁连上都能关
+```
+
+图解说明：
+
+- `shutdown` 端口的协议极简：**连上、发字符串、服务器读到就退出**，没有任何认证或加密。
+- 关闭顺序与启动相反，是**自底向上**的：先停应用（Context），再停虚拟主机，最后停 Engine 和 Connector。
+- 优雅停机的价值在于让 Context 有机会执行 `ServletContextListener.contextDestroyed` 和 Filter 的 `destroy()`，把连接池、线程等资源释放掉。
+- 生产环境要么 `port="-1"` 彻底禁用（此时 `shutdown.sh` 失效，只能 `kill`），要么用防火墙限制只允许本机访问。
+
 ## 四、`<Service>...</Service>` 元素
 
 该元素由 `org.apache.catalina.Service` 接口定义，它包含一个 `<Engine>` 元素，以及一个或多个 `<Connector>`，这些 Connector 元素共享同一个 Engine 元素。一个"Service"是一个或多个共用一个单独"Container"（容器）的"Connectors"组合，因此，应用程序在容器中可见。通常，这个容器是一个"Engine"（引擎），但这不是必须的。
@@ -164,6 +238,47 @@ shutdown 端口是**无认证**的，任何能连到该端口的人都可以关�
 ```
 
 三个 Connector 处理的是同一份应用，只是入口不同。
+
+```mermaid
+flowchart LR
+    B["浏览器"] -->|HTTP :8080| C1["Connector 8080"]
+    B -->|HTTPS :8443| C2["Connector 8443"]
+    H["Apache httpd"] -->|AJP :8009| C3["Connector 8009"]
+    C1 --> E["同一个 Engine<br/>同一套应用"]
+    C2 --> E
+    C3 --> E
+    E --> A1["/myapp"]
+    E --> A2["/admin"]
+```
+
+图解说明：
+
+- 三个 Connector **指向同一个 Engine**，因此不管从哪个端口进来，最终路由到的都是同一批 Context。
+- 差异只在协议层：8080 走明文 HTTP、8443 自己做 TLS、8009 走 AJP 与 httpd 通信。
+- 这也解释了为什么不能靠「换端口」来做应用隔离——隔离要靠多 Service 或多进程。
+- 常见搭配是 8080 只监听内网给 Nginx 转发，8443 对外收 HTTPS，8009 在不用 Apache 时直接删掉。
+
+### 4.2.1 一个请求如何被路由到具体应用
+
+```mermaid
+flowchart TD
+    R["请求进入 Connector"] --> Q1{"Host 头<br/>匹配到哪个 &lt;Host&gt;?"}
+    Q1 -->|匹配| H1["Host www.example.com"]
+    Q1 -->|都不匹配| H2["Engine 的 defaultHost"]
+    H1 --> Q2{"URL 前缀<br/>匹配哪个 &lt;Context&gt;?"}
+    H2 --> Q2
+    Q2 -->|匹配 /shop| C1["Context /shop"]
+    Q2 -->|匹配 /admin| C2["Context /admin"]
+    Q2 -->|无前缀| C3["Context ''（ROOT）"]
+    C1 --> S["应用内再查 web.xml 的 servlet-mapping"]
+```
+
+图解说明：
+
+- 路由是**逐级降维**的：Engine 用 `Host` 头选主机，Host 用路径前缀选应用，应用内再用映射表选 Servlet。
+- 每一级都有兜底：`defaultHost`、`path=""` 的 ROOT 应用、默认 Servlet——所以配置写错时往往「能访问但内容不对」而不是直接报错。
+- `<Host name>` 填的是**域名**（请求头里的 `Host`），不是 IP 也不是目录名，这是最常见的写错点。
+- 想验证虚拟主机，本机改 hosts 文件把多个域名指向 `127.0.0.1` 是最快的办法。
 
 ### 4.3 多个 Service
 
@@ -229,6 +344,31 @@ Tomcat 的处理模型是"**一个请求一个线程**"（阻塞式）。因此�
 - `org.apache.coyote.http11.Http11AprProtocol`（APR）：依赖 Tomcat Native（APR 库），通过操作系统级特性获得更好的 SSL 与静态文件性能，但需要额外部署 native 库，且 Tomcat 10.1 之后相关支持有所调整。**以具体版本文档为准**。
 
 日常使用中，保持默认的 NIO 即可。
+
+```text
+Connector 的「连接」与「线程」是两条独立的预算
+
+  maxConnections  ── 同时保持的连接总数（含空闲 Keep-Alive）
+       │  超出 → 进入内核 accept 队列
+       ▼
+  acceptCount     ── 操作系统队列长度
+       │  队列也满 → 连接被直接拒绝（Connection refused）
+       ▼
+  maxThreads      ── 同时在处理请求的线程数
+       │  线程全忙 → 请求在 Tomcat 内部排队
+       ▼
+  minSpareThreads ── 预热的空闲线程数，减少突发请求时的建线程开销
+
+  典型关系：maxConnections ≫ maxThreads
+  因为 Keep-Alive 连接在两次请求之间只占连接、不占线程。
+```
+
+图解说明：
+
+- 这三个参数**必须成对看**：只调 `maxThreads` 不调 `maxConnections`，多余的线程根本没有连接可处理。
+- 请求被拒绝的两种表现不同：`Connection refused` 是内核队列满（`acceptCount` 不足），`503`/长时间等待是线程池满。
+- 线程不是越多越好：每个线程默认约 1MB 栈，`maxThreads` 上千时内存开销要先算进预算。
+- 判断依据是业务类型：IO 等待长（查库、调远程）可适当调大，纯 CPU 计算则与核数匹配更划算。
 
 ## 六、`<Engine>` 元素
 
@@ -313,6 +453,48 @@ Context 代表一个 Web 应用。
 | `crossContext` | 是否允许跨应用访问（`ServletContext.getContext()`） |
 | `useHttpOnly` | Session Cookie 是否加 HttpOnly 标记 |
 | `sessionTimeout` | 会话超时（分钟） |
+
+```mermaid
+flowchart TD
+    S1["① conf/Catalina/localhost/myapp.xml<br/>独立描述文件（推荐）"] --> M["合并后的 Context 配置"]
+    S2["② server.xml 中的 &lt;Context&gt;<br/>需重启生效"] --> M
+    S3["③ 应用内 META-INF/context.xml"] --> M
+    S4["④ conf/context.xml 全局默认"] --> M
+    S5["⑤ appBase 下目录/WAR 自动扫描"] --> M
+    M --> R["运行时 StandardContext"]
+```
+
+图解说明：
+
+- 序号越小优先级越高，**同一个属性被多处定义时，高优先级覆盖低优先级**。
+- 实践中最容易踩的是「② 和 ⑤ 同时命中」：appBase 里已有同名目录，又在 server.xml 里写 `<Context>`，会导致应用被部署两份。
+- ④ 是「所有应用的公共默认值」，比如统一的数据源、JNDI 资源；应用内 ③ 可以覆盖它。
+- 推荐只用 ①：单文件、单应用、改了按 autoDeploy 重载，不触碰主配置，也不会连累整个 Service。
+
+```text
+Context 配置落在磁盘上的四个位置
+
+$CATALINA_HOME/
+├── conf/
+│   ├── server.xml                 ← ② <Context> 写在这里（不推荐）
+│   ├── context.xml                ← ④ 全局默认
+│   └── Catalina/
+│       └── localhost/
+│           └── myapp.xml          ← ① 独立描述文件（推荐）
+└── webapps/
+    └── myapp/                     ← ⑤ 自动扫描的目录
+        ├── META-INF/
+        │   └── context.xml        ← ③ 应用内配置（随 war 一起发布）
+        └── WEB-INF/
+            └── web.xml            ← Servlet/Filter 声明（不是 Context 配置）
+```
+
+图解说明：
+
+- 注意 ③ 随 war 包一起走，是「应用自带」的配置；②④ 属于容器侧，是「运维」的配置。
+- ③ 的内容在 war 包内，升级应用时会被新包覆盖，所以**环境相关的配置不要放这里**。
+- `conf/Catalina/localhost/` 这一层目录名来自 `<Engine name="Catalina">` 与 `<Host name="localhost">`，改了名字这个目录也要跟着改。
+- `WEB-INF/web.xml` 管的是 Servlet/Filter/Listener，与 Context 级配置（数据源、资源引用）是两套东西，别混。
 
 ### 8.1 Context 的配置位置
 
@@ -413,6 +595,52 @@ Valve 是 Tomcat 的拦截器，挂在容器（Engine/Host/Context）的 Pipelin
 8. **属性值随版本变化**。`maxThreads`、`maxConnections`、`connectionTimeout` 等默认值在不同 Tomcat 版本中调整过，**调优前务必以具体版本的官方文档为准**，不要照搬旧版本参数。
 9. **AJP Connector 的默认行为**。较新的 Tomcat 版本出于安全考虑调整了 AJP Connector 的默认配置（如默认监听地址、`secretRequired` 等），从旧版本升级时要重点检查。**以具体版本为准**。
 10. **备份与版本管理**。修改前备份 `server.xml`，并把生产配置纳入版本管理，避免手工改线上文件后无法追溯。
+
+## 十.1 server.xml 元素全景
+
+```mermaid
+mindmap
+  root((server.xml))
+    Server
+      port / shutdown
+      Listener
+      GlobalNamingResources
+      Service
+    Service
+      name
+      Connector ×N
+      Engine ×1
+    Connector
+      port / protocol
+      线程池 maxThreads
+      连接数 maxConnections
+      URIEncoding / redirectPort
+      SSL 相关
+    Engine
+      defaultHost
+      jvmRoute
+      Realm
+      Valve
+    Host
+      name / appBase
+      unpackWARs / autoDeploy
+      deployOnStartup
+    Context
+      path / docBase
+      reloadable / crossContext
+      Resource 数据源
+    配套组件
+      Realm 认证
+      Valve 日志/真实IP
+      Listener 初始化
+```
+
+图解说明：
+
+- 主体结构只有六层（Server → Service → Connector/Engine → Host → Context），配套组件（Realm/Valve/Listener）是**挂在某层上的插件**。
+- 每个容器层只关心一件事：Engine 选主机、Host 选应用、Context 管 Servlet——参数不要跨层乱配。
+- 决定性能的主要是 Connector 的线程池与连接参数，决定安全的主要是 shutdown 端口、manager 应用与 Realm。
+- 决定「生产能不能稳」的主要是 Host/Context 上的 `autoDeploy`、`reloadable` 两个开关。
 
 ## 十一、小结
 

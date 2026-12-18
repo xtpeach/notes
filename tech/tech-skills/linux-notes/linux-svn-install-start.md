@@ -7,6 +7,31 @@ source: OneNote 本地全文索引导出
 
 # Linux<svn 安装启动>
 
+> **一句话**：SVN 服务端搭建只有三步——装 subversion、`svnadmin create` 建库、改 `conf/` 下三个配置文件后 `svnserve -d -r` 启动；三个配置文件必须**顶格写**且路径段要对，否则「配了不生效」。
+
+## 集中式 vs 分布式
+
+```mermaid
+flowchart LR
+    subgraph SVN 集中式
+      S1[中心版本库<br/>全部历史] -->|checkout| C1[工作副本 A]
+      S1 -->|checkout| C2[工作副本 B]
+      C1 -->|commit 必须联网| S1
+      C2 -->|commit 必须联网| S1
+    end
+    subgraph Git 分布式
+      G1[远程仓库] -->|clone| L1[本地完整仓库]
+      L1 -->|本地 commit 离线可用| L1
+      L1 -->|push| G1
+    end
+```
+
+图解说明：
+
+- SVN 的版本号是**全局递增整数**，所以「r123」在整个版本库内唯一，日志、diff 都用它做定位；Git 用哈希。
+- SVN 的历史只在服务器上，断网就提交不了；但好处是权限可以精确到目录（authz 路径级授权），这正是很多企业保留它的原因。
+- 工作副本只是「当前版本的一份拷贝」，不是完整仓库，这也是 SVN 分支用目录复制实现的原因。
+
 ## 一、背景：SVN 是什么，为什么还在用
 
 Subversion（简称 SVN）是一款集中式的版本控制系统，由 CollabNet 于 2000 年发起，用来替代 CVS。它采用 **集中式（centralized）** 模型：所有版本历史存放在一台中心服务器上的**版本库（repository）**里，开发者把工作副本（working copy）检出（checkout）到本地，修改后提交（commit）回服务器。SVN 在 2005–2012 年前后是企业界最主流的版本控制工具，目前在金融、嵌入式、部分传统软件企业中仍有大量存量项目。
@@ -66,6 +91,27 @@ SVN 的核心优势在于**路径级权限控制**：可以对 `/trunk`、`/bran
 | `authz` | 定义"哪个用户对哪个路径有什么权限"（权限文件） |
 | `svnserve.conf` | 服务主配置：是否允许匿名、账号文件与权限文件指向哪、认证域叫什么 |
 
+### 2.3.1 三个配置文件怎么串起来
+
+```mermaid
+flowchart TD
+    S[svnserve.conf 主配置] -->|anon-access| A1[匿名用户权限<br/>none / read / write]
+    S -->|auth-access| A2[已认证用户权限]
+    S -->|password-db = passwd| P[passwd 账号文件<br/>[users] 帐号=密码]
+    S -->|authz-db = authz| Z[authz 权限文件<br/>[groups] + [路径] 段]
+    S -->|realm| R[认证域<br/>客户端凭据缓存的键]
+    C[客户端 svn://host/] --> S
+    P -->|验证用户名密码| C
+    Z -->|判断该用户对该路径的 r/rw| C
+    R --> C
+```
+
+图解说明：
+
+- `svnserve.conf` 是入口，它决定「匿名能不能进」「认证用哪个账号文件」「授权用哪个权限文件」。
+- `passwd` 只回答「你是谁」，`authz` 才回答「你能干什么」，两者职责分离，改权限不用动密码。
+- `realm` 不参与权限判断，它只是客户端缓存凭据时的名字空间；多版本库时给不同 realm 能避免「换库后权限不对」。
+
 ### 2.4 authz 的权限模型
 
 `authz` 的语法有三个层次：
@@ -78,9 +124,71 @@ SVN 的核心优势在于**路径级权限控制**：可以对 `/trunk`、`/bran
 
 授权行之间有**覆盖关系**：越具体的路径段优先级越高。也就是说，`[/]` 给 `dan=rw`，`[/branches/secret]` 给 `dan=`（空，即无权限），那么 dan 对 `/branches/secret` 就没有权限。
 
+### 2.4.1 authz 路径段的覆盖关系
+
+```text
+[groups]
+dev = dan, alice
+ops = w
+
+[/]                      ← 根路径段（多库时写 [svnrepository:/]）
+dan = rw                 dan 对根可读写
+w   = r                  w 只读
+*   =                    匿名无权限
+
+[/branches/secret]       ← 更具体的路径段，完全覆盖 [/] 的授权
+@dev = rw                只有 dev 组可读写
+*    =                   其余全部无权限（dan 如果不在 dev 组也进不来）
+
+[/trunk]                 ← 单独声明的子目录，不会继承 [/] 的授权
+alice = r                alice 在此只读
+dan   = rw               必须在此重新写一遍，否则 dan 在 trunk 无权限
+
+匹配规则（从上到下理解）：
+  1. 找到「路径段」——选与请求路径最匹配的那一段，而不是逐行合并
+  2. 在该段内找「用户行」或「@组行」，找到即用
+  3. 段内重复授权同一用户时，以后面的行为准
+  4. 段内既无用户行也无 * 行 → 看 svnserve.conf 的 anon-access / auth-access
+```
+
+图解说明：
+
+- authz 不是「逐层继承 + 叠加」，而是「**选中最具体的一段，整段生效**」，这是权限配错的头号原因。
+- 给子目录单独写了路径段后，父目录的授权不会自动延伸过来，必须在该段里把需要的用户补齐。
+- `* =` 是显式拒绝匿名的常用写法；不写 `*` 行时，匿名权限由 `svnserve.conf` 的 `anon-access` 决定。
+
 ### 2.5 认证域（realm）
 
 `realm` 是认证时使用的"名字空间"，客户端在认证成功后会缓存这个 realm 对应的凭据（默认存在 `~/.subversion/auth/`）。它的值本身不影响权限，只是用于区分不同版本库的身份缓存。习惯上写成版本库所在目录路径，这样多个版本库之间不会串凭据。
+
+## 安装与启动流程
+
+```mermaid
+flowchart TD
+    A[yum install subversion] --> B[rpm -ql subversion<br/>svn --version 确认 ra_svn]
+    B --> C[svnadmin create /var/svn/svnrepository<br/>目录须不存在或为空]
+    C --> D[cd conf/]
+    D --> E[vi passwd<br/>[users] 帐号=密码]
+    E --> F[vi authz<br/>[路径] 用户=rw/r/空]
+    F --> G[vi svnserve.conf<br/>anon-access / auth-access<br/>password-db / authz-db / realm]
+    G --> G1{配置行顶格了吗?<br/>去掉 # 了吗?}
+    G1 -->|否| G
+    G1 -->|是| H[svnserve -d -r /var/svn/svnrepository]
+    H --> I[ps -ef 看进程<br/>ss -lntp 看 3690]
+    I --> J[firewall-cmd 放行 3690/tcp]
+    J --> K[客户端 svn checkout svn://host/]
+    K --> L{报什么错?}
+    L -->|E170013 连不上| L1[服务没起 / 防火墙 / -r 与 URL 不匹配]
+    L -->|E170001 授权失败| L2[用户名密码错或 authz 路径段没给权限]
+    L -->|E200014 路径不存在| L3[URL 写错或 -r 指向不对]
+    L -->|成功| M[svn add + commit<br/>版本号递增即验证通过]
+```
+
+图解说明：
+
+- 流程里唯一的「静默失败点」是 `svnserve.conf`：**行首多一个空格配置项就被忽略**，不会报错，表现为「明明配了却不生效」。
+- `svnadmin create` 要求目标目录不存在或为空，所以先 `mkdir -p` 再 create 只有在空目录时才成立。
+- 三种常见错误码正好对应三类原因，记住它们比背命令更省时间：E170013=网络/服务，E170001=账号权限，E200014=路径。
 
 ## 三、详细安装与启动步骤
 
@@ -382,6 +490,33 @@ sudo firewall-cmd --permanent --add-port=3690/tcp
 sudo firewall-cmd --reload
 ```
 
+### 3.9.1 `-r` 指向哪里，决定客户端 URL 长什么样
+
+```text
+单库模式：-r 指向版本库本身
+  svnserve -d -r /var/svn/svnrepository
+  /var/svn/svnrepository/          ← 里面有 conf/ db/ hooks/
+  客户端 URL：svn://192.168.1.10/
+                            └─ 根就是版本库
+
+多库模式：-r 指向父目录
+  svnserve -d -r /var/svn
+  /var/svn/
+  ├── project-a/   (conf/ db/ hooks/)
+  └── project-b/   (conf/ db/ hooks/)
+  客户端 URL：svn://192.168.1.10/project-a
+                            └─ 库名成为 URL 的一段
+  此时 authz 路径段必须带库名：[project-a:/]，写 [/] 不生效
+
+端口：默认 3690/tcp（--listen-port 可改）
+```
+
+图解说明：
+
+- 「连不上」里有相当一部分其实是 `-r` 与 URL 不匹配：服务端把根设在父目录，客户端却按单库 URL 访问，就会拿到 E200014。
+- 多库模式下 `authz` 的路径段必须写 `[库名:/]`，这是与单库模式最容易混淆的差异。
+- 改端口时客户端 URL 要带端口：`svn://host:端口/库名`，并且防火墙要放行对应端口。
+
 ### 3.10 客户端检出与提交（完整验证）
 
 在另一台机器（或本机）上：
@@ -419,6 +554,41 @@ Committed revision 1.
 svn: E170013: Unable to connect to a repository at URL 'svn://192.168.1.10/'
 svn: E170001: Authorization failed
 ```
+
+### 3.10.1 一次 checkout 背后的认证与授权
+
+```mermaid
+sequenceDiagram
+    participant C as 客户端 svn
+    participant S as svnserve 3690
+    participant P as conf/passwd
+    participant Z as conf/authz
+    C->>S: 连接 svn://192.168.1.10/
+    S-->>C: 提示认证域 realm
+    C->>S: 提交用户名 dan + 密码
+    S->>P: 查 [users] 校验密码
+    alt 账号不存在或密码错
+        P-->>S: 校验失败
+        S-->>C: E170001 Authorization failed
+    else 校验通过
+        P-->>S: 通过
+        S->>Z: 查 dan 对请求路径的权限
+        alt 该路径段无 dan 行也无 @组行
+            Z-->>S: 无权限
+            S-->>C: E170001 Authorization failed
+        else 有权限
+            Z-->>S: r 或 rw
+            S-->>C: 返回目录列表 / 文件内容
+            Note over C,S: commit 时还会校验 auth-access=write<br/>以及 hooks/pre-commit 是否放行
+        end
+    end
+```
+
+图解说明：
+
+- 认证（你是谁）与授权（你能干什么）分两次查询，`passwd` 通过不代表 `authz` 一定通过，所以 E170001 既可能是密码错也可能是路径没授权。
+- `realm` 决定了客户端把凭据缓存到哪个名字空间；多库共用同一个 realm 时容易出现「换库后权限不对」。
+- 提交比检出多两道关卡：`auth-access` 必须是 `write`，以及 `hooks/pre-commit` 钩子（很多团队用它强制要求写提交日志）。
 
 ### 3.11 做成 systemd 服务
 
@@ -496,6 +666,47 @@ svnadmin verify /var/svn/svnrepository
 13. **版本差异**。不同发行版自带的 subversion 版本差异较大（1.7、1.8、1.10、1.14 等），工作副本格式（`.svn` 目录布局）和部分参数有区别。遇到行为不一致请以具体版本的 `svn help <子命令>` 为准。
 
 ## 五、小结
+
+```mermaid
+mindmap
+  root((SVN 服务搭建))
+    安装
+      yum install subversion
+      rpm -ql 看文件
+      svn --version 看 ra_svn
+    建库
+      svnadmin create
+      目录须空或不存在
+      svnadmin verify 校验
+    conf 三文件
+      passwd 账号明文 chmod 600
+      authz 路径级权限
+      svnserve.conf 主配置
+      配置行必须顶格
+    启动
+      svnserve -d -r
+      默认端口 3690
+      防火墙放行
+      systemd 用 --foreground
+    高频坑
+      行首空格静默忽略
+      路径段写错 → E170001
+      anon-access=read 泄露代码
+      多库 realm 凭据串味
+    运维
+      专用非 root 用户
+      hotcopy 在线备份
+      dump/load 迁移
+      verify 定期校验
+```
+
+图解说明：
+
+- 六条分支对应「装 → 建 → 配 → 启 → 排错 → 运维」的完整闭环，前四条是操作，后两条是长期成本。
+- 「高频坑」这一支的三个问题占实际故障的绝大多数：静默忽略、路径段错、匿名可读。
+- 运维一支的重点是备份：`hotcopy` 在线安全，直接 `cp -r db/` 在有写入时可能拷出损坏的版本库。
+
+
 
 - Linux 搭建 SVN 服务三步：**`yum install subversion` → `svnadmin create <目录>` 创建版本库 → 改 `conf/` 下三个配置文件后 `svnserve -d -r <目录>` 启动**。
 - `conf/` 三个文件职责：`passwd` 存账号密码（明文，`[users]` 段 `帐号=密码`），`authz` 做路径级权限（`[路径]` 段 + `用户=rw|r|空`），`svnserve.conf` 是服务主配置（`anon-access`、`auth-access`、`password-db`、`authz-db`、`realm`）。

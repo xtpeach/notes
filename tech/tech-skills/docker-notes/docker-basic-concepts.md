@@ -9,6 +9,8 @@ source: OneNote 本地全文索引导出
 
 Docker 基础概念
 
+> **一句话**：Docker 不虚拟硬件，而是用 Namespace + Cgroups 在宿主机同一个内核上切出隔离的进程空间；镜像 = 分层只读模板，容器 = 镜像 + 可写层。
+
 ## 一、背景与是什么
 
 ### 1.1 解决什么问题
@@ -27,7 +29,37 @@ Docker 基础概念
 
 一句话概括：**Docker 把「应用 + 它的完整运行时依赖」打包成一个不可变镜像（Image），再以容器（Container）的形式隔离运行，并且保证「构建一次，处处运行」。**
 
-### 1.2 Docker 的定位
+### 1.2 容器 vs 虚拟机：同一台机器上的两种切法
+
+```text
+虚拟机（每台 VM 一个完整 OS 内核）        容器（共享宿主机内核）
+
++-------------------------------+      +-------------------------------+
+|  App A   App B   App C        |      |  App A   App B   App C        |
++-------------------------------+      +-------------------------------+
+|  Bin/Libs  Bin/Libs  Bin/Libs |      |  Bin/Libs  Bin/Libs  Bin/Libs |
++-------------------------------+      +-------------------------------+
+| Guest OS Guest OS Guest OS    |      |   容器运行时（runc/containerd）  |
+| (内核)   (内核)   (内核)       |      |  Namespace 隔离 | Cgroups 限额 |
++-------------------------------+      +-------------------------------+
+|        Hypervisor（虚拟硬件）   |      |      宿主机 OS 内核（共享）      |
++-------------------------------+      +-------------------------------+
+|        宿主机 OS / 物理硬件     |      |        宿主机 OS / 物理硬件     |
++-------------------------------+      +-------------------------------+
+
+体积：  数 GB / 台                       几十 MB ~ 几百 MB / 个
+启动：  分钟级（要引导内核）               秒级甚至毫秒级（就是起进程）
+隔离：  硬件级，最强                      进程级，靠内核机制
+数量：  一台机器十几台就到头               一台机器上百个很常见
+```
+
+图解说明：
+
+- 左边每层都要重复一遍：App、依赖库、**完整的客户机内核**。内核和系统服务才是虚拟机重的那部分。
+- 右边只有 App 与依赖库被封装成镜像，**最底下那个内核是共用的**，所以容器启动只需要「起一个进程」。
+- 代价是隔离强度：虚拟机连内核都是独立的，容器逃逸/内核漏洞会影响宿主机，因此生产上要配合 seccomp、capabilities 裁剪、非 root 用户来加固。
+
+### 1.3 Docker 的定位
 
 - **Docker Engine**：容器运行时，负责构建、运行、管理容器。
 - **Docker CLI**：命令行客户端，通过 API 与引擎通信。
@@ -46,6 +78,22 @@ Docker 基础概念
 | 仓库 Registry | 代码仓库 | 存放和分发镜像的服务，如 Docker Hub、Harbor、阿里云镜像服务 |
 
 它们的关系是：**从 Registry 拉取 Image → 以 Image 为模板创建 Container → 容器内的进程读写自己的可写层**。
+
+```mermaid
+flowchart LR
+    R[(Registry<br/>docker.io / Harbor)] -->|docker pull| I[Image<br/>只读分层模板]
+    I -->|docker run = create + start| C1[Container A<br/>镜像 + 可写层]
+    I -->|docker run| C2[Container B<br/>镜像 + 可写层]
+    I -->|docker run| C3[Container C<br/>镜像 + 可写层]
+    C1 -.->|docker commit<br/>固化成新镜像| I2[Image v2]
+    I2 -->|docker push| R
+```
+
+图解说明：
+
+- 一个 Image 可以派生出任意多个 Container，它们**共享同一份只读层**，各自只有自己的可写层，所以起 10 个容器不会占 10 份镜像空间。
+- `docker commit` 是反方向：把某个容器的可写层「压平」成新的一层，得到新镜像——调试时方便，但正式环境应坚持用 Dockerfile 构建。
+- Registry 是分发的枢纽：CI 构建出镜像 → push → 各台机器 pull，保证「构建一次，处处运行」。
 
 ### 2.2 镜像的分层结构（Layer）
 
@@ -70,6 +118,33 @@ Docker 基础概念
 
 1. **容器内删除大文件不一定释放宿主机磁盘**，因为它只是打了个删除标记，原层数据还在。
 2. **容器内首次修改大文件会变慢**，因为要先把整个文件复制到可写层。
+
+```text
+          容器视角：/ 目录下看到的是一个完整系统
+                        |
+        +---------------v---------------+
+        |  可写层（container layer）      |  <- 容器内所有写入都在这里
+        |  /app/log  /etc/hosts(改过)    |     rm 大文件 → 只写一个 whiteout 标记
+        +---------------+---------------+
+                        |  写时复制 CoW：改之前先整份拷上来
+        +---------------v---------------+
+        |  L3  COPY app.jar /app/        |  RUN/COPY/ADD 各产生一层
+        +-------------------------------+
+        |  L2  RUN apt-get install ...  |  层可被多个镜像共享，只存一份
+        +-------------------------------+
+        |  L1  FROM ubuntu:22.04        |  基础层
+        +-------------------------------+
+
+读：自上而下找，命中上层就返回上层内容（上层遮蔽下层）
+写：先复制到可写层再改，下层原封不动（所以「改大文件」第一次很慢）
+删：可写层写 whiteout 标记，下层数据仍在（所以「删大文件」不释放磁盘）
+```
+
+图解说明：
+
+- 上面的 ASCII 图里，`L1/L2/L3` 是镜像的只读层，最上面的可写层属于**容器**——这就是「删除容器 = 丢失写入」的物理原因。
+- 读路径是自上而下，所以同一个路径在上层存在时，下层同名文件会被**遮蔽**（mount 覆盖也是同样的道理）。
+- 写时复制解释了两个现象的成因：首次修改大文件变慢、删除大文件不释放空间；想真正瘦身要么在 Dockerfile 里合并 `RUN` 并清理缓存，要么用多阶段构建。
 
 查看一个镜像的分层与大小：
 
@@ -100,6 +175,32 @@ docker image inspect nginx:1.25
 
 > **Namespace 决定隔离的「边界」，Cgroups 决定资源的「配额」；两者合起来才构成容器。**
 
+```text
+  宿主机内核
+  ├── Namespace  —— 决定「看得见什么」（边界）
+  │     ├── PID      容器内主进程是 PID 1，看不到宿主机进程
+  │     ├── Mount    独立的根文件系统视图
+  │     ├── Network  独立网卡 / IP / 端口空间
+  │     ├── UTS      独立主机名
+  │     ├── IPC      独立共享内存、信号量
+  │     └── User     UID/GID 映射，容器内 root ≠ 宿主机 root
+  └── Cgroups    —— 决定「能用多少」（配额）
+        ├── CPU      cpu.cfs_quota_us， 超限被限流
+        ├── Memory   memory.limit_in_bytes，超限触发 OOM Killer
+        ├── PIDs     限制进程数，防 fork 炸弹
+        └── BlkIO    限制块设备读写
+
+  只有 Namespace → 容器彼此「看不见」，但仍会互相抢资源
+  只有 Cgroups   → 资源有上限，但进程、文件、网络全是共享的
+  两者叠加       → 才是一个容器
+```
+
+图解说明：
+
+- Namespace 是「隔离边界」，解决「能不能看见」；Cgroups 是「资源上限」，解决「最多能用多少」，二者缺一不可。
+- 容器里 `ps` 只看到自己的进程，是因为 PID namespace 换了视角；而 `docker stats` 能看到宿主机视角下的资源占用，是因为 cgroup 统计在宿主机侧。
+- 这也解释了为什么「容器逃逸」危害大：Namespace 是逻辑视图隔离，不是硬件隔离，共享的内核一旦有漏洞就会被利用。
+
 它们都不是 Docker 发明的，Docker（以及 containerd、CRI-O 等运行时）只是把它们组织成了好用的产品形态。
 
 ### 2.5 Docker Engine 架构
@@ -125,6 +226,23 @@ docker image inspect nginx:1.25
 |   - runc 真正创建 namespace / cgroups / 启动进程   |
 +--------------------------------------------------+
 ```
+
+```mermaid
+flowchart TD
+    U[用户 / CI 脚本] -->|docker run / build / ps| CLI[docker CLI<br/>只是个客户端]
+    CLI -->|REST API<br/>/var/run/docker.sock| D[dockerd 守护进程]
+    D -->|gRPC| CD[containerd<br/>镜像解包 / 容器 CRUD / 快照]
+    CD -->|OCI| RUNC[containerd-shim + runc<br/>真正创建 namespace/cgroups]
+    RUNC --> P[容器进程]
+    D -->|pull / push| REG[(Registry<br/>Docker Hub / Harbor)]
+    D --> NET[网络 / 卷 / 日志驱动]
+```
+
+图解说明：
+
+- 一次 `docker run` 的调用链是 **CLI → dockerd → containerd → runc → 进程**，每一层只干一件事，逐层降级到内核调用。
+- 因为 CLI 只是客户端，所以 `DOCKER_HOST` 环境变量可以让本机 `docker` 命令操作**远程机器**上的守护进程——方便也危险。
+- Registry 只和 dockerd 交互，容器内部默认是碰不到镜像仓库的（除非显式配置网络与凭据）。
 
 要点：
 
@@ -160,6 +278,37 @@ Docker 安装时会创建几种内置网络：
 | `overlay` | 跨多台主机的容器互通，用于 Swarm 集群 |
 | `macvlan` | 给容器分配宿主机网段的真实 MAC/IP，容器在局域网里像独立主机 |
 
+```text
+  宿主机
+  +-------------------------------------------------------------+
+  |                        容器网络（bridge）                     |
+  |                                                             |
+  |   容器 web(172.18.0.2)   容器 db(172.18.0.3)                 |
+  |        |                        |                           |
+  |        +--------+  +------------+                           |
+  |                 |  |                                        |
+  |              +--v--v---+    自定义桥 br-xxxx（内置 DNS：     |
+  |              | 网桥     |    web 可直接用 db 这个名字访问）    |
+  |              +----+----+                                    |
+  |                   |  NAT（SNAT/DNAT，iptables/nftables）      |
+  |              +----v-----+                                   |
+  |              | eth0     |  宿主机网卡 10.0.0.5                |
+  |              +----+-----+                                   |
+  +-------------------|-----------------------------------------+
+                      |
+                   外网 / 局域网
+
+  -p 8080:80 的本质：在宿主机上建一条 DNAT 规则，把 <宿主机IP>:8080 → 172.18.0.2:80
+  host 模式：容器直接复用宿主机网络栈，没有 NAT，性能最好但端口空间共享
+  none 模式：只有 lo，容器完全断网
+```
+
+图解说明：
+
+- 默认 bridge 下容器之间靠 IP 通信，**IP 会变**（重建容器就换），所以才需要自定义网络提供基于容器名的 DNS 解析。
+- `-p` 端口映射是 NAT 规则，不是容器自己监听宿主机端口；因此 `-p 127.0.0.1:3306:3306` 与 `-p 3306:3306` 的暴露面完全不同。
+- host 模式省掉 NAT 与 veth，性能最好，代价是容器端口直接占用宿主机端口空间，隔离性归零。
+
 **自定义桥接网络**比默认 `bridge` 多两个重要能力：
 
 1. **自动 DNS 解析**：同一自定义网络内的容器可以用容器名/服务名互相访问，默认 bridge 不行（默认 bridge 需要 `--link`，已不推荐）。
@@ -188,6 +337,51 @@ created → running → paused → exited(停止) → removed
 - 容器内的**主进程（PID 1）退出，容器就停止**。这是最常见的「容器一启动就退出」的原因。
 - `docker stop` 发送 SIGTERM，等待宽限期（默认 10 秒）后 SIGKILL；`docker kill` 直接 SIGKILL。
 - `docker rm` 只能删已停止的容器，`-f` 强制删除运行中的。
+
+```mermaid
+stateDiagram-v2
+    [*] --> created: docker create
+    created --> running: docker start
+    created --> removed: docker rm
+    running --> paused: docker pause
+    paused --> running: docker unpause
+    running --> exited: 主进程(PID 1)退出 / docker stop
+    exited --> running: docker start / restart 策略
+    running --> restarting: restart=always 触发
+    restarting --> running
+    exited --> removed: docker rm
+    removed --> [*]
+    note right of exited
+        可写层随容器保留
+        删除容器 = 写入全部丢失
+    end note
+```
+
+图解说明：
+
+- 容器状态机只有一条主线：**created → running → exited → removed**，pause 与 restarting 是旁路分支。
+- 决定「是否运行」的不是 `docker` 命令，而是**容器内 PID 1 是否还活着**：PID 1 退出，容器立刻变 exited，这也是「容器一启动就退出」的根源。
+- `--restart` 策略只影响 exited → running 这一跳；`docker stop` 手工停止的容器，restart 策略不会把它拉起来（`always` 除外，需按具体版本确认）。
+
+### 2.10 三种挂载方式的位置关系
+
+```text
+   容器内进程
+      |
+      +-- /data   <-- bind mount  ----> 宿主机 /home/app/data  （你指定的位置）
+      +-- /var/lib/postgresql/data <-- volume ----> /var/lib/docker/volumes/pgdata/_data
+      +-- /tmp/cache <-- tmpfs ----> 内存（不落盘，容器停止即消失）
+
+   bind mount ：宿主机目录「遮蔽」容器内同名目录（不是合并）
+   volume     ：Docker 管理生命周期，docker rm 不删卷，需 docker volume rm / prune
+   tmpfs      ：适合密钥、临时缓存，进程间共享但重启容器就没了
+```
+
+图解说明：
+
+- 三种方式的差别本质是「数据落在哪里、由谁管理」：bind mount 归你管，volume 归 Docker 管，tmpfs 归内存管。
+- 只有 volume 与 bind mount 能跨容器重建保留数据；tmpfs 完全不落盘，写多了还会算进容器的内存统计。
+- 生产数据库一律用命名卷或外部存储，因为容器可写层在 `docker rm` 时会被一并删除。
 
 ## 三、详细用法与示例
 

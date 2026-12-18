@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Docker常用命令
 
+> **一句话**：日常 Docker 操作只有两条主线——「拿到镜像」（pull / load）和「让镜像跑起来」（run），其余命令都是围绕这两条的查看、调试与清理。
+
 Docker常用命令
 
 ## 一、背景与是什么
@@ -29,6 +31,37 @@ pull  →  save（导出成 tar）  →  传输  →  load（导入）  →  run
 - **容器**：镜像加上一层可写层（container layer），再加上一套隔离的进程、命名空间与资源限制。容器删除时，可写层随之销毁。
 - **联合文件系统（UnionFS，Linux 上通常是 overlay2）**：把多层叠成一个统一视图，靠写时复制（copy-on-write）实现「镜像只读、容器可写」。
 
+```text
+容器看到的统一视图（overlay2 合并后）
+┌───────────────────────────────────────────────────────────┐
+│  容器可写层  container layer（每个容器独有，删除容器即销毁） │
+│   └── 写文件时：先从下层 copy-up 到这里，再修改            │
+├───────────────────────────────────────────────────────────┤
+│  镜像层 L3  只读   COPY . /app/        （业务代码）         │
+├───────────────────────────────────────────────────────────┤
+│  镜像层 L2  只读   RUN pip install -r requirements.txt     │
+├───────────────────────────────────────────────────────────┤
+│  镜像层 L1  只读   RUN apt-get install python3            │
+├───────────────────────────────────────────────────────────┤
+│  镜像层 L0  只读   FROM ubuntu:22.04  （基础层）           │
+└───────────────────────────────────────────────────────────┘
+        ▲ 每层一个 SHA256 摘要；层可被多个镜像共享
+        │ 构建时：指令与输入不变 → 该层及其之前的层命中缓存
+        │ 某一层失效 → 它之后的所有层全部重建
+
+为什么 save 的 tar 里是「一层一个目录」：
+  manifest.json    镜像名/tag 与层顺序
+  repositories     repository:tag → image id 的映射
+  <layerid>/VERSION、json、layer.tar   每层的配置与内容
+  → load 能据此恢复元数据，import 不能
+```
+
+图解说明：
+
+- 容器 = 镜像层（只读，共享）+ 一层可写层（容器独有）。这解释了为什么 `docker commit`、删容器、清理镜像的行为各不相同。
+- 写时复制让「镜像共享、容器隔离」成立：多个容器共用同一份只读层，只有被改动的文件才会被复制到各自的写层。
+- 分层也是构建缓存与 `Layer already exists` 增量传输的基础——层相同就跳过，这是第二次构建/推送快得多的原因。
+
 ### 2. 为什么 save / load 要配对使用
 
 Docker 有两套容易混淆的导入导出命令：
@@ -40,6 +73,29 @@ Docker 有两套容易混淆的导入导出命令：
 
 所以搬运镜像必须用 `save`/`load`。用 `docker export` 导出的 tar 再 `docker import` 进来，会得到一个没有启动命令、没有环境变量的单层镜像，除非显式用 `--change` 补上。
 
+```mermaid
+flowchart LR
+    A[要搬运一个镜像到离线机器] --> B{要保留什么?}
+    B -->|完整镜像<br/>含层历史/tag/CMD/ENV| C[docker save]
+    B -->|只要运行时的文件系统快照| D[docker export]
+    C --> C1[tar: manifest.json + repositories<br/>+ 每层一个目录]
+    D --> D1[tar: 单个根文件系统<br/>无 manifest 无历史]
+    C1 --> E[传输 scp / rsync -P / U 盘]
+    D1 --> E
+    E --> F[docker load]
+    E --> G[docker import]
+    F --> H[得到原样的 name:tag<br/>无需重新 tag]
+    G --> I[得到单层 <none> 镜像<br/>无 CMD / ENV / EXPOSE]
+    H --> J[docker run 直接可用]
+    I --> K[必须 --change 补 CMD/ENV<br/>否则起不来]
+```
+
+图解说明：
+
+- 判据只有一个：**是否需要保留镜像元数据**。只要是要「原样搬过去直接跑」，就必须用 `save`/`load`。
+- `load` 之后不需要重新 `docker tag`，因为 `repositories` 文件里记录了 repository:tag 映射。
+- `export`/`import` 的用途是「把某个容器的当前状态压成一张扁平快照」，适合做精简基础镜像，不适合做镜像分发。
+
 ### 3. 镜像名与标签
 
 ```text
@@ -49,6 +105,76 @@ Docker 有两套容易混淆的导入导出命令：
 `yandex/clickhouse-server:20.8.18.32` 里，`yandex` 是 Docker Hub 上的命名空间，`clickhouse-server` 是仓库名，`20.8.18.32` 是 tag。tag 是**可变指针**，同一个 tag 可以被重新推成不同内容；需要严格一致性时用 `@sha256:` 摘要。
 
 ## 三、详细用法
+
+```mermaid
+mindmap
+  root((docker 命令))
+    镜像
+      pull 拉取
+      images 列表
+      image inspect 元数据
+      history 层历史
+      tag 打标签
+      rmi 删除
+      image prune 清悬空
+      save / load 离线搬运
+      build 构建
+      commit 容器固化成镜像
+    容器
+      run 创建并启动
+      ps 列表
+      start / stop / restart
+      kill / pause / unpause
+      exec 进入执行
+      attach 附着主进程
+      cp 拷文件
+      diff 查看改动
+      rm 删除
+      container prune 清理
+    日志与观测
+      logs -f --tail
+      logs --since --until
+      logs -t 时间戳
+      stats 实时资源
+      top 容器内进程
+      events 事件流
+      inspect --format 取字段
+    网络
+      network ls
+      network create
+      network connect / disconnect
+      network inspect
+      -p 端口映射
+      --network 指定网络
+      --link 旧式互联
+    卷
+      volume ls
+      volume create
+      volume inspect 查宿主机路径
+      volume prune 清理
+      -v 目录挂载
+      -v 命名卷
+    清理与空间
+      system df 占用总览
+      system prune
+      system prune -a
+      builder prune 构建缓存
+    编排
+      compose up -d
+      compose ps / logs
+      compose exec
+      compose stop / down
+      compose config
+
+```
+
+图解说明：
+
+- 按「对象」分类记最省脑力：镜像、容器、网络、卷、日志、清理、编排，每类内部命令都是同一族动词（ls / inspect / create / rm / prune）。
+- 排查线上问题时最常用的三组是「容器 + 日志与观测 + 清理」；做离线交付时最常用「镜像」那一族。
+- `inspect --format` 是被低估的命令：它能从庞大的 JSON 里精确取一个字段，脚本里替代 grep 更可靠。
+
+### 1. 拉取镜像
 
 ### 1. 拉取镜像
 
@@ -252,6 +378,35 @@ ubuntu                   22.04        58db3edaf2be   4 weeks ago    77.8MB
 
 ### 6. 容器生命周期与调试
 
+```mermaid
+stateDiagram-v2
+    [*] --> Created: docker run / create
+    Created --> Running: 启动主进程
+    Running --> Paused: docker pause
+    Paused --> Running: docker unpause
+    Running --> Exited: 主进程结束 / docker stop
+    Running --> Exited: docker kill（SIGKILL）
+    Running --> Dead: 运行时被强制破坏
+    Exited --> Running: docker start
+    Exited --> [*]: docker rm
+    Created --> [*]: docker rm
+    Dead --> [*]: docker rm -f
+    note right of Created
+        容器对象已建好、进程还没跑
+        排查 runtime 报错时常见此状态
+    end note
+    note right of Exited
+        可写层仍在磁盘上占空间
+        需 docker rm / container prune
+    end note
+```
+
+图解说明：
+
+- `docker stop` 发 SIGTERM、超时后 SIGKILL；`docker kill` 直接 SIGKILL——两者进入的都是 `Exited`，但前者给了进程优雅退出的机会。
+- `Exited` 的容器**仍然占磁盘**（可写层），这是「磁盘莫名被占满」的常见原因，要用 `docker container prune` 清。
+- `Created` 状态意味着镜像与容器记录都正常、但进程从未启动成功——本知识库里「OCI runtime create failed」那类报错就落在这个状态。
+
 ```bash
 docker stop myapp        # SIGTERM，超时后 SIGKILL
 docker start myapp
@@ -315,6 +470,34 @@ ch-server :)
 ## 四、典型示例：一次完整的离线镜像搬运
 
 **场景**：机器 A 能上网，机器 B 处于隔离内网，需要在 B 上跑 ClickHouse。
+
+```mermaid
+sequenceDiagram
+    participant A as 机器 A（有网）
+    participant R as Registry（Hub）
+    participant F as 传输通道
+    participant B as 机器 B（离线）
+    A->>R: docker pull yandex/clickhouse-server:20.8.18.32
+    R-->>A: 分层下载，Already exists 的层秒完成
+    A->>A: docker images | grep clickhouse 确认
+    A->>A: docker save -o clickhouse-server.tar <镜像>
+    Note over A: tar 含 manifest.json + repositories + 各层目录
+    A->>F: scp / rsync -P（支持断点续传）
+    F->>B: 落地 /opt/images/
+    Note over B: 两端比对 md5sum / sha256sum 防截断
+    B->>B: docker load -i clickhouse-server.tar
+    B-->>B: Loaded image: yandex/clickhouse-server:20.8.18.32
+    Note over B: repository:tag 一并恢复，无需 docker tag
+    B->>B: docker run -d --name ch-server -p 8123:8123 -p 9000:9000
+    B->>B: docker exec -it ch-server clickhouse-client --query "SELECT version()"
+    B-->>B: 20.8.18.32  ← 功能验证通过
+```
+
+图解说明：
+
+- 整条链的关键证据有三个：`Loaded image: name:tag`（元数据恢复）、两端 IMAGE ID 一致（内容一致）、`SELECT version()` 返回预期版本（功能可用）。
+- 大镜像建议用 `rsync -P` 而不是 `scp`：中途断网后能续传，避免重传 1G+ 的 tar。
+- 若 `load` 时报 `unexpected EOF`，几乎都是传输截断，先用 `md5sum`/`sha256sum` 比对两端再重传。
 
 ```bash
 # ===== 机器 A（有网） =====
@@ -424,6 +607,36 @@ sudo usermod -aG docker $USER && newgrp docker   # 重新登录生效
 **6. 磁盘空间突然被占满**
 
 `docker system df` 看一下是镜像、容器、卷还是构建缓存在吃空间。注意**已停止容器的可写层仍然占磁盘**，要用 `docker container prune` 清；命名卷（volume）不会被 `docker system prune` 清理，需要 `docker volume prune`（会丢数据，确认后再做）。
+
+```text
+docker system df 看到的五类空间，以及各自该用哪条命令清
+
+┌──────────────┬────────────────────────────┬──────────────────────────────┐
+│ 类别         │ 是什么                      │ 清理命令                      │
+├──────────────┼────────────────────────────┼──────────────────────────────┤
+│ Images       │ 镜像层（可被多镜像共享）     │ docker image prune（悬空）     │
+│              │                             │ docker system prune -a（全部） │
+├──────────────┼────────────────────────────┼──────────────────────────────┤
+│ Containers   │ 已停止容器的可写层          │ docker container prune        │
+├──────────────┼────────────────────────────┼──────────────────────────────┤
+│ Local Volumes│ 命名卷（数据！）            │ docker volume prune ⚠ 会丢数据 │
+├──────────────┼────────────────────────────┼──────────────────────────────┤
+│ Build Cache  │ 构建中间层缓存               │ docker builder prune          │
+├──────────────┼────────────────────────────┼──────────────────────────────┤
+│ 容器日志      │ json-file 驱动无限增长       │ daemon.json 配 max-size/max-file│
+└──────────────┴────────────────────────────┴──────────────────────────────┘
+
+  ⚠ 三条命令的破坏性完全不同：
+     container prune / image prune / builder prune  → 只删无引用对象，安全
+     system prune -a                               → 删所有未被容器使用的镜像（离线机器慎用）
+     volume prune                                  → 删数据卷，数据不可恢复
+```
+
+图解说明：
+
+- 排查顺序建议：先 `docker system df` 看哪一类最大，再决定用哪条 prune；直接 `system prune -a` 容易误删离线留存的镜像。
+- 最容易被忽略的是**容器日志**：它不在 `system df` 的醒目位置，却能无限增长撑爆磁盘，必须在 `daemon.json` 里配轮转。
+- 命名卷是唯一「删了会丢数据」的一类，脚本里写 `volume prune` 前务必确认这些卷确实不再需要。
 
 **7. 镜像架构不匹配**
 

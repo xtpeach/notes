@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Curl 安装
 
+> **一句话**：源码装 curl 本身只有 `configure → make → make install` 三步，真正的坑在装完之后——`libcurl.so.4` 不在动态链接器搜索路径里，`curl --version` 直接报找不到共享库。
+
 工作中用到，记录一下。
 
 ## 一、背景：curl 是什么
@@ -79,6 +81,42 @@ error while loading shared libraries: libcurl.so.4: cannot open shared object fi
 
 意思不是文件不存在，而是**动态链接器找不到它**。解决办法有两种思路：把路径登记到 `/etc/ld.so.conf` 并刷新缓存（原文做法），或者临时用 `LD_LIBRARY_PATH` 兜底。
 
+```text
+执行 /usr/local/bin/curl 时的动态库查找顺序
+
+  curl 二进制
+      │  ELF 头里记着：NEEDED libcurl.so.4
+      ▼
+  ┌──────────────────────────────────────────────────────────┐
+  │ ① LD_LIBRARY_PATH 环境变量里列出的目录                  │  ← 临时/局部生效
+  └──────────────────────────────────────────────────────────┘
+      │ 没找到
+      ▼
+  ┌──────────────────────────────────────────────────────────┐
+  │ ② /etc/ld.so.cache（二进制缓存，加速查找）               │
+  │    由 ldconfig 依据 /etc/ld.so.conf + ld.so.conf.d/*.conf │
+  │    扫描生成 —— /usr/local/lib 不在里面，所以查不到       │  ← 原文报错的根因
+  └──────────────────────────────────────────────────────────┘
+      │ 没找到
+      ▼
+  ┌──────────────────────────────────────────────────────────┐
+  │ ③ 默认系统路径 /lib /lib64 /usr/lib /usr/lib64           │
+  └──────────────────────────────────────────────────────────┘
+      │ 还是没找到
+      ▼
+  error while loading shared libraries: libcurl.so.4:
+  cannot open shared object file: No such file or directory
+
+  修复 = 把 /usr/local/lib 塞进 ② 的来源，然后 ldconfig 重建缓存
+  应急 = 用 ① LD_LIBRARY_PATH=/usr/local/lib curl --version
+```
+
+图解说明：
+
+- 报错说「cannot open shared object file」时，文件多半是**存在的**，只是没登记到链接器的搜索路径里。
+- 正常情况下查找在第 ② 步就命中（缓存），根本轮不到 ③；`/usr/local/lib` 恰好不在缓存来源里，所以必须手工登记。
+- `ld.so.cache` 是**预编译的缓存**，改了 `ld.so.conf` 却不跑 `ldconfig` 相当于没改——这是最常见的「我明明加了路径」误判。
+
 ### 2.3 curl 的常用选项模型
 
 curl 的选项分两类：
@@ -89,6 +127,40 @@ curl 的选项分两类：
 常见约定：选项后面带值时，短选项通常写 `-o file`，长选项通常写 `--output file`（也可以 `--output=file`）。
 
 ## 三、详细安装过程（源码编译）
+
+```mermaid
+flowchart TD
+    A[下载 curl-x.y.z.tar.gz] --> B[sha256sum 校验完整性]
+    B --> C[tar -xzvf 解压]
+    C --> D[cd curl-x.y.z]
+    D --> E[./configure 探测环境]
+    E --> F{configure 报错?}
+    F -->|缺 gcc/make| G[yum groupinstall Development Tools]
+    F -->|no acceptable C compiler| G
+    F -->|找不到 OpenSSL| H[yum install openssl-devel<br/>或 apt libssl-dev]
+    F -->|要 HTTP/2| I[装 nghttp2 开发包]
+    F -->|通过| J[看 Summary 里的 SSL support]
+    G --> E
+    H --> E
+    I --> E
+    J --> K{SSL support 是 no?}
+    K -->|是| L[装出来的 curl 不能访问 https<br/>回头补 OpenSSL]
+    K -->|否| M[make 编译]
+    L --> E
+    M --> N[sudo make install<br/>写入 /usr/local]
+    N --> O[curl --version 验证]
+    O --> P{版本对吗?}
+    P -->|还是旧版本| Q[which -a curl 查 PATH 顺序]
+    P -->|报找不到 libcurl.so.4| R[见第四节 ldconfig 修复]
+    P -->|正确| S[安装完成]
+    Q --> T[调整 PATH 或删旧版本]
+```
+
+图解说明：
+
+- `configure` 是整条链里信息量最大的一步：它报错说明缺依赖，它通过但 Summary 里 `SSL support: no` 说明装出来的 curl 用不了 https。
+- 验证不只看「有没有输出」，要同时确认版本号、`Protocols` 里有 `https`、`Features` 里有 `SSL` 三件事。
+- 三条失败分支（版本不对、库找不到、权限不足）对应完全不同的处置，别混在一起排查。
 
 ### 3.1 下载源码包
 
@@ -242,7 +314,71 @@ LD_LIBRARY_PATH=/usr/local/lib curl --version
 
 这种方式只对当前命令（当前进程）生效，适合排查问题；正式环境仍建议用 `ld.so.conf` + `ldconfig`。
 
+```mermaid
+flowchart TD
+    A[curl --version 报找不到 libcurl.so.4] --> B[ldd /usr/local/bin/curl<br/>看哪些是 not found]
+    B --> C{库文件到底在哪?}
+    C -->|find / -name libcurl.so* 找得到| D[路径没登记到链接器]
+    C -->|根本找不到| E[make install 没成功<br/>或装到了别的前缀]
+    E --> E1[检查 --prefix 与 make install 输出]
+    D --> F{想临时验证还是长期生效?}
+    F -->|临时| G[LD_LIBRARY_PATH=/usr/local/lib curl --version]
+    F -->|长期| H[写 /etc/ld.so.conf.d/local.conf]
+    H --> I[/sbin/ldconfig -v 重建缓存]
+    I --> J[curl --version 复验]
+    G --> J
+    J --> K{仍然报错?}
+    K -->|是| L[排查：ldconfig -v 输出里有没有 /usr/local/lib<br/>是否有多份 libcurl 冲突]
+    K -->|否| M[修复完成]
+```
+
+图解说明：
+
+- `ldd` 是第一步：它直接告诉你**哪个库**没找到，比 `find` 满盘搜快得多，也更能区分「文件不存在」和「路径没登记」。
+- 临时方案（`LD_LIBRARY_PATH`）与长期方案（`ld.so.conf` + `ldconfig`）互不冲突，排查时先用前者确认假设，再落后者。
+- 如果机器上同时存在系统包管理的 `/usr/lib64/libcurl.so.4` 和源码装的 `/usr/local/lib/libcurl.so.4`，改 `ld.so.conf` 顺序时要小心，别把系统版本挤掉导致 yum、git 等依赖它的程序异常。
+
 ## 五、curl 基本使用
+
+```mermaid
+mindmap
+  root((curl 选项))
+    输出控制
+      -o 写文件
+      -O 用远端文件名
+      -s 静默
+      -S 显示错误
+      -w 输出统计
+      -I 只取响应头
+    请求构造
+      -X 指定方法
+      -H 自定义头
+      -d POST 表单
+      -F multipart 上传
+      -u Basic 认证
+      -A User-Agent
+      --compressed 请求压缩
+    跟随与代理
+      -L 跟随重定向
+      -x 指定代理
+      -U 代理认证
+    Cookie
+      -D 转储响应头
+      -c 保存 cookie jar
+      -b 带上 Cookie
+    排查与健壮性
+      -v 详细输出
+      -k 忽略证书
+      --connect-timeout
+      --max-time
+      --retry
+```
+
+图解说明：
+
+- 按「用途」分组记比按字母顺序记有用得多：写脚本时最常用的是「输出控制 + 排查与健壮性」，手工调试时最常用「请求构造 + 排查」。
+- 脚本里的黄金组合是 `-sS -o /dev/null -w "%{http_code}" --max-time N`：静默、保留错误、只取状态码、防止挂死。
+- `-k` 属于排查手段不是解决方案——它跳过证书校验，长期使用等于放弃服务端身份验证。
 
 ### 5.1 保存网页到文件：`-o`
 
@@ -332,6 +468,26 @@ curl -c cookie_jar.txt -d "user=dan&pass=secret" https://example.com/login
 # 第二步：带上 cookie 访问受保护页面
 curl -b cookie_jar.txt -o profile.html https://example.com/profile
 ```
+
+```mermaid
+sequenceDiagram
+    participant U as 运维（curl）
+    participant S as 服务器
+    Note over U,S: 第一步：登录
+    U->>S: POST /login  -d "user=dan&pass=secret"
+    S-->>U: 200 OK + Set-Cookie: session=abc; path=/
+    Note over U: -D cookie001.txt 把整段响应头原样存下<br/>-c cookie_jar.txt 只抽出 name=value 存成 jar
+    Note over U,S: 第二步：带 Cookie 访问受保护页
+    U->>S: GET /profile  -b cookie_jar.txt → Cookie: session=abc
+    S-->>U: 200 OK  正文写入 profile.html（-o）
+    Note over U: -b 也接受 -D 产出的响应头转储<br/>curl 会自己从 Set-Cookie 行里提取
+```
+
+图解说明：
+
+- 服务器是靠**响应头里的 `Set-Cookie`** 下发凭据的，所以 `-D` 存下来的响应头文件天然包含 Cookie 原始形态。
+- `-c` 与 `-D` 的差别在于产物格式：前者是 Netscape cookie jar（只含 `name=value` 及域/路径/过期时间），后者是完整响应头（含状态行与所有头字段）。
+- 「先拿后带」是会话保持的通用套路：`-c` 存、`-b` 取，中间隔多少次请求都可以，只要 jar 文件还在。
 
 ### 5.5 其他高频选项速查
 

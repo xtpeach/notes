@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Linux<Redis安装和部署>
 
+> **一句话**：Redis 源码部署只有四步（解压 → make → 改 `redis.conf` → 启动），真正决定它能不能被安全、稳定地用在生产上的，是 `bind` / `protected-mode` / `requirepass` / `dir` 这几个配置项。
+
 ## 一、背景：Redis 是什么，为什么手工部署
 
 Redis（Remote Dictionary Server，远程字典服务）是一款开源的**内存数据结构存储系统**，由 Salvatore Sanfilippo（antirez）于 2009 年发布。它以键值（key-value）形式组织数据，但 value 不只是字符串，而可以是字符串（string）、哈希（hash）、列表（list）、集合（set）、有序集合（sorted set / zset）、位图（bitmap）、HyperLogLog、地理空间（geo）、流（stream）等多种结构。
@@ -43,6 +45,38 @@ Redis 的核心命令执行是**单线程**的：主线程在一个事件循环�
 
 Redis 6.0 起引入了**多线程 I/O**（`io-threads`），但它只把网络读写与协议解析放到多个线程，命令执行仍在主线程，因此"单线程执行"的核心模型没有变。
 
+```text
+                 ┌─────────────── 客户端连接（多个） ───────────────┐
+                 │                                                  │
+   client A ─────┤                                                  ├───── client C
+   client B ─────┘                                                  └───── client D
+                                    │  socket 可读事件
+                                    ▼
+                    ┌───────────────────────────────────┐
+                    │   I/O 多路复用（epoll / kqueue）  │
+                    │   一次返回「哪些连接有数据」       │
+                    └───────────────────────────────────┘
+                                    │
+                    ┌───────────────▼───────────────┐
+                    │  6.0+ 可选：io-threads 解析协议 │  ← 只做读/写与解析
+                    └───────────────┬───────────────┘
+                                    │
+                    ┌───────────────▼───────────────┐
+                    │   主线程：串行执行命令          │  ← 永远单线程
+                    │   GET / SET / HGETALL ...      │
+                    └───────────────┬───────────────┘
+                                    │
+                          内存数据结构（单线程无锁）
+
+  慢命令（KEYS *、大 key HGETALL）在这里排队 ──► 后面所有请求全部跟着等
+```
+
+图解说明：
+
+- 多路复用解决的是「一个线程怎么同时盯住上万个连接」，**不是**「怎么并行执行命令」——命令队列永远只有一条。
+- 慢命令的危害是全局的：它卡住的是整条队列，而不只是发起它的那条连接，这就是生产禁用 `KEYS *` 的根本原因。
+- 6.0 的 `io-threads` 只把「网络读写 + 协议解析」摊到多个线程，执行的串行性没变，所以它优化的是网络 I/O 密集场景，不解决慢命令问题。
+
 ### 2.2 持久化：RDB 与 AOF
 
 Redis 是内存数据库，进程退出数据就没了，所以需要持久化：
@@ -52,6 +86,32 @@ Redis 是内存数据库，进程退出数据就没了，所以需要持久化�
 - 两者可同时开启，Redis 重启时若 AOF 开启则优先加载 AOF。
 
 原文只做了最基础的部署，没有改持久化配置，默认是 RDB（`save` 规则开启）+ AOF 关闭。生产环境建议明确决定持久化策略。
+
+```mermaid
+flowchart TD
+    A[写命令到达主线程] --> B[改内存数据结构]
+    B --> C{RDB 快照规则触发?}
+    C -->|save 规则命中 或 BGSAVE| D[fork 子进程]
+    D --> E[子进程遍历内存写 dump.rdb<br/>主线程继续服务]
+    C -->|否| F{AOF 是否开启?}
+    E --> F
+    F -->|appendonly yes| G[追加写命令到 AOF 缓冲区]
+    G --> H{appendfsync 策略}
+    H -->|always| I[每条命令都 fsync<br/>最安全 最慢]
+    H -->|everysec| J[每秒 fsync 一次<br/>默认 折中]
+    H -->|no| K[交给 OS 决定<br/>最快 最易丢]
+    F -->|appendonly no| L[仅内存 进程退出即丢]
+    I --> M[AOF 过大触发 rewrite 压缩]
+    J --> M
+    K --> M
+    M --> N[重启时：有 AOF 优先加载 AOF<br/>否则加载 RDB]
+```
+
+图解说明：
+
+- RDB 是**时间点快照**（丢最后一次快照之后的数据），AOF 是**命令日志**（丢多少取决于 fsync 策略），两者可以同时开。
+- RDB 的 `fork` 是它的关键设计：主线程几乎不被阻塞，代价是 fork 瞬间的内存页复制开销——所以大内存实例 + 大 key 会让 fork 变慢。
+- 重启加载顺序固定为「有 AOF 用 AOF，否则用 RDB」，所以同时开启时 RDB 相当于兜底。
 
 ### 2.3 网络安全：bind、protected-mode、requirepass
 
@@ -101,6 +161,28 @@ requirepass <密码>     # 必须设密码
 3. 必须设强密码；
 4. 尽量启用 ACL（6.0+）并禁用危险命令（`CONFIG`、`FLUSHALL`、`DEBUG` 等）。
 
+```mermaid
+flowchart TD
+    A[外部客户端发起连接] --> B{bind 包含的地址<br/>是否覆盖该来源?}
+    B -->|否| C[连接被拒绝<br/>Connection refused]
+    B -->|是| D{protected-mode 是 yes?}
+    D -->|no| E{是否已 AUTH?}
+    D -->|yes| F{是否设置了 requirepass?}
+    F -->|否 且 bind 未配置| G[DENIED Redis is running<br/>in protected mode]
+    F -->|是| E
+    E -->|否| H[(error) NOAUTH<br/>Authentication required]
+    E -->|是| I[命令正常执行]
+    C --> J[排查：ss -lntp 看监听地址<br/>+ 防火墙/安全组]
+    G --> K[排查：设 requirepass 或 bind<br/>不要只注释 bind]
+    H --> K
+```
+
+图解说明：
+
+- 三个配置项各管一段：`bind` 管「能不能连上」，`protected-mode` 是「没绑地址又没密码时的兜底拒绝」，`requirepass` 管「连上后能不能操作」。
+- 最常见的误判是「我注释掉 bind 了为什么外部还是连不上」——因为 `protected-mode` 还是 `yes`，此时应同时设密码而不是关保护模式。
+- 一旦设了 `requirepass`，`protected-mode` 的限制就自动失效（未认证用户本来就什么都做不了），所以**设强密码是性价比最高的一步**。
+
 ## 三、详细安装与部署过程
 
 ### 3.1 上传 redis 包并解压
@@ -125,6 +207,35 @@ redis-5.0.3/
 ```
 
 注意 `redis.conf` 在**源码根目录**，编译安装后并不会自动复制到别处，所以原文直接引用 `/home/redis/redis-5.0.3/redis.conf` 是可行的。但生产上更推荐把它复制到 `/etc/redis/`，避免源码目录被误删导致配置丢失。
+
+```mermaid
+flowchart TD
+    A[上传 redis-5.0.3.tar.gz] --> B[tar -zxvf 解压]
+    B --> C[cd redis-5.0.3]
+    C --> D[make 编译]
+    D --> E{编译报错?}
+    E -->|缺 gcc/make| F[yum install -y gcc make<br/>或 build-essential]
+    E -->|jemalloc 头文件缺失| G[make MALLOC=libc]
+    E -->|无报错| H[可选 make test / make install]
+    F --> D
+    G --> H
+    H --> I[改 redis.conf]
+    I --> I1[daemonize yes]
+    I1 --> I2[bind 内网地址]
+    I2 --> I3[protected-mode / requirepass]
+    I3 --> I4[dir /var/lib/redis 等]
+    I4 --> J[redis-server redis.conf 启动]
+    J --> K{ps / ss / 日志 验证}
+    K -->|通过| L[可选：写 systemd unit 托管]
+    K -->|失败| M[看 logfile 与 ss -lntp<br/>对照第四节的报错清单]
+    M --> I
+```
+
+图解说明：
+
+- 编译阶段的两个报错分支最常见：缺构建工具链、jemalloc 编译失败，后者用 `make MALLOC=libc` 绕过（代价是高并发下内存碎片可能更明显）。
+- 配置改动集中在启动之前完成，改完再启动比「启动后线上改」安全得多。
+- 验证不只看进程在不在，还要看 `ss -lntp` 的监听地址是否是预期的那个网卡——`bind` 配错时进程照样存在，但外部连不上。
 
 ### 3.2 安装 redis（编译）
 
@@ -214,6 +325,39 @@ timeout 0                        # 客户端空闲超时（0=不超时）
 ```
 
 关于 `dir`：默认是当前工作目录（`.`）。这非常危险——如果以 root 身份在 `/` 下启动 Redis，`dump.rdb` 会写到根目录；这也是"写 SSH 公钥"攻击能成立的原因。**务必显式设置 `dir` 到专用目录**。
+
+```text
+原笔记的「源码目录即部署目录」布局（可直接跑，但不便于运维）
+
+/home/redis/redis-5.0.3/
+├── redis.conf              ← 配置文件与二进制放一起，源码目录被删就全没了
+├── src/
+│   ├── redis-server        ← 启动时要写相对/绝对路径
+│   ├── redis-cli
+│   ├── redis-benchmark
+│   ├── redis-check-aof
+│   └── redis-check-rdb
+├── dump.rdb                ← dir 默认是「当前工作目录」，跑在哪就写在哪！
+└── ...
+
+生产推荐布局（职责分离，配置/数据/日志各归各位）
+
+/etc/redis/redis.conf           ← 配置（chmod 600，含 requirepass）
+/usr/local/bin/redis-server     ← make install 后的二进制
+/usr/local/bin/redis-cli
+/var/lib/redis/                 ← dir 指向这里，权限 redis:redis 0700
+├── dump.rdb                    ← RDB 快照
+└── appendonlydir/              ← 7.x 多 AOF 文件（版本相关）
+/var/log/redis/redis.log        ← logfile 指向这里
+/var/run/redis_6379.pid         ← pidfile 指向这里
+/run/redis/                     ← 建议独立用户，勿用 root
+```
+
+图解说明：
+
+- 左侧布局是原文的写法，能跑但把配置、二进制、数据混在源码目录里，一旦清理源码目录就会连带丢配置与数据。
+- 右侧布局对应 `redis.conf` 里 `dir` / `dbfilename` / `logfile` / `pidfile` 四个配置项，各自指向独立目录。
+- 最危险的是 `dir` 用默认值：Redis 会把 `dump.rdb` 写到**启动时的工作目录**，用 root 在 `/` 下启动就写到根目录，这也是「CONFIG SET dir + dbfilename 写 SSH 公钥」攻击能成立的前提。
 
 ### 3.4 启动 redis
 
@@ -351,6 +495,30 @@ WantedBy=multi-user.target
 ```
 
 要点：先创建专用用户与目录（`useradd -r -s /sbin/nologin redis`、`mkdir -p /var/lib/redis /etc/redis`、`chown -R redis:redis /var/lib/redis`），**不要用 root 跑 Redis**；`LimitNOFILE` 要调大，否则高并发连接会被文件描述符上限卡住。
+
+```mermaid
+sequenceDiagram
+    participant S as systemd
+    participant P as redis-server（fork 模式）
+    participant C as redis-cli
+    S->>P: ExecStart=redis-server /etc/redis/redis.conf
+    Note over P: 读配置 → daemonize yes → fork 子进程<br/>父进程退出
+    P-->>S: 写 pidfile /var/run/redis_6379.pid
+    Note over S: Type=forking 靠 pidfile 判定「已就绪」
+    S->>S: 记录 MainPID，状态 active (running)
+    Note over P: 后台持续服务；崩溃则触发 Restart=on-failure
+    S->>C: ExecStop=redis-cli -a 密码 shutdown
+    C->>P: SHUTDOWN 命令
+    Note over P: 完成 RDB/AOF 持久化后优雅退出
+    P-->>S: 进程退出，pidfile 清理
+    S->>S: 状态变为 inactive (dead)
+```
+
+图解说明：
+
+- `Type=forking` 是这段 unit 的关键：它告诉 systemd「启动命令会自己 fork 后退出，请等 pidfile 出现再算启动成功」，与 `daemonize yes` 正好配套。
+- 用 `redis-cli shutdown` 而不是 `kill -9`，能让 Redis 先完成持久化再退出，避免 RDB/AOF 不完整。
+- `Restart=on-failure` 只在异常退出时重启，正常 `shutdown` 不会触发，符合「服务被主动停掉就别自己起来」的预期。
 
 ## 四、常见问题与注意事项
 

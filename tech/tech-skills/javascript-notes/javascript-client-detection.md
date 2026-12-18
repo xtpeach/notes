@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # JavaScript<客户端检测>
 
+> **一句话**：客户端检测的三级火箭是「能力检测 → 怪癖检测 → 用户代理检测」，越靠后越脆弱；能用前一级解决的问题，绝不要退到后一级。
+
 浏览器提供商虽然在实现公共接口方面投入了很多精力，但结果仍然是每一种浏览器都有各自的长处，也都有各自的缺点。即使是那么跨平台的浏览器，虽然从技术上看版本相同，也照样存在不一致性问题。面对普遍存在的不一致性问题，开发人员要么采用迁就各方“最小公分母”粗略，要么（也是更常见的）就得利用各种客户端检测方法，来突破或者规避种种局限性。
 
 ## 背景：为什么需要客户端检测
@@ -27,6 +29,25 @@ Web 开发的本质困难在于「同一份代码跑在无数种宿主环境里�
 3. **用户代理检测（user-agent detection）**：读取 `navigator.userAgent` 识别浏览器/引擎/平台。
 
 一般原则是：**能用能力检测解决就不要用怪癖检测，能用怪癖检测解决就不要用用户代理检测**。用户代理检测应当是最后手段，因为它依赖字符串格式，而字符串格式可以被伪造、可能变化、且各家厂商正在逐步削减其中的信息量。
+
+```mermaid
+flowchart TD
+    A[代码需要适应不同宿主] --> B{需要的能力<br/>能直接检测吗?}
+    B -->|能| C[能力检测<br/>问 有没有这项功能]
+    C --> C1[最可靠 首选]
+    B -->|不能 能力存在但行为不对| D{差异是已知缺陷吗?}
+    D -->|是| E[怪癖检测<br/>问 有没有这个 bug]
+    E --> E1[需要一次无害探测<br/>且要随版本更新清理]
+    D -->|否| F[用户代理检测<br/>读 navigator.userAgent]
+    F --> F1[最后手段 可伪造 信息被削减]
+    F1 --> G[每条规则都要写清历史依据<br/>大版本升级后回归验证]
+```
+
+图解说明：
+
+- 这棵树的每个分叉都在问「能不能把判断收敛得更具体」：先问功能、再问缺陷、最后才问身份。
+- 能力检测的结论只依赖「一个 API 能不能用」，因此浏览器升级后自动适配；UA 检测的结论依赖一整串历史沉积的字符串，升级即可能失效。
+- 越靠下的方案维护成本越高：怪癖检测要跟着版本清理，UA 检测要跟着浏览器大版本回归验证。
 
 ## 一、能力检测（Feature Detection）
 
@@ -103,6 +124,31 @@ if (isHostMethod(document, "getElementById")) {
 
 `isHostMethod` 这个辅助函数的价值在于：宿主对象（host object）的 `typeof` 结果在历史上并不规范（可能是 `"unknown"`、`"object"` 甚至 `"function"`），直接写 `if (document.getElementById)` 容易被异常值误导。
 
+```text
+能力检测的三档强度（越往下越可靠，成本也越高）
+
+  第 1 档：真值判断
+    if (document.getElementById) { … }
+    └─ 风险：属性存在但不是函数、存在但调用抛错
+
+  第 2 档：类型判断
+    if (typeof el.addEventListener === "function") { … }
+    └─ 避开「存在但不可调用」，是日常推荐写法
+
+  第 3 档：行为验证
+    try { var list = probe.getElementsByClassName("x"); return list.length === 0; }
+    catch (e) { return false; }
+    └─ 验证真实产出，用临时节点 + try/catch，探测完即丢弃
+
+  共同底线：探测必须无副作用 —— 不发请求、不改用户数据、不动可见状态
+```
+
+图解说明：
+
+- 三档的差别是「你验证到了哪一层」：存在 → 可调用 → 真的能工作。
+- 日常代码停在第 2 档就够了；只有当某个 API 历史上出现过「存在但行为不对」时，才值得写第 3 档。
+- 第 3 档的两个必备要素是**临时节点**（不污染文档）和 **try/catch**（属性存在但调用抛异常在现实中确实存在）。
+
 ### 1.3 能力检测不是浏览器检测
 
 这是能力检测最重要的实践纪律：**只检测你马上要用的那项能力，不要绕道去检测浏览器再推论能力**。
@@ -167,6 +213,22 @@ var regexIsFunction = (typeof /a/ === "function"); // 少数旧实现为 true
 
 > 提示：怪癖检测往往只对特定版本的浏览器有意义。如果你的目标浏览器集合已经不包括那些版本，最稳妥的做法是直接删除对应的怪癖检测代码——死掉的分支会持续消耗维护成本。
 
+```mermaid
+flowchart LR
+    A[发现某个版本有 bug] --> B[写一次无害探测<br/>返回是否存在该缺陷]
+    B --> C{探测结果}
+    C -->|true 存在缺陷| D[走绕行分支]
+    C -->|false 正常| E[走标准分支]
+    D --> F[定期复查<br/>目标浏览器升级后<br/>删掉整段探测]
+    E --> F
+```
+
+图解说明：
+
+- 怪癖检测的输入是「一个已知 bug」，输出是「这次有没有踩到」，因此它天然绑定特定版本。
+- 探测必须能安全执行且可回滚：临时节点用完移除，被意外创建的全局变量用完删除。
+- 生命周期很短是关键：一旦最低支持版本提高，整段探测连同绕行分支都应删除，否则死代码会一直消耗维护成本。
+
 ## 三、用户代理检测（User-Agent Detection）
 
 ### 3.1 为什么它是「最后手段」
@@ -213,6 +275,25 @@ Opera/9.80 (Windows NT 6.0; U; en) Presto/2.8.131 Version/11.10
 ```
 
 可以观察到几个稳定特征：
+
+```text
+一条 UA 字符串的沉积层结构（以 WebKit 系为例）
+
+  Mozilla/5.0 (Windows; U; Windows NT 5.1; en-US) AppleWebKit/533.16 (KHTML, like Gecko) Chrome/5.0.335.1 Safari/533.16
+  └──┬───┘ └──────────────┬───────────────┘ └──────┬──────┘ └───────┬───────┘ └──┬───┘ └────────┬────────┘
+     │                    │                        │                │            │              │
+  遗产前缀             平台与语言                真正的引擎       兼容标记     浏览器标识     兼容标记
+  Netscape 时代        Windows / en-US          AppleWebKit    like Gecko    Chrome/…      Safari/…
+
+  ⇒ 同一条字符串里同时出现 Mozilla、Gecko、WebKit、Safari 四个「身份」
+  ⇒ 靠「包含某关键字」判断身份，必须注意顺序与互相包含关系
+```
+
+图解说明：
+
+- UA 不是一份诚实的身份声明，而是**历次兼容妥协叠加出来的沉积层**：每个厂商为了通过老站点的检查，都在后面追加自己的标记。
+- 真正有辨识度的往往只有一小段（`Chrome/` 与 `Version/` 的区别、`rv:` 与 `Gecko/` 的搭配），其余都是历史包袱。
+- 这也解释了判断顺序为什么重要：`like Gecko` 会被误当成 Gecko，`Safari/` 在 Chrome 的 UA 里同样存在。
 
 - Firefox 的 UA 中 `rv:` 之后是 Gecko 版本，且带有 `Firefox/` 标记；
 - Safari/Chrome 的 UA 中有 `AppleWebKit/`，但**Chrome 带有 `Chrome/` 而 Safari 带有 `Version/`**；
@@ -271,6 +352,29 @@ var client = (function () {
 
 console.log(client.engine.webkit); // 例如 533.16
 ```
+
+```mermaid
+flowchart TD
+    A[读取 navigator.userAgent] --> B{window.opera 存在?}
+    B -->|是| C[引擎 = Presto<br/>旧版 Opera]
+    B -->|否| D{UA 含 AppleWebKit ?}
+    D -->|是| E[引擎 = WebKit 或 Blink]
+    D -->|否| F{UA 含 KHTML ?}
+    F -->|是| G[引擎 = KHTML]
+    F -->|否| H{UA 含 rv 冒号 加 Gecko 日期?}
+    H -->|是| I[引擎 = Gecko]
+    H -->|否| J{UA 含 MSIE 版本?}
+    J -->|是| K[引擎 = Trident]
+    J -->|否| L[未识别 保持 0]
+    E --> M[再在引擎内部细分浏览器<br/>Chrome / Safari / Opera]
+    I --> N[再细分 Firefox]
+```
+
+图解说明：
+
+- 这是一条**有顺序的短路链**：前面的判断一旦命中就不再往下走，所以把最容易误判的放在最前面。
+- `window.opera` 必须排第一，是因为旧版 Opera 的 UA 里同样带 WebKit 兼容标记；Gecko 的正则必须排除 `like Gecko`，否则 WebKit 会被误判。
+- 链尾的「未识别」要保留原值 0，不要抛错——UA 检测永远只是兜底手段，识别不出就走能力检测路径。
 
 需要注意的实现细节：
 
@@ -480,6 +584,39 @@ function addEvent(el, type, handler) {
 ```
 
 说明：注意 `addEvent` 这个例子**只用了能力检测**，完全没有用到 `client`。这正是应当追求的形态——`client` 只在能力检测无法表达差异时才登场。
+
+```mermaid
+mindmap
+  root((client 探测结果))
+    engine 呈现引擎
+      ie Trident
+      gecko
+      webkit 含 Blink
+      khtml
+      opera Presto
+      ver
+    browser 浏览器
+      ie
+      firefox
+      safari
+      chrome
+      opera
+      konq
+    system 平台与设备
+      win mac x11
+      iphone ipod ipad
+      android winMobile
+    使用纪律
+      业务代码只调用能力检测
+      client 仅在能力无法表达时登场
+      过期分支定期清理
+```
+
+图解说明：
+
+- 三个对象对应三层信息：**引擎**最稳定（多个浏览器共享）、**浏览器**次之、**平台与设备**最易过期。
+- 正确的用法是「先看能力，再看引擎」：`addEvent` 这类函数只用能力检测，`client` 留给能力检测表达不了的差异。
+- 把探测结果收敛成这样一个模块（而不是散落在业务代码里），是为了能在支持范围变化时一次性清理死分支。
 
 ## 四、典型示例：按能力选择代码路径
 

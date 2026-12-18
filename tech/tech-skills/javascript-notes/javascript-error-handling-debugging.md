@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # JavaScript<错误处理与调试>
 
+> **一句话**：错误处理要回答三件事——「这是什么错」（分类）、「谁该处理它」（捕获与传播）、「怎么处理才算对」（兜底、上报、可观测），核心纪律是既不掩盖问题也不到处糊 try。
+
 ## 背景：为什么 JavaScript 难调试
 
 由于 JavaScript 本身是动态语言，而且多年来一直没有固定的开发工具，因此人们普遍认为它是一种最难于调试的编程语言。脚本出错时，浏览器通常会给出类似于“object expected”（缺少对象）这样的消息，没有上下文信息，让人摸不着头脑。ECMAScript 第 3 版致力于解决这个问题，专门引入了 `try-catch` 和 `throw` 语句以及一些错误类型，意在让开发人员能够适当地处理错误。几年之后，Web 浏览器中也出现了一些 JavaScript 调试程序和工具。2008 年以来，大多数 Web 浏览器都已经具备了一些调试 JavaScript 代码的能力。
@@ -52,6 +54,43 @@ try {
 
 `name` 和 `message` 是 `Error` 规定的两个属性；`stack` 虽非早期标准的一部分，但所有主流引擎都提供，是定位问题最重要的信息。较新的标准还增加了 `cause` 属性，用于在包装错误时保留原始错误。
 
+```mermaid
+mindmap
+  root((Error))
+    运行时错误
+      TypeError
+        undefined.foo / null.foo
+        把非函数当函数调用
+      ReferenceError
+        访问未声明变量
+        严格模式下隐式全局
+      RangeError
+        new Array 负长度
+        栈溢出 / 非法小数位
+      URIError
+        decodeURIComponent 非法序列
+      EvalError
+        与 eval 相关, 现代很少直接抛
+      AggregateError
+        Promise.any 全部失败
+    语法错误
+      SyntaxError
+        JSON.parse 非法
+        new Function 非法
+        整段脚本不执行
+        try-catch 捕获不到
+    自定义错误
+      ValidationError
+      NetworkError
+      业务错误携带字段
+```
+
+图解说明：
+
+- 所有标准错误类型都继承自 `Error`，所以 `err instanceof Error` 恒为真，`err.name` 才是区分类型的主要依据。
+- 语法错误是唯一的「例外」：它发生在解析阶段，整段脚本不执行，`try-catch` 和 `window.onerror` 都拿不到它。
+- 自定义错误继承 `Error` 的价值在于既能用 `instanceof` 精确分流，又能带上业务字段（如出错的表单字段名）。
+
 ## 二、try-catch-finally
 
 ### 2.1 基本用法
@@ -76,6 +115,62 @@ try {
 - `finally` 里的 `return` 会**覆盖** `try`/`catch` 中的返回值，这是常见的隐蔽 bug，应当避免；
 - `catch` 绑定的变量只在 catch 块内可见（ES2019 起可省略绑定，写成 `catch { }`）；
 - **`try-catch` 只能捕获同步错误**。异步回调里抛出的错误不会冒泡到这个 `try` 里。
+
+```mermaid
+flowchart TD
+    A[进入 try 块] --> B{执行中抛出值?}
+    B -->|否| C[try 块正常走完]
+    C --> D[执行 finally]
+    B -->|是| E{有 catch 块吗?}
+    E -->|没有| F[finally 仍执行<br/>然后向上抛出]
+    E -->|有| G[绑定 err, 执行 catch]
+    G --> H{catch 里做了什么?}
+    H -->|处理掉, 不再抛| D
+    H -->|重新 throw| I[finally 执行<br/>然后继续向上抛]
+    H -->|return| D
+    D --> J{finally 里有 return 吗?}
+    J -->|有| K[返回值被 finally 覆盖<br/>隐蔽 bug, 应避免]
+    J -->|没有| L[按 try/catch 的结果返回]
+```
+
+图解说明：
+
+- `finally` 在图上有三条汇入路径（正常走完、catch 处理完、catch 里 return），这正是「finally 一定执行」的字面含义。
+- `finally` 里的 `return` 会把函数返回值整个替换掉，且上层不会收到异常——这是最隐蔽的一类 bug。
+- `catch` 里不认识错误时重新 `throw`，是「不该在这一层处理」的标准表达方式，不要为了省事吞掉。
+
+```text
+错误传播的两条路（同步 vs 异步）
+
+同步调用栈 —— try-catch 能接住
+  调用方
+    └─ try {
+         └─ 被调函数 A
+              └─ 被调函数 B  ──throw──> 冒泡回最近的 catch ✓
+       } catch (err) { 接住 }
+
+异步回调 —— try-catch 接不住
+  调用方
+    └─ try {
+         └─ setTimeout(() => { throw })   ← 定时器到期时调用栈早已清空
+       } catch (err) { 永远走不到 ✗ }
+
+  正确做法：把 try-catch 搬进回调内部
+    setTimeout(() => {
+      try { ... } catch (err) { 在回调内处理 }   ✓
+    })
+
+  Promise / async-await 另有一套传播规则
+    then 里 throw   →  变成 rejection  →  .catch() 接住
+    await 的函数抛 →  在当前 async 函数内被 try-catch 接住
+    顶层忘记 catch →  unhandledrejection 事件
+```
+
+图解说明：
+
+- 异步回调执行时，外层的 `try` 早就出栈了，所以「包一层 try 就万事大吉」这种直觉是错的。
+- Promise 把同步抛出自动转成 rejection，这是它比裸回调好用的一个重要原因。
+- 兜底位置各不相同：回调时代靠回调内部 try，Promise 时代靠 `unhandledrejection` 事件。
 
 ```js
 // 常见误区：捕获不到异步错误
@@ -133,6 +228,50 @@ function loadSettings(raw) {
 console.log(loadSettings('{"theme":"dark"}')); // { theme: 'dark', fontSize: 14 }
 console.log(loadSettings('not json'));         // { theme: 'light', fontSize: 14 }
 ```
+
+```mermaid
+flowchart TD
+    A[这段代码可能抛错] --> B{失败是「预期内」的吗?}
+    B -->|是: 外部输入/第三方 API/存储不可用| C{这一层能做决策吗?}
+    C -->|能: 有降级方案| D[try-catch + 降级<br/>并记一条 warn]
+    C -->|不能: 只能判断成败| E[包装成业务错误带上 cause<br/>继续向上抛]
+    B -->|否: 是代码 bug| F[不要 catch<br/>让它暴露出来]
+    F --> G[靠严格模式 / Linter / 测试提前发现]
+    D --> H{需要上报吗?}
+    H -->|需要| I[带上足够上下文上报]
+    H -->|不需要, 已降级| J[用户侧有提示即可]
+    E --> K[上层在能决策的那一层处理]
+```
+
+图解说明：
+
+- 判断标准是「失败是否预期内」：外部输入失败是预期内的，类型错误这种代码 bug 不是。
+- 把代码 bug 用空 `catch` 吞掉，是把「立刻能发现的错误」变成「线上几个月后才被用户报出来的问题」。
+- 错误应当在「能做决策的那一层」处理，底层过早 catch 会让上层误以为操作成功。
+
+```text
+三种「处理」方式的对照
+
+空 catch（最差）
+  try { render() } catch (e) {}
+  → 错误消失, bug 变成静默的数据错乱
+  → 唯一可接受的例外: 已经确认可忽略且写明理由
+
+降级（正确）
+  try { settings = JSON.parse(raw) }
+  catch { settings = {}; console.warn('设置损坏, 用默认值') }
+  → 用户不受影响, 开发能看到 warn
+
+包装上抛（分层架构推荐）
+  catch (err) { throw new Error('配置加载失败', { cause: err }) }
+  → 上层拿到业务语义, 排查时还能看到根因
+```
+
+图解说明：
+
+- 三种写法不是风格差异，而是「信息保留程度」的差异：越靠后，排查线索越多。
+- 降级方案必须配日志，否则「用户没报错」会掩盖数据源已经损坏的事实。
+- `cause` 是分层架构的关键：既不把底层实现细节暴露给上层，又不丢掉原始错误。
 
 ### 2.3 throw 与自定义错误
 
@@ -279,6 +418,57 @@ window.addEventListener('error', (event) => {
 }, true); // 必须捕获阶段
 ```
 
+```mermaid
+flowchart TD
+    A[页面上发生了错误] --> B{错误发生在哪?}
+    B -->|同步运行时代码| C[window.onerror<br/>或 window 'error' 事件]
+    B -->|资源加载失败<br/>img/script/link| D[window 'error' 监听<br/>必须捕获阶段]
+    B -->|Promise 被拒绝且无人 catch| E[unhandledrejection 事件]
+    B -->|语法错误| F[谁也接不住<br/>整段脚本不执行]
+    C --> G{跨域脚本?}
+    G -->|是| H[只拿到 'Script error.'<br/>需 crossorigin + CORS 头]
+    G -->|否| I[拿到 message/source/lineno/error]
+    D --> J[event.target 是资源元素<br/>读 src / href]
+    E --> K[event.reason 是拒绝原因]
+    C --> L[统一进上报函数]
+    D --> L
+    E --> L
+    F --> M[只能靠构建期检查<br/>Linter / 编译报错]
+```
+
+图解说明：
+
+- 三条捕获通道各管一段：同步错误、资源错误、Promise 拒绝，缺一条就有一类错误永远消失在视野里。
+- 资源加载错误**不冒泡**，必须用捕获阶段监听，否则监听器根本不会触发。
+- 语法错误是唯一无法在运行时捕获的一类，只能靠构建期工具拦截。
+
+```mermaid
+sequenceDiagram
+    participant U as 用户操作
+    participant P as 页面
+    participant G as 全局捕获器
+    participant R as 上报函数
+    participant L as 日志服务
+    U->>P: 触发一段有 bug 的代码
+    P-->>G: error / unhandledrejection
+    G->>G: 提取 message / stack / url / ua / 版本号
+    G->>G: 采样 + 限频 + 指纹去重
+    G->>R: reportError(payload)
+    alt 支持 sendBeacon
+        R->>L: navigator.sendBeacon(可跨页面卸载)
+    else 不支持
+        R->>L: fetch keepalive: true
+    end
+    L-->>L: 按指纹聚合, 计算错误率
+    L-->>G: 告警(仅新增指纹 / 错误率突增)
+```
+
+图解说明：
+
+- 上报链路里「采样、限频、指纹去重」比「发出去」更重要：一个死循环能把日志服务直接打满。
+- `sendBeacon` 的价值在于页面卸载时仍能发出，这正是用户「点了就关」的典型场景。
+- 告警要克制：只对新增指纹和错误率突增告警，并设最小样本量，否则误报多了团队会开始忽略告警。
+
 ### 4.2 上报与降级
 
 生产环境的标准做法是：全局捕获 → 采样/去重 → 上报到日志服务 → 在监控面板上聚合告警。
@@ -388,6 +578,31 @@ calc(1, 2);
 - **网络面板**：排查请求失败、CORS、状态码；
 - **性能面板**：定位长任务与内存泄漏；
 - **"Pause on exceptions"** 与 `console.trace()` 组合定位调用链。
+
+```mermaid
+flowchart TD
+    A[线上/本地出现一个问题] --> B{能稳定复现吗?}
+    B -->|能, 且代码是你写的| C[Sources 面板打断点]
+    B -->|能, 但不知道在哪触发| D[异常断点<br/>Pause on exceptions]
+    B -->|不能, 只在用户环境出现| E[先看上报的堆栈 + 环境信息]
+    E --> F{堆栈可读吗?}
+    F -->|不可读, 代码被压缩| G[加载 Source Map 还原行列]
+    F -->|可读| H[按堆栈定位文件与行号]
+    C --> I{需要条件吗?}
+    I -->|循环里特定一次| J[条件断点]
+    I -->|只想打日志不想停| K[日志断点]
+    I -->|值被谁改了| L[DOM 断点 / 事件断点]
+    I -->|想看是谁调用的| M[console.trace 调用栈]
+    D --> N{错误来自网络数据吗?}
+    N -->|是| O[XHR/Fetch 断点<br/>URL 含关键字时暂停]
+    N -->|否| P[逐步执行, 看作用域变量]
+```
+
+图解说明：
+
+- 调试的第一分岔是「能不能复现」：能复现就直接断点，不能复现就得依赖上报的堆栈与环境信息。
+- 线上堆栈读不懂时，Source Map 是唯一解，没有它压缩后的行列号和变量名基本没有排查价值。
+- 断点类型的选择依据是「你想知道什么」：条件断点解决「只看某一次」，DOM 断点解决「谁改了这个节点」，XHR 断点解决「这个请求是谁发的」。
 
 ```js
 'use strict';

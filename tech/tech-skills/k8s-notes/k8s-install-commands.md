@@ -9,6 +9,8 @@ source: OneNote 本地全文索引导出
 
 k8s安装命令
 
+> **一句话**：kubeadm 只负责引导控制平面，主线是「环境准备四件套 → 装三件套 → init Master → 装 CNI → Worker join → 验证」，其中最常见的失败是**忘了装网络插件**导致 Node 一直 NotReady。
+
 > 本篇整理自一份基于 **kubeadm + CentOS 7 + Kubernetes 1.20.x** 的安装操作记录。原文所有命令**原样保留**，并补充了每一步的目的、验证方法与排错思路。
 >
 > **版本提醒**：Kubernetes 1.20 与 CentOS 7 均已停止官方维护，本记录适合复盘与离线环境参考；实际部署请以目标版本的官方文档为准，不要直接照抄。
@@ -26,6 +28,27 @@ kubeadm 是 Kubernetes 官方提供的集群引导工具，它**只负责引导�
 6. 验证与日常 kubectl 操作
 ```
 
+```mermaid
+flowchart TD
+    A[开始] --> B[1 环境准备<br/>hostname / hosts / SELinux / swap / yum 源]
+    B --> C[2 安装三件套<br/>kubelet kubeadm kubectl 同版本]
+    C --> D[3 kubeadm init 初始化 Master<br/>静态 Pod 起控制平面 + 生成证书]
+    D --> E[4 安装网络插件 CNI<br/>flannel / calico / cilium]
+    E --> F[5 Worker 执行 kubeadm join]
+    F --> G[6 验证 get nodes / get pods -A]
+    G --> H{全部 Ready?}
+    H -->|否| I[查 kubelet 日志 / Events<br/>最常见：CNI 未就绪]
+    I --> E
+    H -->|是| J[集群可用]
+    C -.kubelet 在 init 之前反复重启<br/>属正常现象.-> D
+```
+
+图解说明：
+
+- 顺序不能乱：**没有 CNI，Node 会一直 NotReady，CoreDNS 也会卡在 Pending**，所以第 4 步是「init 成功但集群不可用」的分界点。
+- `kubelet` 装好就 `enable --now`，但在没有集群配置前它会不断重启（`CrashLoopBackOff`），这是预期行为，不用排查。
+- 每一台节点都要做第 1、2 步，只有 Master 做第 3 步，只有 Worker 做第 5 步。
+
 三件套的分工：
 
 | 组件 | 运行位置 | 职责 |
@@ -33,6 +56,35 @@ kubeadm 是 Kubernetes 官方提供的集群引导工具，它**只负责引导�
 | `kubelet` | 每台节点 | 节点代理，按 PodSpec 驱动容器运行时；**必须开机自启** |
 | `kubeadm` | 每台节点 | 引导工具：`init` / `join` / `reset` / `token` / `upgrade` |
 | `kubectl` | 通常只在 Master（或运维机） | 命令行客户端，**不是集群必需组件** |
+
+```text
+  ┌─────────────────────────── 控制面节点（Master）───────────────────────────┐
+  │  静态 Pod（由 kubelet 直接托管，删了会自动重建）                          │
+  │   kube-apiserver  ← 唯一入口，6443，所有 kubectl 请求都走这里             │
+  │   etcd            ← 状态存储，2379/2380                                  │
+  │   kube-scheduler  ← 决定 Pod 去哪个节点                                  │
+  │   kube-controller-manager ← 副本维持、滚动更新等控制循环                 │
+  │  kubectl（客户端，运维机也可以有）                                        │
+  └─────────────────────────────────────────────────────────────────────────┘
+                                    │
+                                    │ kubelet 上报状态 / 拉 PodSpec
+                                    ▼
+  ┌───────────────────────────── 工作节点（Worker）──────────────────────────┐
+  │  kubelet（必须开机自启）──> 容器运行时 containerd ──> 容器                 │
+  │  kube-proxy（由 CNI/插件一起部署，维护 Service 转发规则）                 │
+  │  Pod（业务负载）                                                          │
+  └─────────────────────────────────────────────────────────────────────────┘
+
+  kubeadm ：只出现在「安装期」的引导工具（init / join / reset / token / upgrade）
+            装完之后它不常驻、不参与日常运行
+  kubectl ：只是客户端，装在哪台机器都行，不属于集群组件
+```
+
+图解说明：
+
+- 四个控制面组件是**静态 Pod**，由本机 kubelet 直接读取 `/etc/kubernetes/manifests` 启动，所以「重启 apiserver」= 删掉那个 Pod。
+- `kubeadm` 与 `kubectl` 都不常驻：前者只在安装/升级时用，后者只是发请求的客户端。
+- 每一台节点（**含 Master**）都必须有 `kubelet` 与容器运行时，因为控制面组件本身就是跑在节点上的 Pod。
 
 ## 二、环境检查与准备（Master 与 Worker 都要做）
 
@@ -120,6 +172,34 @@ sed -i '/swap/s/^/#/g' /etc/fstab
 swapon --show
 free -m            # Swap 一行应为 0
 ```
+
+```mermaid
+flowchart LR
+    subgraph PREP["环境准备四件套（Master + Worker 都要做）"]
+        P1["① 改 hostname<br/>hostnamectl set-hostname<br/>+ 写 /etc/hosts"]
+        P2["② 关 SELinux<br/>setenforce 0<br/>+ 改 /etc/selinux/config"]
+        P3["③ 关 swap<br/>swapoff -a<br/>+ 注释 /etc/fstab"]
+        P4["④ 配 yum 源<br/>基础源 + kubernetes 源"]
+    end
+    P1 --> V1["验证：hostname / hostname -f"]
+    P2 --> V2["验证：getenforce → Permissive"]
+    P3 --> V3["验证：swapon --show 为空"]
+    P4 --> V4["验证：yum repolist"]
+    V1 --> NEXT[装三件套]
+    V2 --> NEXT
+    V3 --> NEXT
+    V4 --> NEXT
+    P1 -.漏做.-> E1[节点名冲突 / 解析失败<br/>证书与 Node 名异常]
+    P2 -.漏做.-> E2[kubelet 挂载被拦截<br/>启动失败]
+    P3 -.漏做.-> E3[preflight 报 swap 未关闭<br/>kubelet 拒绝启动]
+    P4 -.漏做.-> E4[找不到 kubelet 包]
+```
+
+图解说明：
+
+- 四件套**每台节点都要做**，包括 Master；漏做的后果往往到 `kubeadm init` / `join` 阶段才暴露，所以每一步都给了验证命令。
+- 前三项是「让 kubelet 能正常跑」的硬性前提，第四项决定能不能装上三件套。
+- 最容易被跳过的是「多节点互相写 `/etc/hosts`」：没有 DNS 时 `APISERVER_NAME` 解析不到，Worker join 会一直超时。
 
 ## 三、配置 yum 源并安装三件套
 
@@ -330,6 +410,36 @@ kube-system   kube-scheduler-k8s-master-01            1/1     Running   0       
 
 所有组件 `Running` 且 Node 为 `Ready` 才算成功。若 CoreDNS 一直 `Pending`/`ContainerCreating`，多半是网络插件没装好。
 
+```mermaid
+sequenceDiagram
+    participant M as Master 节点
+    participant A as apiserver（静态 Pod）
+    participant W as Worker 节点
+    Note over M: kubeadm init / init_master.sh
+    M->>M: preflight 检查（swap / SELinux / 端口 / 容器运行时）
+    M->>M: 拉取控制平面镜像
+    M->>M: 生成 CA 与各类证书
+    M->>A: 启动 kube-apiserver / etcd / scheduler / controller-manager
+    M->>M: 写 ~/.kube/config（kubectl 凭据）
+    M->>A: 部署 CoreDNS
+    Note over M,A: 此时还没 CNI，Node 是 NotReady、CoreDNS 是 Pending
+    M->>A: kubectl apply -f 网络插件 yaml
+    A-->>M: Node 变 Ready，CoreDNS Running
+    M->>M: kubeadm token create --print-join-command
+    M-->>W: 复制 join 命令（含 token 与 ca-cert-hash）
+    Note over W: kubeadm join
+    W->>A: 用 token 认证 + ca-cert-hash 校验 CA
+    A-->>W: 下发节点证书与集群信息
+    W->>W: kubelet 注册 Node
+    A-->>M: kubectl get nodes 看到新节点 Ready
+```
+
+图解说明：
+
+- `init` 的产物是「一个能用的控制平面 + 一份 kubectl 凭据 + 一个 join 命令」，它**不包含网络插件**，这是 NotReady 的直接原因。
+- `join` 的安全性靠两样东西：短期有效的 token（认证）和 `--discovery-token-ca-cert-hash`（防伪造控制平面）。
+- token 会过期，过期后 Worker 的 join 会失败，必须回 Master 重新 `kubeadm token create --print-join-command`。
+
 ## 五、获得 join 命令（Master 上执行）
 
 ```bash
@@ -413,6 +523,32 @@ iptables -F && iptables -t nat -F && iptables -t mangle -F && iptables -X   # �
 ```
 
 > `iptables -F` 属于**破坏性操作**，会清空主机防火墙规则，执行前必须确认不会影响该节点上的其他业务。CNI 网络插件的清理方式因插件而异。
+
+```text
+彻底重装的清理顺序（越靠后越危险，确认无其他业务再执行）
+
+  ① kubeadm reset -f            撤销 init/join：停静态 Pod、删 /etc/kubernetes 清单
+        |
+  ② rm -rf /etc/cni/net.d       清 CNI 配置（否则重装后网络插件残留旧配置）
+        |
+  ③ rm -rf $HOME/.kube          清 kubectl 凭据（不删会连到旧集群/报错）
+        |
+  ④ iptables -F / -t nat -F / -t mangle -F / -X
+        ⚠ 破坏性：会清空主机全部防火墙规则，确认节点上没有其他业务再用
+        |
+  ⑤ 清 /var/lib/kubelet、/var/lib/etcd 残留（视版本与场景而定）
+        |
+  ⑥ 重新走：环境准备 → 装三件套 → init → CNI → join
+
+  注意：kubeadm reset 不会自动清理全部内容，也不负责卸掉 kubelet/容器运行时；
+        CNI 插件自己的清理方式因插件而异。
+```
+
+图解说明：
+
+- `kubeadm reset` 只回收它自己创建的东西，**CNI 配置、`~/.kube`、iptables 规则都要手工清**，漏掉就会出现「重装后依然报错」。
+- `iptables -F` 是全局破坏性操作，会影响该节点上所有业务，执行前必须确认节点专用。
+- 想真正干净，最省事的其实是重装系统或用快照回滚，尤其是有残留网络配置时。
 
 ## 八、常用 kubectl 命令
 
@@ -514,6 +650,37 @@ watch kubectl get pods -l app=nginx
 
 `watch` 每 2 秒刷新一次（可用 `-n 1` 调整间隔）。适合在滚动更新、扩缩容、删除 Pod 时实时观察状态变化。`-l app=nginx` 是按标签过滤。
 
+```text
+排错三板斧（按顺序用，绝大多数问题都能定位）
+
+  ① kubectl get pods -A            → 先看全局：谁没 Running、RESTARTS 是否在涨
+       |
+       v
+  ② kubectl describe pod <name>    → 看四段：
+       Node: / Status: / Reason:     落在哪台节点、为什么不是 Running
+       Image: / State: / Last State: 容器当前与上一次退出状态（OOMKilled / 退出码）
+       Limits / Requests:            资源是否生效
+       Events:                       ★最关键：拉镜像失败、探针失败、调度失败的原始报错
+       |
+       v
+  ③ kubectl logs <pod> [--previous] [-c <container>]
+                                   → 看应用自己的输出；
+                                     --previous 是排查 CrashLoopBackOff 的必备参数
+
+  补充工具：
+    kubectl get pod -o yaml          看实际生效值（渲染后的完整对象）
+    kubectl get events --sort-by=.lastTimestamp   事件时间线
+    kubectl top pod / top node       实际资源占用
+    journalctl -xeu kubelet          节点侧 kubelet 日志（需登录节点）
+    kubectl get --raw /healthz       控制面健康（替代已废弃的 get cs）
+```
+
+图解说明：
+
+- 顺序是刻意的：**先看面（get），再看点（describe），最后看内容（logs）**，跳步会浪费大量时间。
+- `describe` 的 `Events` 段是信息密度最高的地方——调度失败、拉镜像失败、探针失败全都在这里留下原始报错。
+- `kubectl logs --previous` 解决的是「容器已经重启了，日志被新实例覆盖」的盲区，排查 CrashLoopBackOff 时几乎必用。
+
 ## 九、常见问题与注意事项
 
 1. **版本必须对齐**：`kubelet` / `kubeadm` / `kubectl` 保持同一版本；升级时按官方升级流程逐步进行，不要跳版本。
@@ -528,6 +695,38 @@ watch kubectl get pods -l app=nginx
 10. **不要在生产直接执行 `curl | sh`**：第三方脚本有维护风险，务必审阅。
 11. **`kubectl get cs` 已废弃**：较新版本不再可靠，改用 `kubectl get --raw /healthz` 或直接看组件 Pod。
 12. **本记录为历史版本流程**：1.20.x 与 CentOS 7 均已 EOL，新环境请参考当前官方文档；镜像源地址、脚本路径、kubeadm 参数都会随时间变化。
+
+```mermaid
+flowchart TD
+    A[集群装完不可用] --> B{kubectl get nodes 结果?}
+    B -->|Node NotReady| C{CNI 装了吗?}
+    C -->|没装| D[kubectl apply -f 网络插件 yaml<br/>网段要与 POD_SUBNET 一致]
+    C -->|装了| E[describe node 看 Conditions<br/>kubelet 日志 journalctl -xeu kubelet]
+    B -->|只有 Worker NotReady| F{kubelet 起来了吗?}
+    F -->|没起来| G[systemctl status kubelet<br/>常见：swap 未关 / SELinux / cgroup driver 不一致]
+    F -->|起来了| H[该节点没被 CNI 覆盖<br/>或 kube-proxy 异常]
+    B -->|get pods 报连接错误| I{APISERVER_NAME 能解析吗?}
+    I -->|不能| J[写 /etc/hosts 或配 DNS<br/>确认用的是内网 IP]
+    I -->|能| K[检查 6443 防火墙 / 安全组]
+    B -->|CoreDNS 一直 Pending| L[几乎一定是 CNI 未就绪<br/>Pod 网络不通]
+    B -->|join 报 preflight 失败| M[Worker 漏做环境准备<br/>swap / SELinux / hostname]
+    B -->|join 报 token 无效| N[token 过期<br/>回 Master 重新 create]
+    D --> O[验证 get nodes 全 Ready]
+    E --> O
+    G --> O
+    H --> O
+    J --> O
+    K --> O
+    L --> D
+    M --> O
+    N --> O
+```
+
+图解说明：
+
+- 「Node NotReady」在 kubeadm 安装场景下**九成是 CNI 没装或网段不一致**，先确认这一点再查别的。
+- Worker join 失败按阶段分两类：preflight 阶段（环境没准备好）与连接阶段（网络/token）。
+- `POD_SUBNET` 与网络插件默认网段不一致时，Pod 之间无法通信，表现为「节点 Ready 但服务互相访问不通」。
 
 ## 十、小结
 

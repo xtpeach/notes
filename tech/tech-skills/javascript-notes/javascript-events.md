@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # JavaScript<事件>
 
+> **一句话**：事件是浏览器把「用户做了什么」通知给 JavaScript 的机制；搞懂「事件流三阶段 + 事件对象 + 事件委托」这三件事，剩下的都只是查文档。
+
 JavaScript 与 HTML 之间的交互是通过事件实现的。事件，就是文档或浏览器窗口中发生的一些特定的交互瞬间。可以使用侦听器（或处理程序）来预定事件，以便事件发生时执行相应的代码。这种在传统软件工程中被称为观察员的模型，支持页面的行为（JavaScript 代码）与页面的外观（HTML 与 CSS 代码）之间的松散耦合。
 
 事件最早是在 IE3 和 Netscape Navigator 2 中出现的，当时是作为分担服务器运算负载的一种手段。在 IE4 和 Navigator 4 发布时，这两种浏览器都提供了相似但不相同的 API，这些 API 并存经过了好几个主要版本。DOM 2 级规范开始尝试以一种符合逻辑的方式来标准化 DOM 事件。IE9、Firefox、Opera、Safari 和 Chrome 全都已经实现了“DOM 2 级事件”模块的核心部分。IE8 是最后一个仍然使用其专有事件系统的主要浏览器。
@@ -18,6 +20,29 @@ JavaScript 与 HTML 之间的交互是通过事件实现的。事件，就是文
 当浏览器发展到第四代时（IE4 及 Netscape Communicator 4），浏览器开发团队遇到了一个很有意思的问题：页面的哪一部分会拥有某个特定的事件？要明白这个问题问的是什么，可以想象画在一张纸上的一组同心圆。如果你把手指放在圆心上，那么你的手指指向的不是一个圆，而是纸上的所有圆。两家公司的浏览器开发团队在看浏览器事件方面还是一致的：如果你单击了某个按钮，他们都认为单击使事件不仅仅发生在按钮上。换句话说，在单击按钮的同时，你也单击了按钮的容器元素，甚至也单击了整个页面。
 
 事件流描述的是从页面中接收事件的顺序。但有意思的是，IE 和 Netscape 开发团队竟然提出了差不多是完全相反的事件流的概念。IE 的事件流是事件冒泡流，而 Netscape Communicator 的事件流是事件捕获流。
+
+```text
+把页面想象成一组同心圆（DOM 树就是嵌套的同心圆）
+
+            ┌──────────────────────── document ────────────────────────┐
+            │  ┌──────────────────── <html> ────────────────────────┐  │
+            │  │  ┌───────────────── <body> ────────────────────┐  │  │
+            │  │  │  ┌─────────── <div> ──────────┐            │  │  │
+            │  │  │  │        ● 手指（单击）       │            │  │  │
+            │  │  │  └────────────────────────────┘            │  │  │
+            │  │  └────────────────────────────────────────────┘  │  │
+            │  └──────────────────────────────────────────────────┘  │
+            └────────────────────────────────────────────────────────┘
+
+你点的是最内层的圆，但你同时也「点中」了它外面的每一层圆。
+问题只是：这四层谁先收到通知？ → 冒泡：由内向外；捕获：由外向内。
+```
+
+图解说明：
+
+- 「事件流」讨论的不是事件发生在哪个元素上（那是确定的，最内层），而是**通知的传递顺序**。
+- 同心圆模型解释了为什么祖先元素也能收到 click：目标元素被包在祖先的「圆」里。
+- 冒泡与捕获的分歧只在方向，两者最终都要经过目标元素本身。
 
 ### 1.1 事件冒泡
 
@@ -61,6 +86,22 @@ Netscape Communicator 团队提出的另一种事件流叫做事件捕获（even
 
 由于老版本的浏览器不支持，因此很少有人使用事件捕获。建议放心使用事件冒泡，在有特殊需要时再使用事件捕获。
 
+```mermaid
+flowchart LR
+    subgraph 冒泡["事件冒泡（IE）由内向外"]
+        B1["&lt;div&gt; 目标"] --> B2["&lt;body&gt;"] --> B3["&lt;html&gt;"] --> B4[document] --> B5[window]
+    end
+    subgraph 捕获["事件捕获（Netscape）由外向内"]
+        C1[window] --> C2[document] --> C3["&lt;html&gt;"] --> C4["&lt;body&gt;"] --> C5["&lt;div&gt; 目标"]
+    end
+```
+
+图解说明：
+
+- 两条链路的方向完全相反，但**经过的节点集合是同一批**，只是顺序颠倒。
+- 冒泡是「事后通知祖先」，祖先能对已经发生的交互做出反应；捕获是「事先拦截」，常用于在事件到达目标之前做统一预处理。
+- 实际开发中绝大多数监听器都注册在冒泡阶段，因为捕获阶段的兼容性历史包袱更重。
+
 ### 1.3 DOM 事件流
 
 “DOM 2 级事件”规定的事件流包括三个阶段：事件捕获阶段、处于目标阶段和事件冒泡阶段。首先发生的是事件捕获，为截获事件提供了机会。然后是实际的目标接收到事件。最后一个阶段是冒泡阶段，可以在这个阶段对事件作出响应。以前面简单的 HTML 页面为例，单击 `<div>` 元素会按照如下顺序触发事件：
@@ -71,6 +112,23 @@ window → document → <html> → <body>   （捕获阶段，eventPhase = 1）
         → <body> → <html> → document  （冒泡阶段，eventPhase = 3）
 ```
 
+```mermaid
+flowchart TD
+    S["用户单击 &lt;div&gt;"] --> P1["① 捕获阶段 eventPhase = 1<br/>window → document → html → body"]
+    P1 --> P2["② 处于目标阶段 eventPhase = 2<br/>&lt;div&gt;（目标上的处理程序在此运行）"]
+    P2 --> P3["③ 冒泡阶段 eventPhase = 3<br/>body → html → document → window"]
+    P1 -.->|注册时 capture = true| H1["捕获监听器被调用"]
+    P2 -.->|目标元素自身| H2["目标监听器被调用<br/>this = currentTarget = target"]
+    P3 -.->|注册时 capture = false| H3["冒泡监听器被调用"]
+    P3 --> E["事件流结束，event 对象销毁"]
+```
+
+图解说明：
+
+- 三个阶段是**同一次事件传播的三个连续步骤**，不是三个不同的事件。
+- 捕获阶段的监听器只有把 `addEventListener()` 的第三个参数设为 `true` 才会被调用；默认的 `false` 对应冒泡阶段。
+- `eventPhase` 在目标阶段恒为 2，即使处理程序是按冒泡方式注册的，这是最容易误判的一点。
+
 在 DOM 事件流中，实际的目标（`<div>` 元素）在捕获阶段不会接收到事件。这意味着在捕获阶段，事件从 document 到 `<html>` 再到 `<body>` 后就停止了。下一个阶段是“处于目标”阶段，于是事件在 `<div>` 上发生，并在事件处理中被看成冒泡阶段的一部分。然后，冒泡阶段发生，事件又传播回文档。
 
 多数支持 DOM 事件流的浏览器都实现了一种特定的行为；即使“DOM 2 级事件”规范明确要求捕获阶段不会涉及事件目标，但 IE9、Safari、Chrome、Firefox 和 Opera 9.5 及更高版本都会在捕获阶段触发事件对象上的事件。结果，就是有两个机会在目标对象上面操作事件。
@@ -80,6 +138,24 @@ window → document → <html> → <body>   （捕获阶段，eventPhase = 1）
 ## 二、事件处理程序
 
 事件就是用户或浏览器自身执行的某种动作。诸如 click、load 和 mouseover，都是事件的名字。而响应某个事件的函数就叫做事件处理程序（或事件侦听器）。事件处理程序的名字以“on”开头，因此 click 事件的事件处理程序就是 onclick，load 事件的事件处理程序就是 onload。为事件指定处理程序的方式有好几种。
+
+```mermaid
+flowchart TD
+    A["要给元素绑定事件"] --> B{"需要支持 IE8 及更早?"}
+    B -->|是| C{"element.addEventListener 存在?"}
+    C -->|是| D["DOM 2 级：addEventListener(type, fn, false)"]
+    C -->|否| E{"element.attachEvent 存在?"}
+    E -->|是| F["IE：attachEvent('on' + type, fn)<br/>注意 this === window"]
+    E -->|否| G["DOM 0 级：element['on' + type] = fn<br/>同一事件只能有一个处理程序"]
+    B -->|否| D
+    D --> H["现代推荐写法<br/>可注册多个处理程序、可精确移除"]
+```
+
+图解说明：
+
+- 这张图就是本节 `EventUtil` 的能力检测骨架：先问有没有 `addEventListener`，再退到 `attachEvent`，最后退到 DOM 0 级。
+- 三种方式在 `this` 指向、可注册数量、可移除性上都有差别，跨浏览器封装的意义就是把这些差别关进一个函数里。
+- 现代项目基本只会走到 `addEventListener` 这一条分支，但理解退化路径有助于看懂老代码。
 
 ### 2.1 HTML 事件处理程序
 
@@ -452,6 +528,36 @@ btn.addEventListener("click", function (event) {
 | `type` | String | 只读 | 被触发的事件的类型 |
 | `view` | AbstractView | 只读 | 与事件关联的抽象视图。等同于发生事件的 window 对象 |
 
+```text
+事件对象里最常用的四组成员
+
+  ┌─────────────────────────── event ───────────────────────────┐
+  │  身份类： type（事件名）   bubbles（是否冒泡）                │
+  │           cancelable（能否阻止默认行为）  trusted（是否浏览器产生）│
+  │  位置类： target（事件的实际目标，只读，不随传播改变）       │
+  │           currentTarget（当前正在处理事件的元素 == this）    │
+  │           eventPhase（1 捕获 / 2 目标 / 3 冒泡）             │
+  │  控制类： preventDefault()  阻止默认行为（需 cancelable）     │
+  │           stopPropagation() 停止继续传播                    │
+  │           stopImmediatePropagation() 连同节点上后续处理程序一起停 │
+  │  视图类： view（= window）  detail（自定义事件携带的数据）    │
+  └──────────────────────────────────────────────────────────────┘
+
+  target 始终指向「被点中的那个元素」，currentTarget 随事件流动而变化：
+
+     document.body.onclick = fn   （监听器注册在 body 上）
+     用户点击 <button id="btn">
+       target         ──▶ <button id="btn">   （谁被点中）
+       currentTarget  ──▶ <body>              （谁在处理）
+       this           ──▶ <body>              （与 currentTarget 恒等）
+```
+
+图解说明：
+
+- 判断「谁被点了」永远用 `target`，判断「谁在处理」永远用 `currentTarget` / `this`，两者只有在监听器直接注册在目标上时才相等。
+- `preventDefault()` 管的是**浏览器的默认动作**（跳转、提交、滚动），`stopPropagation()` 管的是**事件继续流动**，二者互不影响。
+- `event` 对象只在处理程序执行期间存在，异步回调里必须先把需要的值取出来存进局部变量。
+
 在事件处理程序内部，对象 `this` 始终等于 `currentTarget` 的值，而 `target` 则只包含事件的实际目标。如果直接将事件处理程序指定给了目标元素，则 `this`、`currentTarget` 和 `target` 包含相同的值。来看下面的例子：
 
 ```javascript
@@ -599,6 +705,52 @@ function stopPropagation(event) {
 ## 四、事件类型
 
 “DOM 2 级事件”规范定义了一组标准事件类型，但浏览器还实现了大量规范之外的事件。下面按类别梳理最常用的部分。
+
+```mermaid
+mindmap
+  root((事件类型))
+    UI 事件
+      load / unload
+      resize / scroll 高频
+      error / abort
+    焦点事件
+      focus / blur 不冒泡
+      focusin / focusout 冒泡
+    鼠标事件
+      click / dblclick
+      mousedown / mouseup
+      mousemove 高频
+      mouseover / mouseout
+      mouseenter / mouseleave 不冒泡
+      wheel
+    键盘事件
+      keydown
+      keyup
+      keypress 已废弃
+    HTML5 事件
+      DOMContentLoaded
+      beforeunload
+      hashchange
+      pageshow / pagehide
+      contextmenu
+      readystatechange
+    触摸与指针
+      touchstart / touchmove / touchend
+      pointerdown / pointermove / pointerup
+    设备事件
+      devicemotion
+      deviceorientation
+      orientationchange
+    DOM 变动
+      MutationObserver 替代
+      Mutation Events 已废弃
+```
+
+图解说明：
+
+- 记住一条主线即可：**UI → 焦点 → 鼠标 → 键盘 → HTML5 → 触摸/指针 → 设备 → DOM 变动**，本节正是按这个顺序展开。
+- 标了「高频」「不冒泡」「已废弃」的三类最容易踩坑：高频事件要节流防抖，不冒泡事件不能委托，废弃事件要换新 API。
+- 鼠标、触摸、指针三套模型有重叠，现代开发优先用 Pointer Events 统一处理。
 
 ### 4.1 UI 事件
 
@@ -760,6 +912,29 @@ list.addEventListener("click", function (event) {
 });
 ```
 
+```mermaid
+sequenceDiagram
+    participant U as 用户
+    participant L as ul#list（唯一监听器）
+    participant B as 浏览器
+    Note over L: 只在 ul 上注册一个 click 处理程序
+    U->>B: 单击某个 <li>
+    B->>L: click 事件从 li 冒泡到 ul
+    L->>L: event.target.closest("li") 找到真正的 li
+    alt 命中 li
+        L->>L: 读取 dataset.id 执行业务逻辑
+    else 点在空白处
+        L->>L: return，什么都不做
+    end
+    Note over U,B: 新插入的 <li> 无需重新绑定，天然生效
+```
+
+图解说明：
+
+- 事件委托的本质是**把 N 个监听器换成 1 个**，代价是要在处理程序里多一次 `closest()` 判断。
+- 处理程序里的 `event.target` 是被点中的元素（可能是 `li` 内部的 `span`），必须用 `closest()` 向上归一化，不能假设它就是 `li`。
+- 因为监听器挂在不会被替换的祖先上，所以用 `innerHTML` 重绘子元素也不会产生「遗留监听器」导致的内存泄漏。
+
 事件委托的三大好处：
 
 1. **减少内存占用**：不需要给每个子元素单独注册处理程序。
@@ -826,6 +1001,28 @@ window.addEventListener("resize", debounce(function () {
 }, 200));
 ```
 
+```text
+原始高频触发（resize 每 16ms 一次）
+  ↓  ↓  ↓  ↓  ↓  ↓  ↓  ↓  ↓  ↓  ↓  ↓  ↓  ↓  ↓  ↓   停止
+  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |  |
+
+节流 throttle（wait = 100ms）：固定间隔执行一次
+  ↓                 ↓                 ↓
+  1                 2                 3
+  → 均匀地执行，首尾各丢一次；适合「持续更新」如滚动位置
+
+防抖 debounce（wait = 100ms）：停止后 100ms 才执行一次
+  ↓                                      ↓
+  1（多次触发只算最后一次）
+  → 只在稳定后执行一次；适合「算完再提交」如搜索框联想、resize 重排
+```
+
+图解说明：
+
+- 判据：**「过程重要」用节流，「结果重要」用防抖**。滚动进度条要节流，搜索请求要防抖。
+- 两种写法都必须在 `fn.apply(this, arguments)` 上保持上下文与参数，否则包装后 `this` 与事件对象会丢。
+- 真实项目还要考虑 `leading` / `trailing`（首次是否立即执行、尾部是否补一次），需求不同取舍不同。
+
 ## 六、模拟事件
 
 有时需要在不依赖用户操作的情况下触发事件，例如测试、自动化操作或自定义组件通信。
@@ -858,6 +1055,25 @@ var custom = new CustomEvent("item:selected", {
 });
 document.getElementById("list").dispatchEvent(custom);
 ```
+
+```mermaid
+sequenceDiagram
+    participant P as 发布方（列表组件）
+    participant D as document（事件总线）
+    participant S1 as 订阅方 A（统计）
+    participant S2 as 订阅方 B（埋点）
+    P->>P: new CustomEvent("list:changed", { bubbles: true, detail })
+    P->>D: dispatchEvent(event)
+    D->>S1: 触发监听器，读取 event.detail.count
+    D->>S2: 触发监听器，记录一次变更
+    Note over P,S2: 发布方完全不知道有谁在监听，天然解耦
+```
+
+图解说明：
+
+- 自定义事件是「观察者模型」在 DOM 上的现成实现：发布方只管 `dispatchEvent`，订阅方各自 `addEventListener`。
+- `bubbles: true` 决定了事件能否沿 DOM 树向上传播到 `document`，跨组件通信时几乎总是要打开。
+- 事件名建议带命名空间（如 `list:changed`），避免与浏览器原生事件或第三方库的事件重名。
 
 自定义事件与 `event.detail` 是实现组件间松散通信的重要手段：发布方无需知道谁在监听，订阅方各自处理，天然符合“观察者模型”。
 

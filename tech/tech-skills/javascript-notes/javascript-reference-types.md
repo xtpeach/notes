@@ -7,9 +7,75 @@ source: OneNote 本地全文索引导出
 
 # JavaScript<引用类型>
 
+> **一句话**：引用类型就是「值在堆上、变量存地址」的对象家族（Object / Array / Date / RegExp / Function / 三个基本包装类型），理解它们的内存模型和常用方法，就掌握了 JS 里一切「非原始值」的行为。
+
 JavaScript<引用类型>
 
 引用类型的值（对象）是引用类型的一个实例。在 ECMAScript 中，引用类型是一种数据结构，用于将数据和功能组织在一起。它也常被称为类，但这种称呼并不妥当。尽管 ECMAScript 从计数上讲是一门面向对象的语言，但它不具备传统的面向对象语言所支持的类和接口等基本结构。引用类型有时候也被称为对象定义，因为它们描述的是一类对象所具有的属性和方法。
+
+```text
+基本类型 vs 引用类型 —— 变量里到底存了什么
+
+  基本类型（number / string / boolean / null / undefined / symbol / bigint）
+  ┌──────────┬────────┐
+  │ 变量 a   │  10    │   ← 变量直接持有值，赋值 = 拷贝值
+  └──────────┴────────┘
+  var b = a;   →  b 是另一份 10，改 b 不影响 a
+
+  引用类型（object / array / function / date / regexp）
+  ┌──────────┬──────────┐        堆内存
+  │ 变量 obj ├────────┼───────► ┌───────────────────────┐
+  └──────────┴──────────┘        │ { name: "Nicholas",   │
+       │                          │   age: 29 }           │
+       │ 栈：只存地址（指针）     └───────────────────────┘
+       └─ 赋值 = 拷贝地址，两个变量指向同一个对象
+
+  var o2 = obj;   →  o2 与 obj 指向同一块堆内存，改 o2.name 就是改 obj.name
+  obj === o2      →  true（比较的是地址，不是内容）
+```
+
+图解说明：
+
+- 基本类型的值直接存在变量里，复制变量就是复制值本身；引用类型的变量里只存一个**地址**，复制变量等于复制地址。
+- 因此 `var o2 = obj` 之后改 `o2.name`，`obj.name` 也会变——它们本来就是同一个对象。
+- `===` 比较引用类型时比的是**地址**：两个内容一模一样的对象字面量 `{} === {}` 结果是 `false`。
+- 这也解释了为什么把对象传进函数后，函数内改属性会影响外部，而给形参重新赋值（`obj = {}`）却不会影响外部。
+
+```mermaid
+mindmap
+  root((ECMAScript 引用类型))
+    Object
+      new Object()
+      对象字面量
+      所有类型的基类
+    Array
+      长度可变
+      元素类型任意
+      栈/队列/迭代/归并方法
+    Date
+      毫秒时间戳
+      本地时间 vs UTC
+    RegExp
+      pattern + flags
+      exec / test
+    Function
+      函数即对象
+      函数名是指针
+      arguments / this
+    基本包装类型
+      Boolean
+      Number
+      String
+    单体内置对象
+      Global
+      Math
+```
+
+图解说明：
+
+- 这张脑图就是本篇笔记的目录：先讲 Object（所有引用类型的公共基类），再依次展开 Array、Date、RegExp、Function。
+- 最后两组比较特殊：三个**基本包装类型**让基本值也能调方法；Global 与 Math 是「不需 new 即可使用」的单体内置对象。
+- 记住一条主线：**除了基本类型，其余一切都是对象**，连函数也是 Function 的实例。
 
 *注意
 
@@ -145,6 +211,32 @@ person["first name"] = "Nicholas";
 
 通常，除非必须使用变量来访问属性，否则我们建议使用点表示法。
 
+```text
+浅拷贝 vs 深拷贝 —— 拷到第几层
+
+  原始对象 obj = { name: "Nicholas", friends: ["Greg", "Tom"] }
+
+  浅拷贝（只复制第一层属性）
+  var shallow = { name: obj.name, friends: obj.friends }
+      obj ────► { name:"Nicholas", friends ──┐
+      shallow ► { name:"Nicholas", friends ──┼─► ["Greg","Tom"]  ← 共用同一个数组！
+                                            └───────────────────
+      shallow.friends.push("Bob")  →  obj.friends 也多了 "Bob"
+
+  深拷贝（递归复制所有层级）
+  var deep = { name: obj.name, friends: obj.friends.slice() }
+      obj  ────► { name:"Nicholas", friends ─► ["Greg","Tom"] }
+      deep ────► { name:"Nicholas", friends ─► ["Greg","Tom"] }  ← 两份独立数据
+      deep.friends.push("Bob")     →  obj.friends 不受影响
+```
+
+图解说明：
+
+- **浅拷贝**只复制对象自身的第一层属性；属性值如果是引用类型（对象、数组），拷过去的仍然是**同一个地址**。
+- 所以改 `shallow.friends` 会连带改 `obj.friends`——这正是「赋值只是拷地址」在拷贝场景下的直接后果。
+- **深拷贝**要求递归复制每一层嵌套结构，让两边彻底独立；嵌套里的函数、正则、Date 等特殊对象不能靠 `JSON.parse(JSON.stringify())` 完整还原。
+- 常见坑：`Object.assign()`、`Array.prototype.slice()`、`concat()`、展开运算符 `{...obj}` **都只是浅拷贝**，嵌套层仍共享。
+
 Array 类型
 
 --------------------------------------------------------------------------------
@@ -250,6 +342,40 @@ colors[99] = "black"; //（在位置99）添加一种颜色
 alert(colors.length); // 100
 
 在这个例子中，我们向 colors 数组的位置99插入了一个值，结果数组新长度(length)就是100（99+1）。而位置3到位置98实际上都是不存在的，所以访问它们都将返回 undefined。
+
+```text
+length 的三种「脾气」
+
+  1) length 是可写的 —— 截断
+     colors = ["red","green","blue"];  colors.length = 2;
+     索引:   0      1       2
+           ┌─────┬───────┬───────┐
+     之前  │ red │ green │ blue │   length = 3
+           └─────┴───────┴───────┘
+     之后  │ red │ green │  ✗   │   length = 2，"blue" 直接消失（不可恢复）
+           └─────┴───────┴───────┘
+
+  2) length 调大 —— 用空位（hole）补齐，读出来是 undefined
+     colors.length = 4;   →  colors[3] === undefined（这个位置并不存在）
+
+  3) 越界赋值 —— 自动把 length 拉到「最大索引 + 1」
+     colors = ["red","green","blue"];  colors[99] = "black";
+           ┌─────┬───────┬───────┬─────┬──────────────┬───────┐
+     索引  │  0  │   1   │   2   │ 3~98│     99       │       │
+           │ red │ green │ blue  │ 空位│    black     │       │
+           └─────┴───────┴───────┴─────┴──────────────┴───────┘
+     length = 100   ← 中间 96 个空位不占实际存储，但 length 照算
+
+  追加项的惯用写法：colors[colors.length] = "newItem";
+  （因为最后一项索引恒为 length-1，下一个空位正好是 length）
+```
+
+图解说明：
+
+- `length` **不是只读属性**：改小会真的丢弃尾部元素（数据不可恢复），改大会制造「空位」而不是塞进 `undefined` 值。
+- 空位（hole）和「值就是 undefined」看起来一样（读出来都是 `undefined`），但遍历时行为不同：`forEach`/`map`/`filter` 会跳过空位，`for` 循环和 `join` 不会。
+- 越界赋值不会报错，只会让 `length` 瞬间变大——所以「稀疏数组」是性能陷阱，别拿数组当下标稀疏的哈希表用。
+- 记忆口诀：**length 永远等于「最大已存在索引 + 1」**，手动设置则是直接覆盖这个规则。
 
 *注意
 
@@ -443,6 +569,40 @@ alert(colors.length); // 2
 
 这个例子创建了一个数组并使用 unshift()方法先后推入了3个值。首先是"red"和"green"，然后是"black"，数组中各项的顺序为"black"、"red"、"green"。在调用 pop()方法时，移除并返回的是最后一项，即"green"。
 
+```text
+四个方法 = 两组「进/出」，只是方向不同
+
+                 数组前端 (index 0)              数组末端 (index length-1)
+                        │                                  │
+   shift()  ◄── 出 ─────┤                                  ├───── 进 ──►  push()
+   unshift() ── 进 ────►│                                  │◄──── 出 ────  pop()
+                        ▼                                  ▼
+
+  push/pop      → 栈（LIFO，后进先出）：都只动末端，O(1)
+  push/shift    → 队列（FIFO，先进先出）：一端进、另一端出
+  unshift/pop   → 反向队列：前端进、末端出
+
+  示例 1（栈）：
+      push("red") → push("green") → push("black")
+      ┌─────┬───────┬───────┐
+      │ red │ green │ black │   pop() 取出 "black"（最后进的最先出）
+      └─────┴───────┴───────┘
+
+  示例 2（队列）：
+      push("red") → push("green") → push("black")
+      ┌─────┬───────┬───────┐
+      │ red │ green │ black │   shift() 取出 "red"（最早进的最先出）
+      └─────┴───────┴───────┘
+      注意：shift() 会让后面每一项都向前挪一位，是 O(n) 操作
+```
+
+图解说明：
+
+- 四个方法只有两个动作：**加**和**删**；区别只在动哪一头。
+- `push`/`pop` 只动末端，效率高（O(1)）；`shift`/`unshift` 要搬动其余元素，数组越长越慢（O(n)）。
+- 因此用数组模拟**队列**（`push` + `shift`）在数据量大时并不划算，需要频繁头部操作时应考虑链表或环形缓冲。
+- 返回值也有讲究：`push`/`unshift` 返回**新长度**，`pop`/`shift` 返回**被移除的那一项**。
+
 *注意
 
 --------------------------------------------------------------------------------
@@ -545,6 +705,50 @@ function compare(value1, value2) {
 
 由于比较函数通过返回一个小于零、等于零或大于零的值来影响排序结果，因此减法操作就可以适当处理所有这些情况。
 
+```mermaid
+flowchart TD
+    A["values.sort()"] --> B{传了比较函数?}
+    B -->|没传| C[把每一项 toString 转成字符串]
+    C --> C1[按字符编码逐位比较]
+    C1 --> C2["[0,1,5,10,15] → [0,1,10,15,5]<br/>'10' 排在 '5' 前面"]
+    B -->|传了| D["compare(a, b) 被反复调用"]
+    D --> D1{返回值符号?}
+    D1 -->|负数| E[a 排 b 前面]
+    D1 -->|0| F[a 与 b 相对顺序不变]
+    D1 -->|正数| G[a 排 b 后面]
+    E --> H["升序：(a, b) => a - b"]
+    G --> I["降序：(a, b) => b - a"]
+```
+
+图解说明：
+
+- 不传比较函数时，`sort()` 的比较对象是**字符串**而不是原值，所以数值数组会排出 `0,1,10,15,5` 这种「反直觉」结果。
+- 比较函数是排序算法的「裁判」：它只通过返回值的**符号**（负/零/正）表达「谁在前」，不需要真的算出差值。
+- 对数值直接用 `(a, b) => a - b` 最省事；返回负数即 a 在前，正数即 b 在前，交换减法顺序就得到降序。
+- 排序是**原地**进行的：`sort()`/`reverse()` 返回的就是原数组本身（同一个引用），不是新数组。
+
+```text
+sort 默认行为为什么坑：按字符串比，不是按数值比
+
+  数值大小顺序 :  0 < 1 < 5 < 10 < 15
+  字符串顺序   :  "0" < "1" < "10" < "15" < "5"     ← 逐字符比，"1" < "5"
+                                ↑ "10" 跑到 "5" 前面去了
+
+  正确做法（数值升序）
+      [0, 1, 5, 10, 15].sort((a, b) => a - b)   →  [0, 1, 5, 10, 15]
+
+  常见坑
+      sort() 不传参对「数值数组」排序 —— 结果几乎总是错的
+      比较函数里做字符串拼接再比大小 —— 同样退回字符串比较
+      以为 sort() 返回新数组 —— 其实是原地修改原数组
+```
+
+图解说明：
+
+- 根因是 `sort()` 无参时先 `toString()` 再比，而字符串比较是**逐字符**的，所以十位数会插到个位数前面。
+- 只要数组里混了 `undefined`、对象等非数值项，减法写法就会得到 `NaN`，比较结果不稳定，必须自己写更严谨的比较函数。
+- 稳定的排序语义是 ECMAScript 2019 之后才明确保证的；老引擎上相等元素的相对顺序不保证，别依赖它。
+
 操作方法
 
 --------------------------------------------------------------------------------
@@ -613,6 +817,39 @@ alert(removed); // yellow，返回的数组中只包含一项
 
 上面的例子首先定义了一个包含3项的数组 colors。第一次调用 splice()方法只是删除了这个数组的第一项，之后 colors 还包含"green"和"blue"两项。第二次调用 splice()方法时在位置1插入了两项，结果 colors 中包含"green"、"yellow"、"orange"和"blue"。这一次操作没有删除项，因此返回了一个空数组。最后一次调用 splice()方法删除了位置1处的一项，然后又插入了"red"和"purple"。在完成以上操作之后，数组 colors 中包含的是"green"、"red"、"purple"、"orange"和"blue"。
 
+```text
+concat / slice / splice —— 动原数组吗？返回什么？
+
+  原数组 colors:  [ red | green | blue | yellow | purple ]   索引 0 1 2 3 4
+
+  ① concat()  —— 不动原数组，返回「原项 + 新参数」的新数组
+       colors.concat("white", ["black"])
+       →  新数组 [ red green blue yellow purple | white | black ]
+          colors 本身完全不变
+
+  ② slice(start, end)  —— 不动原数组，返回「左闭右开」的截取副本
+       colors.slice(1, 4)
+       索引:      0     1       2      3       4
+                 red [ green  blue  yellow ] purple
+                        ↑start          ↑end（不含）
+       →  新数组 [ green blue yellow ]，长度 = end - start = 3
+       负数参数：slice(-2, -1) ≡ slice(3, 4)   （长度 + 负数）
+
+  ③ splice(start, deleteCount, ...items)  —— 原地修改！返回「被删掉的项」
+       colors.splice(1, 2, "X", "Y")
+       删除:          [ green  blue ]        ← 2 项，返回值
+       插入:              ↓  X     Y
+       结果:  [ red | X | Y | yellow | purple ]
+       splice(1, 0, "Z")  → 只插入不删除，返回空数组 []
+```
+
+图解说明：
+
+- `concat()` 与 `slice()` 都是**非破坏性**的：返回新数组，原数组一个元素都不会少。
+- `slice` 的区间是**左闭右开**（含 start、不含 end），长度恒等于 `end - start`；负数索引会先加上数组长度。
+- `splice` 是**破坏性**的：它直接改原数组，返回值是「被删除项组成的数组」，没删任何项时返回空数组。
+- 记忆口诀：**slice 切片（安全），splice 手术（会动刀）**；参数上 splice 的第二个参数是「删几项」而不是「到哪结束」。
+
 位置方法
 
 --------------------------------------------------------------------------------
@@ -660,6 +897,55 @@ ECMAScript 5为数组定义了5个迭代方法。每个方法都接收两个参�
 · some()：对数组中的每一项运行给定函数，如果该函数对任一项返回 true，则返回 true。
 
 以上方法都不会修改数组中的包含的值。
+
+```mermaid
+mindmap
+  root((数组迭代方法))
+    条件判断
+      every
+        全部为 true 才 true
+        短路：遇到 false 立刻停
+      some
+        任一为 true 就 true
+        短路：遇到 true 立刻停
+    产出新数组
+      filter
+        挑出返回 true 的项
+        长度可能变短
+      map
+        一一映射成新值
+        长度不变
+    只做副作用
+      forEach
+        无返回值
+        不能 break
+    回调签名
+      value
+      index
+      array
+```
+
+图解说明：
+
+- 五个方法都接收**同一个形状的回调** `(value, index, array)`，区别只在「怎么用回调的返回值」。
+- `every`/`some` 属于**归约成布尔值**（返回 true/false），且都能短路提前结束。
+- `filter`/`map` 属于**产出新数组**：`filter` 可能变短，`map` 长度一定不变。
+- `forEach` 只是循环的语法糖，**没有返回值也不能中途 break**，需要中断时应改用 `for`/`some`/`every`。
+
+| 方法 | 回调返回值的用途 | 返回值 | 原数组是否被改 |
+|---|---|---|---|
+| every | 作为「是否继续且最终为 true」的判据 | boolean | 否 |
+| some | 同上，方向相反 | boolean | 否 |
+| filter | true 的项被保留 | 新数组（可能更短） | 否 |
+| map | 返回值成为新数组的对应项 | 新数组（等长） | 否 |
+| forEach | 被忽略 | undefined | 否（除非回调里自己改） |
+| reduce / reduceRight | 累积成下一个 prev | 单一累积值 | 否 |
+
+图解说明：
+
+- 这张表是五个迭代方法 + 两个归并方法的速查：**全部都不修改原数组**。
+- 只有 `forEach` 的返回值没有意义，其余方法都靠回调返回值驱动结果。
+- 回调里直接改 `array` 参数虽然语法允许，但会让结果难以预测（尤其是 `filter`/`map` 中途改长度），实践中应避免。
 
 在这些方法中，最相似的是 every()和 some()，它们都用于查询数组中的项是否满足某个条件。对 every()来说，传入的函数必须对每一项都返回 true，这个方法才返回 true；否则，它就返回 false。而 some()方法则是只要传入的函数对数组中的某一项返回 true，就会返回 true。请看以下例子。
 
@@ -763,6 +1049,36 @@ alert(sum); // 15
 
 支持这两个归并函数的浏览器有 IE9+、Firefox3+、Safari4+、Opera10.5和 Chrome。
 
+```text
+reduce —— 把数组「折叠」成一个值
+
+  values = [1, 2, 3, 4, 5]      回调签名 (prev, cur, index, array)
+
+  不给初始值：第一次迭代从第 2 项开始，prev = 第 1 项
+      prev=1  cur=2  → 3
+      prev=3  cur=3  → 6
+      prev=6  cur=4  → 10
+      prev=10 cur=5  → 15        最终返回 15
+
+  给了初始值 100：第一次迭代从第 1 项开始，prev = 100
+      prev=100 cur=1 → 101
+      prev=101 cur=2 → 103
+      ...                → 115   最终返回 115
+
+  reduceRight：只是方向反过来，从最后一项往前折
+      [1,2,3,4,5].reduceRight((prev, cur) => prev + cur)  →  同样是 15
+      但对「顺序敏感」的操作（如字符串拼接、扁平化）结果不同
+
+  典型用途：求和、求最大值、数组转对象、数组扁平化、去重
+```
+
+图解说明：
+
+- `reduce` 的核心是「**滚雪球**」：回调的返回值会变成下一次调用的 `prev`，最后吐出唯一的累积值。
+- **不给初始值**时，数组第 1 项直接当初始 `prev`，所以回调只会执行 `length - 1` 次；空数组不传初始值会抛异常。
+- **给了初始值**时，迭代从第 1 项开始、回调执行 `length` 次；空数组则直接返回初始值——这是防崩溃的常用写法。
+- 回调的第 3、4 个参数（`index`、`array`）常被忽略，但在「按索引分组」「判断是否最后一项」时很有用。
+
 Date类型
 
 --------------------------------------------------------------------------------
@@ -794,6 +1110,55 @@ var someDate = new Date(Date.parse("May 25, 2004"));
 var someDate = new Date("May 25, 2004");
 
 这行代码将会得到与前面相同的日期对象。
+
+```mermaid
+flowchart TD
+    A[要造一个 Date 对象] --> B{手里有什么?}
+    B -->|什么都不要| C["new Date()<br/>当前本地时间"]
+    B -->|毫秒数| D["new Date(ms)<br/>按 UTC 1970-01-01 零点起算"]
+    B -->|日期字符串| E["new Date('May 25, 2004')<br/>后台调 Date.parse()"]
+    B -->|年月日时分秒数字| F["new Date(2005, 4, 5, 17, 55, 55)"]
+    B -->|想要 UTC 基准| G["new Date(Date.UTC(2005, 4, 5))"]
+    E --> E1{字符串能解析吗?}
+    E1 -->|不能| E2["得到 Invalid Date<br/>getTime() 返回 NaN"]
+    E1 -->|能| E3[各引擎解析规则不一致<br/>尽量用 ISO 8601]
+    F --> F1[按本地时区解释<br/>月份从 0 开始!]
+    G --> G1[按 GMT/UTC 解释]
+```
+
+图解说明：
+
+- Date 内部只存一个数字：**自 UTC 1970-01-01 00:00:00 起经过的毫秒数**，所以它天然是「时间戳容器」而不是本地日历。
+- `new Date(2005, 4, 5)` 里的 `4` 表示**五月**——月份是 0 基的，这是 Date 最常见的坑之一。
+- 数字参数走**本地时区**，而 `Date.UTC()` 走 **GMT/UTC**；同一个参数组合，两者可能差出若干小时。
+- 日期字符串解析在规范里没有强制统一格式，不同引擎/地区结果可能不同，跨平台代码应优先使用 ISO 8601（`YYYY-MM-DDTHH:mm:ss.sssZ`）。
+
+```text
+Date 的「两套时区」陷阱
+
+  同一个时刻，UTC 与本地时间读数不同：
+
+        UTC (GMT)                本地时间 (如 UTC+8)
+      ┌──────────────┐        ┌──────────────┐
+      │ 2005-05-05   │        │ 2005-05-05   │
+      │ 09:55:55     │        │ 17:55:55     │
+      └──────────────┘        └──────────────┘
+              └───── 差 8 小时 ─────┘
+        但它们的「毫秒时间戳」完全相同
+
+  读的方法分两族：
+      getFullYear / getMonth / getDate / getHours ...   → 按本地时区
+      getUTCFullYear / getUTCMonth / getUTCHours ...    → 按 UTC
+
+  写的方法同理：setHours 与 setUTCHours 改的是不同的「视图」
+```
+
+图解说明：
+
+- Date 存的是**绝对时刻**，显示时才按某个时区「投影」成年月日时分秒——这就是两套 getter 存在的原因。
+- `getMonth()` 返回 0~11、`getDay()` 返回 0~6（0 是周日），这类 0 基返回值是格式化日期时最容易写错的地方。
+- 比较两个日期不要用 `==`（会触发对象转字符串），应统一转成时间戳：`a.getTime() > b.getTime()` 或 `+a > +b`。
+- 解析失败得到的是 `Invalid Date`，它的 `getTime()` 返回 `NaN`，任何数值比较都为 false，错误会静默传播。
 
 *注意
 
@@ -1335,6 +1700,56 @@ alert(pattern2.lastIndex); // 8
 
 这个例子中的第一个模式 pattern1不是全局模式，因此每次调用 exec()返回的都是第一个匹配项（"cat"）。而第二个模式 pattern2是全局模式，因此每次调用 exec()都会返回字符串中的下一个匹配项，直至搜索到字符串末尾为止。此外，还应该注意模式的 lastIndex 属性的变化情况。在全局匹配模式下，lastIndex 的值在每次调用 exec()后都会增加，而在非全局模式下则始终保持不变。
 
+```mermaid
+stateDiagram-v2
+    [*] --> 初始: lastIndex = 0
+    初始 --> 匹配中: exec(text) / test(text)
+    匹配中 --> 找到匹配: 在 lastIndex 之后找到
+    找到匹配 --> 更新游标: 全局模式(g)<br/>lastIndex = 匹配项末尾
+    更新游标 --> 匹配中: 再次调用 exec()
+    匹配中 --> 结束: 找不到
+    结束 --> [*]: 返回 null<br/>lastIndex 重置为 0
+    note right of 初始
+        非全局模式（无 g）
+        lastIndex 恒为 0
+        每次都从头匹配
+        永远返回第一个匹配项
+    end note
+```
+
+图解说明：
+
+- `lastIndex` 就是正则对象的**游标**：全局模式下每次 `exec()` 成功后把它推到匹配项末尾，下次从那里继续找。
+- 没有 `g` 标志时游标不动，所以对同一字符串反复 `exec()` 永远拿到第一个匹配项——这是「为什么我的循环取不到第二个匹配」的根因。
+- 找不到时返回 `null`，同时游标归零；因此 `while ((m = re.exec(s)) !== null)` 是遍历全部匹配的标准写法。
+- `test()` 同样会推进 `lastIndex`（带 `g` 时），所以把同一个带 `g` 的正则反复用于 `test()` 会时真时假——复用一个正则对象做多次 `test` 时应去掉 `g` 或手动重置 `lastIndex`。
+
+```text
+exec() 返回值结构（以 /mom( and dad( and baby)?)?/gi 为例）
+
+  text = "mom and dad and baby"
+
+  matches = pattern.exec(text)
+  ┌───────────────────────────────────────────────────────┐
+  │ matches[0] = "mom and dad and baby"   ← 整个模式匹配 │
+  │ matches[1] = " and dad and baby"      ← 第 1 个捕获组 │
+  │ matches[2] = " and baby"              ← 第 2 个捕获组 │
+  ├───────────────────────────────────────────────────────┤
+  │ matches.index = 0          ← 匹配项在字符串中的起始位置 │
+  │ matches.input = "mom and dad and baby"  ← 原字符串    │
+  └───────────────────────────────────────────────────────┘
+  它是 Array 的实例，但多了 index / input 两个属性
+
+  没匹配到时：exec() 返回 null（不是空数组）
+```
+
+图解说明：
+
+- 返回数组第 0 项是**整个模式**的匹配结果，第 1 项起依次对应模式里**从左到右**的捕获组（按左括号顺序编号）。
+- 没写捕获组时数组只有 1 项；没匹配到时返回 `null`，直接访问 `.index` 会抛 TypeError。
+- `index` 记录匹配起点、`input` 记录被搜索的原文，二者是 exec 相比 `String.match()` 额外给出的信息。
+- 捕获组没参与匹配时（例如可选组 `(...)?` 未命中），对应数组项为 `undefined`。
+
 *注意
 
 --------------------------------------------------------------------------------
@@ -1579,6 +1994,35 @@ alert(anotherSum(10, 10)); // 20
 
 以上代码首先定义了一个名为 sum()的函数，用于求两个值的和。然后，又声明了变量 anotherSum，并将其设置为与 sum 相等（将 sum 的值赋给 anotherSum）。注意，使用不带圆括号的函数名是访问函数指针，而非调用函数。此时，anotherSum 和 sum 就指向了同一个函数，因此 anotherSum()也可以被调用并返回结果。即使将 sum 设置为 null，让它与函数“断绝关系”，但仍然可以正常调用 anotherSum()。
 
+```text
+函数是对象，函数名只是指向它的指针
+
+  堆上的函数对象（只有一份）
+        ┌───────────────────────────────┐
+        │  function(num1, num2){       │
+        │      return num1 + num2;     │
+        │  }                            │
+        └───────────────────────────────┘
+              ▲                ▲
+              │                │
+   变量 sum ──┘                └── 变量 anotherSum
+
+  赋值        var anotherSum = sum;      → 复制指针，不复制函数体
+  置空        sum = null;                → 只是拆掉 sum 这根线
+  调用        anotherSum(10,10)          → 仍然 20（对象还活着）
+
+  推论 1：同一个函数可以有多个名字（多个指针指向同一对象）
+  推论 2：没有函数重载 —— 同名定义只是让指针改指向新对象
+  推论 3：sum !== anotherSum 的比较比的是地址；带括号 sum() 才是调用
+```
+
+图解说明：
+
+- **不带括号**的函数名是「取指针」，**带括号**才是「调用」；`var f = sum` 拷的是指针，`sum()` 才是执行。
+- 因为函数名只是变量，所以重新赋值会「解绑」——这就是 JS 没有传统重载的根本原因。
+- 函数对象在堆上独立存在，只有当**没有任何引用指向它**时才会被垃圾回收；`sum = null` 不会销毁函数，因为 `anotherSum` 还指着它。
+- 由此还能推出：把函数作为参数/返回值传递时，传的也是这个指针，函数因此是「一等公民」。
+
 没有重载（深入理解）
 
 --------------------------------------------------------------------------------
@@ -1644,6 +2088,54 @@ var sum = function(num1, num2){
 以上代码之所以会在运行期间产生错误，原因在于函数位于一个初始化语句中，而不是一个函数声明。换句话说，在执行到函数所在语句之前，变量 sum 中不会保存有对函数的引用；而且，由于第一行代码就会导致“unexpected identifier”（意外标识符）错误，实际上也不会执行到下一行。
 
 除了什么时候可以通过变量访问函数这一点区别之外，函数声明与函数表达式的语法其实是等价的。
+
+```mermaid
+flowchart TD
+    A[引擎进入作用域] --> B[第一步：收集声明<br/>函数声明 + var 变量声明]
+    B --> C[函数声明<br/>连同函数体一起提升<br/>在执行前就可用]
+    B --> D[var 变量声明<br/>只提升「名字」<br/>值是 undefined]
+    C --> E[第二步：逐行执行代码]
+    D --> E
+    E --> F{读到函数表达式赋值?}
+    F -->|是| G[此刻才创建函数对象<br/>并赋给变量]
+    F -->|否| H[继续往下执行]
+    G --> I[此后才能通过变量调用]
+    I --> H
+```
+
+图解说明：
+
+- 提升分两种：**函数声明**整体（含函数体）被提升，执行前就能调用；**var 变量**只提升名字，值仍是 `undefined`。
+- 所以 `alert(sum(10,10))` 放在函数声明**之前**能跑通，换成 `var sum = function(){}` 就会报「sum is not a function」。
+- 这也解释了「先调用后定义」只在**函数声明**上成立；函数表达式必须等执行到那一行才真正赋值。
+- 实践建议：函数统一用声明式（或统一用 `const` + 箭头函数），别在块内混用，否则不同引擎对块级函数声明的处理历史上并不一致。
+
+```text
+提升的两种「时态」对比
+
+  函数声明（整块提升）
+      1  alert(sum(10,10));        ← 执行到这里时 sum 已经是函数
+      2  function sum(a, b){ ... }
+
+      执行顺序实际是：
+          function sum(a,b){...}   ← 先被搬到顶部
+          alert(sum(10,10));       ← 正常输出 20
+
+  函数表达式（只提升 var 名字）
+      1  alert(sum(10,10));        ← 执行到这里时 sum === undefined
+      2  var sum = function(a,b){ ... };
+
+      执行顺序实际是：
+          var sum;                 ← 只提升声明，值为 undefined
+          alert(sum(10,10));       ← TypeError: sum is not a function
+          sum = function(a,b){...};
+```
+
+图解说明：
+
+- 关键区别在于「**提升的是声明还是整个赋值**」：函数声明连体一起搬，函数表达式只搬变量名。
+- 变量提升后值是 `undefined`，调用它得到的是 TypeError 而不是 ReferenceError——这个报错类型能帮你快速判断是不是踩了提升坑。
+- 同理，`var x = 1` 之前访问 `x` 得到 `undefined`；而 `let`/`const` 声明前访问会直接抛错（暂时性死区）。
 
 *注意
 
@@ -2003,6 +2495,56 @@ s1 = null;
 
 经过此番处理，基本的字符串值就变得跟对象一样了。而且，上面这三个步骤也分别适用于 Boolean 和 Number 类型对应的布尔值和数字值。
 
+```mermaid
+sequenceDiagram
+    participant C as 代码
+    participant E as 引擎（后台）
+    participant S as String 包装对象
+    C->>E: var s1 = "some text" （基本值）
+    Note over C,E: 下一行进入「读取模式」
+    C->>E: s1.substring(2)
+    E->>S: ① new String("some text")
+    S-->>E: ② 调用 substring(2) → "me text"
+    E->>S: ③ 销毁这个包装对象
+    E-->>C: 返回 "me text" 赋给 s2
+    Note over E,S: 包装对象只活一行代码的时间<br/>所以给基本值加属性是加不上的
+```
+
+图解说明：
+
+- 所谓「基本类型也有方法」，其实是引擎在**读取模式**下偷偷做了 `new String()` → 调用方法 → 销毁对象三步。
+- 包装对象的生命周期只有**一行代码**：因此 `s1.color = "red"` 挂的属性在下一行就已经随对象一起消失，再读是 `undefined`。
+- 用 `typeof` 能区分二者：基本值是 `"string"`，`new String("x")` 是 `"object"`；`new String("x") === "x"` 也是 `false`。
+- 也正因为包装对象是「真对象」，它在布尔表达式里恒为真——`new Boolean(false) && true` 得到 `true`，这是最经典的坑。
+
+```text
+三步生命周期 · 对照两种写法
+
+  隐式（自动包装，几乎无感）
+      var s1 = "some text";
+      s1.color = "red";       ← ② 在临时对象上挂属性
+      alert(s1.color);        ← ③ 临时对象已销毁，新对象没有 color
+      → undefined
+
+  显式（new 出来，永久存活）
+      var s1 = new String("some text");
+      s1.color = "red";
+      alert(s1.color);        ← 同一个对象还在
+      → "red"
+
+  区分它们的两个探针
+      typeof "abc"            → "string"    （基本类型）
+      typeof new String("abc")→ "object"    （引用类型）
+      "abc" === new String("abc") → false   （类型不同，全等失败）
+```
+
+图解说明：
+
+- 想给字符串挂属性必须显式 `new String()`，但这样得到的就**不再是基本类型**了，比较、拼接、`typeof` 行为全变，通常得不偿失。
+- `new Number(value)`（构造函数）与 `Number(value)`（转型函数）写法只差一个 `new`，结果却一个是对象一个是基本值。
+- 判定「是不是基本类型」永远用 `typeof`，判定「是不是某个类的实例」用 `instanceof`，两者不要混用。
+- 包装类型真正的价值不是「让基本值存属性」，而是提供了 `substring`、`toFixed` 这类操作方法。
+
 引用类型与基本包装类型的主要区别就是对象的生存期。使用 new 操作符创建的引用类型的实例，在执行流离开当前作用域之前都一直保存在内存中。而自动创建的包装类型的对象，则只存在于一行代码的执行瞬间，然后立即被销毁。这意味着我们不能在运行时为基本类型值添加属性和方法。来看下面的例子：
 
 var s1 = "some text";
@@ -2180,6 +2722,59 @@ alert(stringValue.length); // "11"
 这个例子输出了字符串"hello world"中的字符数量，即"11"。应该注意的是，即使字符串中包含双字节字符（不是占一个字节的 ASCII 字符），每个字符串也仍然算一个字符。
 
 String 类型提供了很多方法，用于辅助完成对 ECMAScript 中字符串的解析和操作。
+
+```mermaid
+flowchart LR
+    A[String 方法] --> B[按位置取字符]
+    A --> C[拼接/截取]
+    A --> D[查找]
+    A --> E[大小写/去空白]
+    A --> F[模式匹配]
+    A --> G[编码转换]
+    B --> B1[charAt / charCodeAt / codePointAt]
+    B --> B2["下标访问 s[i]（越界得到 undefined）"]
+    C --> C1[concat]
+    C --> C2["slice / substring / substr"]
+    C --> C3[repeat / padStart / padEnd]
+    D --> D1[indexOf / lastIndexOf]
+    D --> D2[includes / startsWith / endsWith]
+    E --> E1[toUpperCase / toLowerCase]
+    E --> E2[trim / trimStart / trimEnd]
+    F --> F1[match / search]
+    F --> F2[replace / replaceAll]
+    F --> F3[split]
+    G --> G1[fromCharCode / codePointAt]
+    G --> G2[localeCompare]
+```
+
+图解说明：
+
+- 所有字符串方法都返回**新字符串或新值**——字符串是**不可变**的，任何「修改」本质都是重新生成。
+- 截取三兄弟的区别要记牢：`slice` 支持负数、`substring` 会把负数当 0 并自动交换大小顺序、`substr` 的第二个参数是**个数**而不是结束位置。
+- `split` 与数组的 `join` 互为逆操作，是「字符串 ↔ 数组」转换的常用搭档。
+- `replace` 只替换第一个匹配（除非正则带 `g`），要全局替换需用 `replaceAll` 或带 `g` 的正则。
+
+```text
+字符串不可变 —— 所谓「改」都是新建
+
+  var s = "hello";
+  s[0] = "H";          ← 无效，静默失败（非严格模式不报错）
+  s.toUpperCase();     ← 返回新串 "HELLO"，s 本身仍是 "hello"
+
+  ┌───────────┐                      ┌───────────┐
+  │ s: "hello"│  toUpperCase()       │ "HELLO"   │  ← 新对象
+  └───────────┘  ──────────────►     └───────────┘
+        │                                 ▲
+        └──── s 依然指向 "hello"，没有变 ─┘（返回值必须接住才有意义）
+
+  var t = s + " world";   ← 拼接也是新建，不是往原串尾巴上加
+```
+
+图解说明：
+
+- 字符串不可变意味着**没有任何方法能原地修改它**，忘记接收返回值是「改了等于没改」的头号原因。
+- 下标赋值 `s[0] = 'H'` 不会抛错也不会生效，因为字符串不是可写属性集合。
+- 频繁拼接（如循环里 `s += x`）会不断产生中间字符串；现代引擎一般有优化，但大量拼接仍建议用数组 `push` + `join`。
 
 1.字符方法
 
@@ -3076,6 +3671,85 @@ Math.tan(x)
 · 操作基本类型值的语句一经执行完毕，就会立即销毁新创建的包装对象。
 
 在所有代码之前，作用域中就已经存在两个内置对象：Global 和 Math。在大多数 ECMAScript 实现中都不能直接访问 Global 对象；不过，Web 浏览器实现了承担该角色的 window 对象。全局变量和函数都是 Global 对象的属性。Math 对象提供了很多属性和方法，用于辅助完成复杂的数学计算任务。
+
+```mermaid
+classDiagram
+    Object <|-- Array
+    Object <|-- Date
+    Object <|-- RegExp
+    Object <|-- Function
+    Object <|-- Boolean
+    Object <|-- Number
+    Object <|-- String
+    class Object {
+        +toString()
+        +valueOf()
+        +hasOwnProperty()
+    }
+    class Array {
+        +length
+        +push() / pop()
+        +shift() / unshift()
+        +slice() / splice()
+        +map() / filter() / reduce()
+        +indexOf()
+    }
+    class Date {
+        +getTime()
+        +getFullYear() / getMonth()
+        +getUTCFullYear()
+        +toISOString()
+    }
+    class RegExp {
+        +lastIndex
+        +exec()
+        +test()
+    }
+    class Function {
+        +length
+        +prototype
+        +call() / apply() / bind()
+    }
+    class Boolean {
+        +valueOf()
+    }
+    class Number {
+        +toFixed()
+        +toPrecision()
+    }
+    class String {
+        +length
+        +charAt()
+        +substring() / slice()
+        +indexOf()
+        +split()
+        +replace()
+    }
+```
+
+图解说明：
+
+- 这张类图刻画的是「**原型继承链**」上的关系：所有引用类型最终都能追溯到 `Object`，因此都自带 `toString()`、`valueOf()` 等方法。
+- `Array` 的 `length`、`Function` 的 `prototype`、`RegExp` 的 `lastIndex` 都是**实例自身的可写属性**，而不是方法——这一点常被误记。
+- `Boolean`/`Number`/`String` 是三个基本包装类型：既能用 `new` 造对象，也能在读取基本值时被引擎隐式临时创建。
+- 判断某个值属于哪一类：`instanceof` 查原型链、`typeof` 查基本类型、`Object.prototype.toString.call(x)` 最稳妥（能区分数组/日期/正则）。
+
+| 类型 | 本质 | 创建方式 | 最易踩的坑 |
+|---|---|---|---|
+| Object | 万物基类 | `new Object()` / `{}` | 浅拷贝只拷一层；`===` 比的是地址 |
+| Array | 有序列表 | `new Array(n)` / `[]` | `new Array(3)` 是长度不是元素；`sort()` 默认按字符串比 |
+| Date | 时间戳容器 | `new Date()` / `new Date(ms)` / `new Date(y, m, d)` | 月份 0 基；数字参数走本地时区 |
+| RegExp | 模式 + 标志 | `/pattern/flags` / `new RegExp()` | 带 `g` 时 `lastIndex` 会推进，`exec`/`test` 有状态 |
+| Function | 函数对象 | 函数声明 / 函数表达式 / `new Function()` | 只提升声明不提升赋值；`this` 取决于调用方式 |
+| Boolean/Number/String | 基本值的对象包装 | 隐式自动创建 / `new` 显式创建 | 包装对象恒为真值；`typeof` 返回 `"object"` |
+| Global / Math | 单体内置对象 | 无需 `new`，直接使用 | 全局变量即 Global 属性；`eval` 有注入与性能风险 |
+
+图解说明：
+
+- 这张速查表把本篇所有类型压成一行：创建方式 + 一个最典型的坑，复习时只看这一张就够。
+- 共同规律：**除了基本类型，一切皆对象**；对象之间的赋值、比较、传参全部走地址。
+- 「最易踩的坑」那一列基本都源于同一类误解——把「对象」当成了「值」，或者把「隐式包装」当成了「真的变成了对象」。
+- 遇到拿不准的行为，先回到内存模型（变量存地址、对象在堆上）去推一遍，绝大多数问题都能自洽。
 
 ## 相关笔记
 

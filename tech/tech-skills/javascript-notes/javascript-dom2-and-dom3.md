@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # JavaScript<DOM2 和 DOM3>
 
+> **一句话**：DOM1 只解决了「怎么把文档表示成一棵树」，DOM2/DOM3 则是在这棵树上叠加的能力层——命名空间、事件模型、样式读写、几何度量、遍历与范围、序列化；它们不推翻 DOM1，只是叠加。
+
 ## 一、背景：DOM1 之后还缺什么
 
 DOM1 级主要定义的是 HTML 和 XML 文档的底层结构。DOM2 和 DOM3 级则在这个结构的基础上引入了更多的交互能力，也支持了更高级的 XML 特性。为此，DOM2 和 DOM3 级分为许多模块（模块之间具有某种关联），分别描述了 DOM 的某个非常具体的子集。这些模块如下：
@@ -26,6 +28,27 @@ DOM1 级主要定义的是 HTML 和 XML 文档的底层结构。DOM2 和 DOM3 �
 **理解这个分层的关键**：DOM1 解决「怎么表示一棵树」，DOM2/3 解决「怎么更方便地遍历、度量、设置样式、处理事件、序列化这棵树」。它们不是推翻 DOM1，而是叠加。
 
 **版本敏感提示**：DOM2/DOM3 的很多接口（尤其是遍历、范围、XML 命名空间、加载与保存）主要服务于 XML 场景，在 HTML 开发中用得很少；现代开发中更常用的是 `querySelectorAll()`、`getComputedStyle()`、`getBoundingClientRect()`、`classList` 等已被 HTML 规范吸收的能力。各浏览器对上述模块的支持程度差异较大，使用前应以目标浏览器当前版本的文档与实测为准。
+
+```mermaid
+flowchart TD
+    D1[DOM1 核心与 HTML<br/>把文档表示成节点树] --> D2[DOM2 叠加的能力层]
+    D2 --> M1[Core 命名空间与 importNode]
+    D2 --> M2[Views defaultView]
+    D2 --> M3[Events 捕获 目标 冒泡]
+    D2 --> M4[Style 内联 计算样式 CSSOM]
+    D2 --> M5[Traversal and Range]
+    D2 --> M6[HTML 几何属性 offset client scroll]
+    D1 --> D3[DOM3 再叠加]
+    D3 --> N1[Core isEqualNode textContent adoptNode]
+    D3 --> N2[Load and Save XMLSerializer DOMParser]
+    D3 --> N3[Validation]
+```
+
+图解说明：
+
+- 整张图是「叠加」关系：DOM2/DOM3 的每个模块都建立在 DOM1 的节点树之上，没有哪一块是替换或重写。
+- 日常使用率最高的是 **Style** 与 **HTML 几何** 两支（样式读写、计算样式、offset/client/scroll），事件模块则是事件委托的基础。
+- Traversal/Range、命名空间、加载与保存主要服务 XML 场景，HTML 开发里用得少，现代项目多数时候可以直接跳过。
 
 ## 二、DOM2 级核心：命名空间与节点操作
 
@@ -127,6 +150,29 @@ btn.removeEventListener("click", handler, false);
 - 事件委托（把处理程序绑在父元素上，通过 `event.target` 判断来源）正是建立在冒泡机制之上，它能显著减少处理程序数量并自动覆盖动态新增的元素。
 - IE8 及更早版本不支持 `addEventListener`，需使用 `attachEvent` / `detachEvent`（事件类型带 `on` 前缀、事件对象挂在 `window.event` 上），跨浏览器代码要写兼容分支；现代项目基本无需考虑。
 
+```mermaid
+sequenceDiagram
+    participant W as window
+    participant D as document
+    participant P as 父元素
+    participant T as 目标元素
+    Note over W,T: 捕获阶段 eventPhase 1 自上而下
+    W->>D: 捕获处理程序 第三个参数 true
+    D->>P: 捕获处理程序
+    Note over P,T: 目标阶段 eventPhase 2
+    P->>T: 目标上的处理程序
+    Note over T,W: 冒泡阶段 eventPhase 3 自下而上
+    T->>P: 冒泡处理程序 可在此做事件委托
+    P->>D: 冒泡处理程序
+    D->>W: 冒泡处理程序
+```
+
+图解说明：
+
+- 传播方向是「先自上而下捕获、再在目标触发、最后自下而上冒泡」，`eventPhase` 的 1/2/3 正好对应这三段。
+- 事件委托建立在冒泡之上：把处理程序绑在父元素，用 `event.target` 判断来源，动态新增的子元素天然被覆盖。
+- `preventDefault()` 与 `stopPropagation()` 职责分离：前者只阻止默认行为（提交、跳转），后者才阻断传播；`stopImmediatePropagation()` 还会拦下同一元素上剩余的处理程序。
+
 ## 五、DOM2 级样式
 
 这是 DOM2/DOM3 中**日常开发使用率最高**的部分：如何用代码读写样式、读取计算后的样式、以及操作样式表。
@@ -199,6 +245,28 @@ function getComputedStyleCompat(element) {
 ```
 
 **注意**：`getComputedStyle()` 返回的是**计算值**而非内联值，且不同浏览器对某些属性（百分比宽度、`auto`、颜色格式、带单位与否）的返回形式存在差异；读取到的值可能随布局变化而变化（如 `width` 会是像素值）。因此不要假设返回字符串的精确格式，必要时做解析。
+
+```text
+样式从哪里来（三条读写通道，读取范围完全不同）
+
+  ① 样式表规则 CSSOM          document.styleSheets
+     <style> / 外链 CSS  ──►  sheet.cssRules  ──► rule.style
+     可 insertRule / deleteRule，但跨域样式表读 cssRules 会抛 SecurityError
+
+  ② 内联样式                  element.style
+     <div style="...">  ──►  CSSStyleDeclaration（只含写在内联里的属性）
+     没写内联宽度时：element.style.width === ""   ← 注意是空字符串
+
+  ③ 计算样式                  getComputedStyle(element, null)
+     样式表 + 继承 + 浏览器默认值  ──►  只读，计算后的最终结果
+     width 可能是 "100px"、颜色是 "rgb(0, 0, 255)"  ← 格式不要硬编码假设
+```
+
+图解说明：
+
+- 三条通道读的是**三种不同的东西**：规则原文、内联声明、最终呈现值，混用会得到「为什么读出来是空」这类困惑。
+- 想知道「页面现在看起来是什么」必须用计算样式；想「改一改」则通常改内联或改 CSSOM 规则。
+- 计算样式是只读的，且返回格式不统一（`auto`、百分比、颜色写法因浏览器而异），解析时不要假设固定格式。
 
 ### 5.3 操作样式表
 
@@ -275,6 +343,33 @@ div.scrollTop = 100;
 
 **注意**：这些属性会**强制浏览器同步布局（reflow）**，在循环中频繁读取会造成明显的性能问题。应尽量把读取集中起来（先读后写），避免「读—写—读—写」交替。
 
+```text
+盒模型上的四组度量（以外框向内看）
+
+  ┌──────────── offsetWidth / offsetHeight ────────────┐
+  │  ┌───────── clientWidth / clientHeight ─────────┐  │
+  │  │  ┌───── scrollWidth / scrollHeight ─────┐   │  │
+  │  │  │                                       │   │  │
+  │  │  │   内容（可超出可视区，上下滚动）      │   │  │
+  │  │  │                                       │   │  │
+  │  │  └───────────────────────────────────────┘   │  │
+  │  │   内边距 padding                             │  │
+  │  └───────────────────────────────────────────────┘  │
+  │   边框 border + 滚动条   clientLeft/Top = 边框宽度   │
+  └─────────────────────────────────────────────────────┘
+   外边距 margin 不计入任何一组
+
+  offsetLeft / offsetTop  → 相对 offsetParent（最近的有定位祖先）
+  getBoundingClientRect() → 相对视口，换算页面坐标更方便
+  scrollTop / scrollLeft  → 唯一可写的一组，赋值即滚动
+```
+
+图解说明：
+
+- 四组数字是**嵌套关系**：offset ⊇ client ⊇ scroll，越往里越接近「内容本身」。
+- 排查「为什么读到的宽度比预期大」，先分清要的是含边框的 `offsetWidth` 还是不含边框的 `clientWidth`。
+- 位置类属性有两套坐标系：`offsetLeft/Top` 相对 `offsetParent`（需逐层累加），`getBoundingClientRect()` 直接给视口坐标——实际开发优先用后者。
+
 ### 5.5 遍历：NodeIterator 与 TreeWalker
 
 当需要「按文档顺序」遍历一棵树时，DOM2 级遍历模块提供了两个迭代器。它们比手写 `childNodes` 循环更强大：可以**过滤**节点类型、**跳过**子树。
@@ -345,6 +440,26 @@ console.log(walker.currentNode.tagName);    // 当前所在节点
 ```
 
 **注意**：`NodeIterator` 与 `TreeWalker` 是**有状态**的（内部维护当前位置），多线程/重入场景下状态会乱；并且它们在现代开发中基本被 `querySelectorAll()` + 静态集合取代，仅在需要「遍历过程中动态跟随 DOM 变化」或「按条件剪枝」时才显现优势。
+
+```mermaid
+flowchart TD
+    A[迭代器遇到一个节点] --> B[whatToShow 位掩码<br/>是否属于要显示的类型?]
+    B -->|不属于| C[直接跳过 不进过滤器]
+    B -->|属于| D[调用过滤器 acceptNode]
+    D --> E{返回值}
+    E -->|FILTER_ACCEPT| F[迭代器返回该节点<br/>遍历继续深入其子树]
+    E -->|FILTER_SKIP| G[不返回该节点<br/>但继续遍历其子树]
+    E -->|FILTER_REJECT| H[不返回该节点<br/>且整棵子树被剪掉]
+    F --> I[nextNode 移到下一个]
+    G --> I
+    H --> I
+```
+
+图解说明：
+
+- 遍历是「先按类型筛、再让过滤器裁决」两步，`whatToShow` 负责粗筛、过滤器负责精筛。
+- `FILTER_SKIP` 与 `FILTER_REJECT` 的唯一区别是**是否跳过子树**：前者继续深入，后者整棵剪掉。
+- 两个迭代器都是有状态的（内部维护当前位置），同一实例被多处共用会互相干扰；因此现代代码多数直接用 `querySelectorAll()` 的静态集合。
 
 ### 5.6 范围（Range）
 
@@ -417,6 +532,36 @@ selection.addRange(range);                  // 把范围加入选区
 ```
 
 **注意**：范围操作直接改动文档树，属于「重」的 API；做富文本编辑器时才需要深入使用，日常交互应优先考虑 DOM 节点操作。跨浏览器（尤其旧 IE）对 Range 与 Selection 的支持差异较大，需按目标环境实测。
+
+```text
+Range 不是节点，而是「起止点」构成的区间
+
+  <p id="content">Hello world!</p>
+             └─ 文本节点
+   索引:      0 1 2 3 4 5 6 7 8 9 10 11
+
+  setStart(textNode, 0)  → 起点落在 "H" 之前
+  setEnd  (textNode, 5)  → 终点落在第 5 个字符之后
+  覆盖范围 = "Hello"   （终点偏移按字符计，不是按字节）
+
+  常用动作
+    toString()          取出覆盖文本
+    deleteContents()    删除范围内容
+    extractContents()   取出并从文档移除 → DocumentFragment
+    cloneContents()     复制一份，不动原文档
+    surroundContents(n) 用节点包裹（范围跨元素边界时会抛错）
+
+  Selection 与 Range 的关系
+    window.getSelection()  →  用户当前的选区
+    selection.addRange(r)  →  把某个 Range 显示成选中态
+    selection.removeAllRanges() → 清空选区
+```
+
+图解说明：
+
+- Range 描述的是「从哪个节点的第几个偏移，到哪个节点的第几个偏移」，所以它可以跨越多个元素。
+- `surroundContents()` 要求范围不跨元素边界，跨了就抛异常——此时应改用 `extractContents()` 取出再插入。
+- `Selection` 是「用户看到的高亮」，`Range` 是「一段逻辑区间」；把 Range 加进 Selection 才能让用户看见。
 
 ## 六、DOM3 级：其他补充
 

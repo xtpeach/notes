@@ -7,6 +7,31 @@ source: OneNote 本地全文索引导出
 
 # Linux<固定ip地址>
 
+> **一句话**：固定 IP 的本质是把 `BOOTPROTO` 从 `dhcp` 改成 `static` 并补齐 IPADDR/NETMASK/GATEWAY/DNS1；难点不在改文件，而在改之前备份、改之后按「网关 → 外网 → 域名」三层验证。
+
+## DHCP 与静态 IP 的差别
+
+```mermaid
+flowchart LR
+    subgraph DHCP 模式
+      A1[开机] --> A2[网卡广播 DHCP Discover]
+      A2 --> A3[DHCP 服务器/虚拟 NAT<br/>分配 IP 网关 DNS]
+      A3 --> A4[租约到期需续租<br/>IP 可能变化]
+      A4 --> A1
+    end
+    subgraph 静态模式
+      B1[开机] --> B2[读取 ifcfg-ens33]
+      B2 --> B3[直接用 IPADDR / NETMASK<br/>GATEWAY / DNS1]
+      B3 --> B4[地址永不变化<br/>客户端/集群配置稳定]
+    end
+```
+
+图解说明：
+
+- DHCP 的地址来自服务器，租约到期或重启后可能换成别的值，所以「客户端保存的 IP」「hosts 文件」「防火墙白名单」都会跟着失效。
+- 静态模式下地址写在本地配置文件里，不依赖任何服务器；但要自己保证**不与 DHCP 池冲突**、网关与掩码填写正确。
+- 还有第三种方式：在 DHCP 服务器上做 MAC↔IP 绑定，效果同样稳定，但控制权在服务器侧，本笔记讲的是本机自指定。
+
 ## 一、背景与适用场景
 
 Linux 服务器在局域网或虚拟机环境里默认通常使用 DHCP（Dynamic Host Configuration Protocol，动态主机配置协议）获取 IP。DHCP 的问题是地址可能变化：虚拟机重启、网络服务重启、DHCP 租约到期重新分配后，IP 就变了。这会带来一连串麻烦：
@@ -78,6 +103,47 @@ DNS1=8.8.8.8
 - `IPV4_DNS_PRIORITY`、多地址时的 `IPADDR0`/`PREFIX0`（NetworkManager 写法），不同版本支持程度不同，以具体版本为准。
 - `HWADDR=xx:xx:xx:xx:xx:xx`：绑定 MAC，防止配置文件被套用到别的网卡。
 
+### 配置文件字段分组图
+
+```text
+ifcfg-ens33  ← 文件名必须与 DEVICE 对应
+│
+├── 【身份标识】 决定「这块网卡是谁」
+│     TYPE=Ethernet            网络类型
+│     NAME=ens33               NetworkManager 连接名
+│     DEVICE=ens33             物理/虚拟设备名（与 ip addr 一致）
+│     UUID=4b630cbf-...        连接唯一 ID（克隆机器时要改）
+│     HWADDR=xx:xx:...         （可选）绑定 MAC
+│
+├── 【启动行为】 决定「开机是否生效」
+│     BOOTPROTO=static         ★ dhcp / static / none
+│     ONBOOT=yes               ★ no 则重启后没网
+│     DEFROUTE=yes             是否作为默认路由出口
+│     IPV4_FAILURE_FATAL=no    IPv4 失败是否致命
+│     PROXY_METHOD=none
+│     BROWSER_ONLY=no
+│
+├── 【IPv4 地址】 静态模式下必填
+│     IPADDR=192.168.145.160   ★
+│     NETMASK=255.255.255.0    ★ 或写 PREFIX=24（二选一）
+│     GATEWAY=192.168.145.2    ★ 下一跳
+│     DNS1=8.8.8.8             首选 DNS
+│     DNS2=114.114.114.114     备用 DNS
+│
+└── 【IPv6】 不需要可直接 IPV6INIT=no
+      IPV6INIT=yes
+      IPV6_AUTOCONF=yes
+      IPV6_DEFROUTE=yes
+      IPV6_FAILURE_FATAL=no
+      IPV6_ADDR_GEN_MODE=stable-privacy
+```
+
+图解说明：
+
+- 十几个配置项按职责只分四组：**身份**（这块网卡是谁）、**启动行为**（开机生效吗）、**IPv4 地址**（地址本身）、**IPv6**（可整体关掉）。
+- 带 ★ 的五项是静态 IP 的最小充分集：`BOOTPROTO=static` + `ONBOOT=yes` + IPADDR/NETMASK/GATEWAY，缺任何一项都会表现为「没生效」或「重启后没网」。
+- `NETMASK` 与 `PREFIX` 等价但不要同时写；`UUID`/`HWADDR` 在克隆虚拟机场景下是网卡起不来的头号元凶。
+
 ### 网卡命名规则小科普
 
 现代 Linux 用「可预测网络接口名（Predictable Network Interface Names）」：名称由固件/拓扑/位置信息推导。常见前缀：
@@ -87,6 +153,39 @@ DNS1=8.8.8.8
 - `eth0`：传统命名，CentOS 6 及更早，或通过内核参数 `net.ifnames=0` 退回
 
 因此不同机器的 `DEVICE` 值不同，**不要照抄 `ens33`**，要以本机 `ip addr` 的输出为准。
+
+### 2.4 网卡、路由与 DNS 的关系
+
+```mermaid
+flowchart TD
+    P[进程访问 www.baidu.com] --> R1[/etc/resolv.conf<br/>或 DNS1 指定的服务器/]
+    R1 -->|域名解析| IP[拿到目标 IP]
+    IP --> R2{目标是否在本网段?<br/>192.168.145.0/24}
+    R2 -->|是 同网段| L[直接二层 ARP 找目标主机<br/>不经过网关]
+    R2 -->|否 跨网段| G[走默认路由<br/>default via 192.168.145.2]
+    G --> N[网关 192.168.145.2<br/>VMware NAT / 路由器]
+    N --> W[外网]
+    subgraph 本机 ens33
+      R2
+      L
+    end
+    subgraph ifcfg-ens33 提供
+      A1[IPADDR 决定本机地址]
+      A2[NETMASK 决定网段范围]
+      A3[GATEWAY 决定跨网段下一跳]
+      A4[DNS1 决定域名解析]
+    end
+    A1 --> R2
+    A2 --> R2
+    A3 --> G
+    A4 --> R1
+```
+
+图解说明：
+
+- `NETMASK` 决定「哪些目标算同网段」，判断错了会把本该直连的流量丢给网关（或反过来），表现为「能 ping 网关但跨网段不通」。
+- `GATEWAY` 只在**跨网段**时起作用；同网段内两台机器互访不需要网关，所以「同网段能通、外网不通」几乎就是网关写错。
+- `DNS1` 与前两者完全独立：即使 IP、网关都正确，DNS 配错也只会表现为「能 ping 通 8.8.8.8 但打不开域名」。
 
 ## 三、详细操作步骤
 
@@ -191,6 +290,53 @@ cat /etc/resolv.conf
 ```
 
 三类 ping 分别验证三层：**网关可达（链路层/网段正确）→ 外网 IP 可达（路由与 NAT 正常）→ 域名可解析（DNS 配置正确）**。哪一层断掉就对应哪一层配置有问题。
+
+```mermaid
+flowchart TD
+    A[改完网卡并重启] --> B[ip addr show ens33<br/>确认是静态地址且无 dynamic]
+    B --> C{地址对吗?}
+    C -->|不对| C1[BOOTPROTO 仍是 dhcp<br/>或配置未 reload]
+    C -->|对| D[ping -c 3 192.168.145.2 网关]
+    D --> E{通?}
+    E -->|不通| E1[网段/掩码/网卡名错<br/>或 VMware 虚拟网络设置不对]
+    E -->|通| F[ping -c 3 8.8.8.8 外网 IP]
+    F --> G{通?}
+    G -->|不通| G1[GATEWAY 写错<br/>或宿主机 NAT 异常/宿主机断网]
+    G -->|通| H[ping -c 3 www.baidu.com 域名]
+    H --> I{通?}
+    I -->|不通| I1[DNS1 未配或被 NetworkManager 覆盖<br/>看 resolv.conf]
+    I -->|通| J[再用 SSH / Navicat 实连一次<br/>确认客户端侧可用]
+```
+
+图解说明：
+
+- 验证必须**逐层推进**，跳层验证会掩盖问题：先确认地址本身，再确认链路，再确认路由，最后确认 DNS。
+- 每一层不通都对应唯一的一类配置错误，这正是「三层 ping」能快速定位的原因。
+- 最后一步的客户端实连不能省：本机 ping 通不代表 SSH/数据库端口可达（防火墙、监听地址还可能拦着）。
+
+### 3.6 改配置的风险控制与回滚
+
+```mermaid
+stateDiagram-v2
+    [*] --> 现状记录: ip addr / ip route / resolv.conf
+    现状记录 --> 备份: cp ifcfg-ens33 ifcfg-ens33.bak
+    备份 --> 编辑中: vi 改 BOOTPROTO 与四个静态项
+    编辑中 --> 生效中: ifdown ens33 && ifup ens33<br/>或 nmcli con up ens33
+    生效中 --> 验证: 三层 ping + 客户端实连
+    验证 --> [*]: 成功
+    生效中 --> 断连: 远程 SSH 会话中断
+    断连 --> 本地控制台: 用 VMware 控制台 / VNC 登录
+    本地控制台 --> 还原: cp ifcfg-ens33.bak ifcfg-ens33
+    还原 --> 生效中
+    验证 --> 回滚: 现象异常
+    回滚 --> 还原
+```
+
+图解说明：
+
+- 状态图里唯一「不可逆」的风险点是**远程会话断连**，所以操作前要么走本地控制台，要么用延时重启给自己留窗口。
+- 备份文件 `ifcfg-ens33.bak` 是回滚的唯一依据，没有它就只能凭记忆重写整份配置。
+- 云服务器要特别注意：私有 IP 由平台管控，自行修改可能连元数据服务都受影响，应优先在控制台改。
 
 ## 四、典型示例：VMware NAT 模式下固定 IP
 
@@ -354,6 +500,30 @@ sysctl --system
 | 改完配置不生效 | NetworkManager 未 reload | `nmcli con reload && nmcli con up ens33` |
 | SSH 直接断开 | 远程改 IP 导致会话中断 | 用本地控制台；或延时重启网卡 |
 | 云服务器网络异常 | 自改私有 IP 与平台冲突 | 回到平台控制台修改 |
+
+## 七、排查决策树（配合同上一节的矩阵表）
+
+```mermaid
+flowchart TD
+    A[网络异常] --> B{ip addr 有地址吗?}
+    B -->|没有| B1[ONBOOT=no 或网卡 down<br/>ip link 看状态]
+    B -->|有但是 DHCP 的| B2[BOOTPROTO 仍为 dhcp<br/>或 nmcli 未 reload]
+    B -->|有且是静态| C{ping 网关通吗?}
+    C -->|不通| C1[掩码/网段错、网关地址错<br/>或虚拟网络编辑器 NAT 子网不一致]
+    C -->|通| D{ping 8.8.8.8 通吗?}
+    D -->|不通| D1[默认路由缺失或写错<br/>ip route 确认 default via]
+    D -->|通| E{能解析域名吗?}
+    E -->|不能| E1[DNS1 未配 / resolv.conf 被覆盖<br/>PEERDNS=no 可禁止改写]
+    E -->|能| F{时通时断?}
+    F -->|是| F1[IP 地址冲突<br/>arping -D 检测]
+    F -->|否| G[网络配置正常<br/>问题在服务监听或防火墙]
+```
+
+图解说明：
+
+- 决策树与「三层 ping」是同一套逻辑的两种表达：矩阵表查现象，决策树按顺序逐层排除。
+- 「有地址但仍是 DHCP」和「重启后没网」是最常见的两类，分别对应 `BOOTPROTO` 与 `ONBOOT`。
+- 如果前三层都通过还连不上，说明网络配置已经没问题，应转去查服务监听地址（`ss -lntp`）与主机防火墙。
 
 ## 八、操作检查清单
 

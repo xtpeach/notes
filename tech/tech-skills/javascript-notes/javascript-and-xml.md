@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # JavaScript<JavaScript 与 XML>
 
+> **一句话**：浏览器端的 XML 处理只有三件事——`DOMParser` 把字符串变文档、`XMLSerializer` 把文档变回字符串、`document.evaluate()` 用 XPath 查节点；传输层早已让位给 JSON，但读老系统、解析 RSS/Office 文档仍然离不开它。
+
 曾几何时，XML 一度称为存储和通过因特网传输结构化数据的标准。透过 XML 的发展，能够清晰地看到 Web 技术发展的轨迹。DOM 规范的制定，不仅是为了方便在 Web 浏览器中使用 XML，也是为了在桌面及服务器应用程序中处理 XML 数据。此前，由于浏览器无法解析 XML 数据，很多开发人员都要动手编写自己的 XML 解析器。而自从 DOM 出现后，所有浏览器都内置了对 XML 的原生支持（XML DOM），同时也提供了一系列相关的技术支持。
 
 ## 一、背景：为什么浏览器要懂 XML
@@ -47,6 +49,31 @@ root.appendChild(child);
 console.log(root.tagName);               // "root"
 console.log(root.firstChild.nodeValue);  // "第一条"
 ```
+
+```text
+一份 XML 文档对应的 DOM 树（含容易忽略的空白文本节点）
+
+document (nodeType = 9)
+└─ documentElement: <root> (nodeType = 1)
+     ├─ #text  "\n  "                (nodeType = 3, 缩进产生的空白)
+     ├─ <item id="1"> (nodeType = 1)
+     │    ├─ @id = "1"                (特性节点, 通过 getAttribute 读)
+     │    └─ #text "苹果"             (nodeType = 3)
+     ├─ #text  "\n  "                (nodeType = 3)
+     └─ <item id="2"> (nodeType = 1)
+          ├─ @id = "2"
+          └─ #text "香蕉"
+
+childNodes  → 上面所有节点（含 #text 空白）
+children    → 只有 <item> 两个元素（XML 文档支持情况以具体版本为准）
+XPath //item → 只有 <item> 两个元素，天然跳过空白
+```
+
+图解说明：
+
+- XML 文档与 HTML 文档共用同一套 DOM 接口，差别在于 XML 保留了换行缩进产生的空白文本节点，遍历时必须自己过滤。
+- 特性（`@id`）不是元素的子节点，它挂在元素的属性集合上，所以 `childNodes` 里看不到它。
+- 这张树也解释了为什么 XPath 比 `getElementsByTagName()` 好用：路径表达式天然只匹配元素，不会被空白节点干扰。
 
 ### 2.2 解析字符串：DOMParser
 
@@ -97,6 +124,51 @@ function parseXMLInOldIE(xml) {
 ```
 
 `loadXML()` 是 IE 专有的同步加载方法，标准浏览器中不存在，写跨浏览器代码时用能力检测区分即可。
+
+```mermaid
+flowchart TD
+    A[拿到 XML 字符串] --> B{来源可靠吗?}
+    B -->|网络/用户输入| C[先看 Content-Type 与前若干字符]
+    B -->|本地可信| D[new DOMParser]
+    C --> D
+    D --> E[parseFromString str, 'text/xml']
+    E --> F{抛异常了吗?}
+    F -->|抛了| G[按异常处理]
+    F -->|没抛| H{文档里有 parsererror 元素吗?}
+    H -->|有| I[解析失败: 读 parsererror 文本]
+    H -->|没有| J[解析成功: 拿 documentElement]
+    J --> K[用 getElementsByTagName 或 XPath 查询]
+    K --> L[遍历并渲染, 输出用 textContent]
+```
+
+图解说明：
+
+- `parseFromString()` **不抛异常**是最大的坑：失败时返回的仍是一个合法文档，只是里面塞了个 `<parsererror>`，不检查就会拿到「看起来正常、实际没数据」的文档。
+- 所以判断解析成败的唯一可靠手段是查 `getElementsByTagName("parsererror")`（不同浏览器该元素的命名空间可能不同）。
+- 流程末端的 `textContent` 是安全底线：XML 来自外部时，把内容当 HTML 插入等于开了一个注入入口。
+
+```text
+XML 处理的完整往返
+
+   字符串                                  文档对象
+'<root>...</root>'  ──DOMParser──>   document
+                     parseFromString      │
+                                          │ getElementsByTagName
+                                          │ document.evaluate (XPath)
+                                          │ createElement / appendChild
+                                          ▼
+'<root>...</root>'  <──XMLSerializer──  修改后的 document
+                     serializeToString
+       │
+       └── 注意: 序列化只忠实还原节点树, 不做缩进美化,
+           也不保证属性顺序与原文一致
+```
+
+图解说明：
+
+- 浏览器端 XML 处理就是一个「字符串 ⇄ 文档树」的往返，`DOMParser` 与 `XMLSerializer` 是两个方向上的唯一标准入口。
+- 文档树上的所有操作（查询、增删改）都发生在中间那段，序列化只是把结果写回字符串。
+- 序列化不会美化输出，也不会保留原文的书写风格，需要美观输出时应交给专门的格式化工具。
 
 ### 2.3 序列化：XMLSerializer
 
@@ -203,6 +275,53 @@ XPath（XML Path Language）是一种在 XML 文档中定位节点的查询语�
 
 其中 `sum()` 与 `contains()` 在实际报表类需求中非常实用，例如 `//item[contains(name, "果")]` 可以做模糊匹配，`sum(//price)` 可以直接求总价。注意这些函数都属于 XPath 1.0，浏览器实现也是 1.0，**不支持 XPath 2.0 的序列、循环等高级特性**。
 
+```text
+用同一份文档看 XPath 路径「匹配到谁」
+
+<root>                          ← /  (文档根)
+  <item id="1">苹果</item>       ← /root/item[1]
+  <item id="2">香蕉</item>       ← /root/item[2]
+  <order>
+    <item id="3">榴莲</item>     ← //item 也能匹配到（后代）
+  </order>
+</root>
+
+/root/item        只匹配前两个（直接子元素）        → 2 个
+//item            匹配全部三个（任意深度）          → 3 个
+//item[@id="2"]   带谓词过滤                        → 1 个
+//item[1]         注意: 谓词位置 = 该父节点下的第 1 个
+                  /root/item[1] → 苹果
+                  //item[1]     → 每层各自取第 1 个，可能返回多个！
+//item/text()     取文本节点而不是元素
+count(//item)     返回数字 3
+```
+
+图解说明：
+
+- `/` 是绝对路径（从文档根出发），`//` 是后代搜索（任意深度），这是两者最容易被混淆的差别。
+- `[1]` 这类位置谓词的作用域是「当前父节点下」，所以 `//item[1]` 往往返回不止一个节点，与「全局第一个」直觉相反。
+- 索引从 1 开始是 XPath 的约定，`//item[0]` 匹配不到任何东西——这是从 JavaScript 数组转过来最常见的错误。
+
+```mermaid
+flowchart LR
+    A[XPath 表达式] --> B{想拿到什么?}
+    B -->|一个节点| C[FIRST_ORDERED_NODE_TYPE<br/>读 singleNodeValue]
+    B -->|一组节点, 要边遍历边改文档| D[ORDERED_NODE_SNAPSHOT_TYPE<br/>snapshotLength + snapshotItem]
+    B -->|一组节点, 只读遍历| E[ORDERED_NODE_ITERATOR_TYPE<br/>iterateNext]
+    B -->|数量| F[NUMBER_TYPE<br/>读 numberValue]
+    B -->|文本| G[STRING_TYPE<br/>读 stringValue]
+    B -->|真/假| H[BOOLEAN_TYPE<br/>读 booleanValue]
+    C --> I[命名空间? 第三个参数传 nsResolver]
+    D --> I
+    E --> I
+```
+
+图解说明：
+
+- 结果类型选错会直接读不到值：例如用快照类型去读 `singleNodeValue` 得到的是 `undefined`。
+- 只要需要修改文档就必须用快照类型，迭代器在遍历过程中被修改会抛异常。
+- 命名空间解析器是第三个参数，文档带默认 `xmlns` 时不传就什么都匹配不到——这是 XPath 头号坑。
+
 ### 3.2 document.evaluate()
 
 DOM Level 3 XPath 定义了 `document.evaluate()`，它是现代浏览器中的标准入口：
@@ -284,6 +403,27 @@ console.log(result.singleNodeValue.textContent);  // "苹果"
 
 浏览器还提供了 `document.createNSResolver(node)` 来生成解析器，但在默认命名空间场景下通常需要手动构造。命名空间是 XPath 最容易踩坑的地方，写表达式前先确认文档是否带 `xmlns`。
 
+```text
+默认命名空间为什么会「查不到东西」
+
+文档:  <root xmlns="http://example.com/ns"><item>苹果</item></root>
+
+节点的真实身份 = 命名空间 URI + 本地名
+  <item> 的身份 = ( "http://example.com/ns", "item" )
+
+不带前缀的 XPath 表达式，命名空间是「空」
+  //item  →  想找 ( "", "item" )        ✗ 匹配不到任何节点
+  //ns:item → 想找 ( URI, "item" )      ✓ 必须靠 nsResolver 把 ns 映射到 URI
+
+  nsResolver("ns") ──> "http://example.com/ns"
+```
+
+图解说明：
+
+- XPath 匹配的是「URI + 本地名」这一对，而不是眼睛看到的标签名，所以默认命名空间下的元素永远匹配不上无前缀表达式。
+- 默认命名空间没有前缀可写，必须自己造一个前缀并在第三个参数里把它映射到真实 URI。
+- 排查「XPath 一直返回 0 个」的顺序是：先看文档有没有 `xmlns`，再看前缀映射对不对，最后才怀疑表达式本身。
+
 ### 3.4 IE 的专有写法
 
 IE8 及更早版本不支持 `document.evaluate()`，但提供了两个非常好用的方法：
@@ -361,6 +501,51 @@ document.getElementById("container").appendChild(fragment);
 ```
 
 `XSLTProcessor` 还提供 `setParameter(namespaceURI, localName, value)`、`getParameter()`、`removeParameter()`、`clearParameters()`、`reset()` 等方法，用于在运行时向样式表传参。参数的具体写法与 `xsl:param` 的命名空间有关，使用时以具体版本为准。
+
+```mermaid
+flowchart TD
+    A[源 XML 文档] --> C[XSLTProcessor]
+    B[XSLT 样式表<br/>xsl:stylesheet] --> D[importStylesheet]
+    D --> C
+    C --> E[引擎自上而下扫描源文档]
+    E --> F{节点匹配哪个 xsl:template?}
+    F -->|match='/'| G[生成 HTML 骨架]
+    F -->|match='item'| H[生成 li, 用 value-of 取值]
+    G --> I[apply-templates 递归套用子模板]
+    I --> H
+    H --> J{用哪种输出?}
+    J -->|完整文档| K[transformToDocument<br/>返回 Document]
+    J -->|片段插入页面| L[transformToFragment<br/>返回 DocumentFragment]
+    K --> M[需要再序列化成字符串才能写入页面]
+    L --> N[直接 appendChild 到容器]
+```
+
+图解说明：
+
+- XSLT 是「模板匹配」驱动而不是「顺序执行」驱动：引擎扫描源文档，碰到哪个节点就套用对应的 `xsl:template`。
+- `match="/"` 是必须写的入口模板，缺了它整份样式表就没有起点。
+- 选 `transformToFragment` 可以省掉序列化再插入的一步，实际项目里更常用。
+
+```mermaid
+flowchart LR
+    A[今天要处理 XML?] --> B{是接口数据交换?}
+    B -->|是| C[用 JSON, 别用 XML]
+    B -->|否| D{数据源是?}
+    D -->|RSS/Atom 订阅| E[DOMParser + XPath]
+    D -->|老 SOAP/银行接口| E
+    D -->|Office 文档 OOXML| E
+    D -->|SVG / XHTML| F[当普通 DOM 操作即可]
+    D -->|配置文件| G{需要注释/命名空间?}
+    G -->|需要| H[保留 XML]
+    G -->|不需要| C
+    E --> I[解析后立刻查 parsererror]
+```
+
+图解说明：
+
+- XML 今天的定位是「对接既有 XML 系统」和「解析文档型格式」，凡是新做的数据交换接口都应优先选 JSON。
+- RSS、SOAP、OOXML 这三类是仍然必须读 XML 的典型场景，且它们的命名空间往往都不为空。
+- 无论走哪条分支，「解析后立刻检查 `parsererror`」都是不可省的一步。
 
 ### 4.3 IE 的专有写法
 

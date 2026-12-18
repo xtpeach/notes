@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # 下载离线 rpm包，离线安装yum包
 
+> **一句话**：离线装 RPM 的全部难点只有一件事——**依赖的完整性**；用 `repotrack` 在干净环境拉全依赖树，到内网后优先做成 `createrepo` 本地仓库再 `yum install`，比 `rpm -ivh --force --nodeps` 安全得多。
+
 下载离线 rpm 包，离线安装 yum 包。
 
 ## 一、背景：为什么需要离线安装
@@ -28,6 +30,39 @@ source: OneNote 本地全文索引导出
 - **yum**（Yellowdog Updater, Modified；新版本中已被 **dnf** 取代）是在 RPM 之上的**包管理器**。它读取仓库（repository）元数据，能自动计算依赖关系、从仓库拉取所需包并调用 rpm 完成安装。
 
 离线场景下，我们**没有仓库可用**，所以策略是：利用联网机器上的 yum 能力把「软件 + 全部依赖」下载成一批本地文件，到内网后绕开 yum 的仓库解析，直接用 `rpm` 批量安装；或者在内网临时搭建一个**本地仓库**（`createrepo` + `file://` 路径），再继续用 yum 安装（这种方式依赖解析更稳，推荐在包数量较多时使用）。
+
+```text
+三层关系（越往下越接近机器）
+
+┌─────────────────────────────────────────────────────────────┐
+│  yum / dnf（包管理器）                                       │
+│    · 读仓库元数据 repodata（primary.xml.gz 里的 Requires）    │
+│    · 做依赖求解、事务排序、冲突检查、下载                     │
+│    · 仓库不可用时，这层就「瞎了」→ 离线场景要绕开它或补仓库  │
+└──────────────────────────┬──────────────────────────────────┘
+                           │ 调用
+┌──────────────────────────▼──────────────────────────────────┐
+│  rpm（底层工具）                                             │
+│    · 只管单个包：安装 -i / 升级 -U / 查询 -q / 校验 -V / 卸载 -e│
+│    · 不做依赖解析 → 缺依赖直接 Failed dependencies 退出      │
+│    · --nodeps 可跳过检查（但装出来可能跑不起来）             │
+└──────────────────────────┬──────────────────────────────────┘
+                           │ 落地
+┌──────────────────────────▼──────────────────────────────────┐
+│  RPM 包文件（xxx-1.2.3-4.el7.x86_64.rpm）                    │
+│    · 二进制文件 + 元数据（Provides / Requires / 脚本）       │
+└─────────────────────────────────────────────────────────────┘
+
+离线两条路：
+  A. 绕过 yum → rpm -ivh *.rpm（快，但依赖顺序与冲突要自己扛）
+  B. 补上仓库 → createrepo + file:// 再 yum install（慢一步，但依赖解析回来了）
+```
+
+图解说明：
+
+- `rpm` 与 `yum` 是**上下层**而非二选一：yum 负责「算清楚装哪些、按什么顺序装」，最终仍然调用 rpm 落地。
+- 离线环境「没有仓库可用」意味着 yum 的求解能力用不上——方式 A 直接放弃解析，方式 B 用 `createrepo` 把仓库补回来。
+- 同一个依赖可能由不同包提供（依赖的是**能力**不是包名），所以只有让 yum 参与求解，才能选到与当前系统匹配的提供者。
 
 ### 2.2 仓库与元数据
 
@@ -56,7 +91,74 @@ yum -y install yum-utils
 
 举例：ansible 依赖 python3、sshpass；python3 又依赖 python3-libs、libcrypt 等。用 `yumdownloader --resolve ansible` 下载时，如果联网机器上已经装了 python3，它可能认为依赖已满足而不再下载；但到内网机器上，python3 可能并不存在，于是安装失败。而 `repotrack ansible` 会把整棵树都拉下来，因此在**搭建全新环境**时应当优先使用 `repotrack`。
 
+```text
+ansible 的依赖树（★ = 联网机器上已装，○ = 未装）
+
+                         ansible
+                     /           \
+               python3 ○          sshpass ○
+              /    |    \            \
+   python3-libs ○  libcrypt ★   openssh-clients ★
+        |             |               |
+    glibc ★        glibc ★        openssl-libs ★
+
+yumdownloader --resolve ansible  →  下 3 个：ansible, python3, sshpass
+                                    （★ 的都跳过：解析器认为本机已满足）
+
+repotrack ansible                 →  下 8 个：整棵树全要
+                                    （不看本机状态，递归拉完整闭包）
+
+到内网全新机器上：
+  只带 3 个 → python3-libs 缺失 → error: Failed dependencies: python3-libs
+  带 8 个   → 依赖齐全 → 正常安装
+
+对照 Docker 里跑干净容器下载：
+  docker run --rm -v /tmp/rpms:/rpms centos:7 \
+    bash -c "yum install -y yum-utils && repotrack -p /rpms ansible"
+  → 容器里什么都没装，★ 几乎不存在，两种工具结果趋同
+```
+
+图解说明：
+
+- 带 ★ 的节点就是 `--resolve` 会漏掉的：解析器按**联网机器的已装状态**判断「已满足」，于是不下载。
+- 漏掉的往往正是最底层的 glibc、openssl 这类基础库——目标机越干净，缺口越大。
+- 在干净容器里下载是最省心的做法：既不受本机已装包干扰，又能保证发行版大版本与目标机一致。
+
 ## 三、详细用法
+
+```mermaid
+flowchart TD
+    A[内网机器需要装 X] --> B[联网机器 yum install -y yum-utils]
+    B --> C{环境是否干净?}
+    C -->|本机装了很多东西| D[用干净容器/新虚拟机下载]
+    C -->|干净| E[直接下载]
+    D --> F{要完整依赖树?}
+    E --> F
+    F -->|是 全新环境| G[repotrack -p /tmp/rpms X]
+    F -->|依赖基本已满足| H[yumdownloader --resolve --destdir=/tmp/rpms X]
+    G --> I[ls /tmp/rpms/*.rpm | wc -l 核对数量]
+    H --> I
+    I --> J[tar -czvf 打包 → scp / 摆渡机传输]
+    J --> K[内网解包到 /opt/rpms]
+    K --> L{选哪种安装方式?}
+    L -->|少量包 一次性| M[rpm -ivh --test *.rpm 先演习]
+    L -->|多包/多机| N[createrepo /opt/rpms]
+    M --> O{演习报错?}
+    O -->|Failed dependencies| P[回联网机按包名补下载]
+    O -->|无报错| Q[rpm -ivh *.rpm]
+    N --> R[写 /etc/yum.repos.d/local.repo]
+    R --> S[yum clean all && yum makecache]
+    S --> T[yum install -y X]
+    P --> I
+    Q --> U[rpm -qa / -qi / -ql / -Va 验证]
+    T --> U
+```
+
+图解说明：
+
+- 整条链有两次「回头路」：一次是演习发现缺包回联网机补，一次是验证阶段发现运行时报错——都说明依赖树没拉全。
+- 分叉点主要有两个：**环境是否干净**（决定用哪个下载工具）和**装多少台机器**（决定是否值得建本地仓库）。
+- `--test` 演习是零成本的保险：它不真正安装，却能提前暴露全部缺失依赖。
 
 ### 3.1 下载阶段（在能联网的机器上执行）
 
@@ -194,6 +296,34 @@ ansible --version
 
 方式 B 的优势：yum 仍负责依赖顺序和冲突检查，不会出现 `--nodeps` 带来的「装上了但跑不起来」问题；并且仓库可复用，后续追加包只需重新 `createrepo`。
 
+```mermaid
+sequenceDiagram
+    participant N as 联网机器
+    participant I as 内网目标机
+    participant R as 本地仓库 /opt/rpms
+    participant Y as yum（内网）
+    N->>N: repotrack -p /tmp/rpms ansible
+    N->>N: tar -czvf ansible-rpms.tar.gz
+    N->>I: scp / 摆渡机 / U 盘
+    I->>R: 解包，rpm 文件就位
+    Note over R: 此时只是一堆散文件，yum 不认识
+    I->>R: createrepo /opt/rpms
+    R-->>I: 生成 repodata/（含 Provides/Requires）
+    I->>I: 写 /etc/yum.repos.d/local.repo（baseurl=file:///opt/rpms）
+    I->>Y: yum clean all && yum makecache
+    Y->>R: 读取 repodata
+    I->>Y: yum install -y ansible
+    Y->>Y: 依赖求解 + 冲突检查 + 排序
+    Y->>R: 按序取包，调用 rpm 安装
+    Y-->>I: 缺包时明确列出缺失的包名（可据此回联网机补）
+```
+
+图解说明：
+
+- `createrepo` 是方式 B 的分水岭：它把「散文件」变成「带元数据的仓库」，yum 的解析能力因此完全恢复。
+- 相比 `rpm -ivh --nodeps`，方式 B 最大的价值不是「更快」，而是**报错可诊断**——yum 会明确告诉你缺哪个包，而不是装完才发现跑不起来。
+- 仓库可复用：后续追加包只需把 rpm 丢进目录再 `createrepo`（或 `--update`），客户端 `yum clean all` 即可看到。
+
 ### 3.4 验证安装
 
 ```bash
@@ -294,6 +424,37 @@ CentOS 8/9、Rocky、AlmaLinux 上包名可能是 `dnf-utils` 或 `yum-utils`；
 3. 按报错提示的包名逐个补 `yumdownloader`；
 4. 若走本地仓库方式，`yum install` 会明确列出缺失包名，据此补齐。
 
+```mermaid
+flowchart TD
+    A[内网安装失败] --> B{报错文本?}
+    B -->|Failed dependencies| C[缺包：看提示的包名/能力]
+    B -->|not intended for this architecture| D[架构不匹配]
+    B -->|Requires: libfoo.so.2 64bit| E[缺库文件：反查提供者]
+    B -->|package conflicts with| F[与已装版本冲突]
+    B -->|Another app is holding the yum lock| G[yum 锁：等自动更新结束]
+    B -->|command not found: repotrack| H[没装 yum-utils / dnf-utils]
+    C --> I{依赖是否已下载过?}
+    I -->|联网机上有| J[yumdownloader --destdir 补该包]
+    I -->|不确定缺多少| K[改用 repotrack 拉完整树]
+    E --> L[yum provides '*/libfoo.so.2' 反查包名]
+    L --> J
+    D --> M[核对 uname -m 与下载机架构<br/>大版本也要一致]
+    F --> N[rpm -qa 查旧版本<br/>考虑 -Uvh 升级或先卸载]
+    H --> O[yum -y install yum-utils]
+    J --> P[拷回内网 重装]
+    K --> P
+    M --> P
+    N --> P
+    O --> P
+    G --> P
+```
+
+图解说明：
+
+- 六类报错的根因完全不同，按文本分类能省掉大量无效重试。
+- 缺库文件（`Requires: libxxx.so.N`）与缺包不同：库是**能力**，得先用 `yum provides` 反查由哪个包提供，再去下载那个包。
+- 依赖不全这一支里，「不确定缺多少」就果断换 `repotrack` 重拉整棵树，比一个个补更快也更可靠。
+
 ### 5.3 版本/架构不匹配
 
 报错常见形式：`package X is not intended for this architecture`、`Requires: libfoo.so.2()(64bit)`。注意事项：
@@ -307,6 +468,30 @@ CentOS 8/9、Rocky、AlmaLinux 上包名可能是 `dnf-utils` 或 `yum-utils`；
 - `--nodeps` 跳过依赖检查，可能安装不完整；
 - `--force` 会**覆盖已有同包**，可能破坏系统组件；
 - 如果系统已经用 yum 装过部分依赖，直接 `rpm -ivh *.rpm` 可能与已有版本冲突，此时可考虑 `rpm -Uvh`（升级）或先卸载旧版本。
+
+```text
+两种安装方式内核心里做的工作对比
+
+              rpm -ivh *.rpm --force --nodeps        createrepo + yum install
+  ─────────────────────────────────────────────────────────────────────────────
+  依赖检查      ✗ 跳过（--nodeps）                     ✓ 完整求解
+  缺包反馈      ✗ 装完才知道跑不起来                    ✓ 明确列出缺失包名
+  安装顺序      ✗ 全靠 rpm 自己排，循环依赖易卡死        ✓ yum 事务排序
+  冲突检测      ✗ 跳过（--force 直接覆盖）              ✓ Conflicts / Obsoletes 检查
+  版本覆盖      ✗ 可能用旧包盖掉系统关键包（glibc）     ✓ 受版本约束保护
+  速度          ✓ 一次命令装完                         ✗ 多一步建仓库
+  可复用        ✗ 每台机器都要搬一遍                    ✓ 仓库建好后多机共用
+  典型后果      装上了但运行时报错 / 系统组件被破坏     报错清晰、可增量补包
+
+  结论：--force --nodeps 是「确认依赖齐全、只差版本冲突」时的兜底，
+        不是常规手段。包多、机器多时应果断走本地仓库。
+```
+
+图解说明：
+
+- `--nodeps` 省掉的是「检查」，不是「依赖本身」——依赖仍然客观存在，跳过检查只是让失败从安装阶段推迟到运行阶段。
+- `--force` 的真正危险在于**覆盖系统关键包**：把 glibc、openssl 这类包换成不匹配的版本，可能连带让 yum 自身都跑不起来。
+- 判断标准很简单：包少、一次性、依赖已确认齐全 → 直接 `rpm -ivh`；包多、多机、需要长期维护 → 建本地仓库。
 
 ### 5.5 GPG 签名校验
 

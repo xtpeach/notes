@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # JavaScript<高级技巧>
 
+> **一句话**：本篇的技巧有一个共同主线——**把一次性成本和重复成本分开**：能提前探测的不重复探测，能共享的不重复创建，能解耦的不硬编码。
+
 ## 一、背景与定位
 
 JavaScript 是一种极其灵活的语言，具有多种使用风格。一般来说，编写 JavaScript 要么使用过程方式，要么使用面向对象方式。然而，由于它天生的动态属性，这种语言还能使用更为复杂和有趣的模式。这些技巧要利用 ECMAScript 的语言特点、BOM 扩展和 DOM 功能来获得强大的效果。
@@ -20,6 +22,42 @@ JavaScript 是一种极其灵活的语言，具有多种使用风格。一般来
 3. **高级定时器**：定时器精度、重复定时器的陷阱、数组分块与函数节流；
 4. **自定义事件**：用观察者模式解耦模块；
 5. **拖放**：用鼠标事件 + 坐标计算实现可复用的拖拽交互。
+
+```mermaid
+mindmap
+  root((高级技巧))
+    高级函数
+      安全类型检测
+      作用域安全的构造函数
+      惰性载入函数
+      函数绑定 bind
+      柯里化
+      部分函数应用
+      动态函数 new Function
+    防篡改对象
+      preventExtensions 禁新增
+      seal 再禁删除
+      freeze 再禁写值
+    高级定时器
+      不早于语义
+      setInterval 堆积
+      数组分块
+      节流与防抖
+    自定义事件
+      观察者模式
+      混入 mixin
+      DOM 原生 CustomEvent
+    拖放
+      mousedown / mousemove / mouseup
+      偏移量 diffX diffY
+      HTML5 原生拖放
+```
+
+图解说明：
+
+- 五个部分分别解决五类工程问题：**写得更准**（函数）、**对象更安全**（防篡改）、**跑得更稳**（定时器）、**模块更解耦**（自定义事件）、**交互可复用**（拖放）。
+- 前三部分偏语言机制，后两部分偏架构与交互，难度和收益的曲线并不相同。
+- 全篇不依赖任何第三方库，这也是「无依赖小型页面」场景下这些技巧仍有价值的原因。
 
 > 涉及版本敏感内容时以具体版本为准。本篇以 ES5 为基准描述，因为本章的大部分技巧正是在 ES5 时代成型的；ES6 及之后提供的 `Function.prototype.bind`、`Object.assign`、Promise 等，可以视作这些技巧的标准化版本。
 
@@ -70,6 +108,27 @@ isRegExp(/a/);            // true
 ```js
 Array.isArray([]);   // true
 ```
+
+```mermaid
+flowchart TD
+    A["要判断 value 的类型"] --> B{"是基本类型还是对象?"}
+    B -->|基本类型| C["typeof value<br/>最快，但 null 会返回 'object'"]
+    C --> C1{"结果是 'object'?"}
+    C1 -->|是且可能为 null| C2["补一次 value === null 判断"]
+    C1 -->|否| C3["直接用 typeof 结果"]
+    B -->|对象| D{"是数组?"}
+    D -->|是| E["Array.isArray(value)<br/>首选，跨 realm 也可靠"]
+    D -->|否| F{"需要判断具体类型?"}
+    F -->|是| G["Object.prototype.toString.call(value)<br/>得到 '[object Xxx]'"]
+    F -->|否| H["instanceof<br/>注意跨 iframe / 跨 realm 失效"]
+    G --> G1["必须用 call 借用，不能 value.toString()"]
+```
+
+图解说明：
+
+- `typeof` 只适合判断基本类型与函数；它分不清 `null`、数组、日期、正则。
+- `instanceof` 依赖原型链，跨 iframe / 跨 realm 会失效，所以安全检测要用 `Object.prototype.toString.call()`。
+- 数组有标准答案 `Array.isArray()`，其余具体类型才轮到 `toString.call()` 出场。
 
 > `typeof` 仍然是检测基本类型的最快方式。对于 `null`，请直接用 `value === null` 判断，不要用 `typeof`。
 
@@ -126,6 +185,27 @@ function createXHR() {
 var xhr1 = createXHR();   // 第一次：走分支判断
 var xhr2 = createXHR();   // 以后：直接走新函数，零判断开销
 ```
+
+```text
+惰性载入：把「每次都要判断」变成「只判断一次」
+
+  第一次调用  createXHR()
+     ├─ 检测 XMLHttpRequest  ──▶ 命中
+     ├─ 用新函数覆盖变量 createXHR = function(){ return new XMLHttpRequest(); }
+     └─ return createXHR()    ← 首次调用要手动走一遍新函数
+            │
+            ▼
+  第二次调用  createXHR()  ──▶ 直接执行新函数，零分支判断
+
+  对比普通写法：每次调用都要重新跑一遍 if / else if 链
+  注意：保存了旧引用的代码（var f = createXHR）仍走旧实现
+```
+
+图解说明：
+
+- 惰性载入的本质是**用空间换时间**：多创建一个函数对象，换掉后续所有调用的分支判断。
+- 关键机制是「函数是引用类型」，覆盖变量名后所有后续调用都会命中新实现。
+- 它只适用于「分支代价明显且调用次数很多」的场景，否则自修改带来的调试成本更高。
 
 要点：
 
@@ -246,6 +326,32 @@ postUser({ name: "Nicholas" });
 postUser({ name: "Greg" });   // url 无需重复书写
 ```
 
+```text
+柯里化 vs 部分应用 vs bind：三者都在「预置参数」
+
+  原函数            f(a, b, c)
+                     │
+  柯里化            f(a)(b)(c)      每次只收一个参数，直到凑齐才求值
+                     │
+  部分应用          f(a)(b, c)      一次固定住前面若干参数，剩余参数一次传完
+                     │
+  bind              f.bind(ctx, a)  绑定 this + 预置参数，返回新函数
+
+  参数流向（以 partial 为例）
+     已固定：[a, b]  ──┐
+                       ├──▶ fn.apply(null, args.concat(innerArgs))
+     调用时：[c]     ──┘
+
+  典型用途：延迟求值、参数复用（post("/api/user")）、给日志预置模块名
+  共同代价：多一层函数包装，堆栈更深，可读性下降
+```
+
+图解说明：
+
+- 三者形式相近但粒度不同：柯里化一次一个参数，部分应用一次固定一批，`bind` 还额外绑定 `this`。
+- 真正产生收益的场景是**同一组参数被反复复用**（固定 method/url、固定模块名），否则只是增加间接层。
+- 实践中 `Function.prototype.bind` 已覆盖绝大部分需求，标准实现优先于手写工具。
+
 ### 2.6 部分函数应用
 
 部分函数应用（partial application）与柯里化经常被混用。严格来说：
@@ -323,6 +429,23 @@ var sayHi2 = function (name) {
 ## 三、防篡改对象
 
 JavaScript 的对象默认是「完全开放」的：任何拿到引用的代码都可以增删改它的属性。在多人协作或对接第三方脚本时，这往往意味着数据可能被意外破坏。ECMAScript 5 提供了一组方法，把对象锁定到三个递增的**保护级别**。
+
+```mermaid
+flowchart LR
+    N["普通对象<br/>增删改全开放"] --> A["不可扩展<br/>Object.preventExtensions()<br/>禁新增"]
+    A --> B["密封<br/>Object.seal()<br/>再禁删除、禁改属性类型"]
+    B --> C["冻结<br/>Object.freeze()<br/>再禁修改属性值"]
+    C --> D["（浅层！）嵌套对象仍可改<br/>需自行 deepFreeze 递归"]
+    A -.->|检测| A1["Object.isExtensible()"]
+    B -.->|检测| B1["Object.isSealed()"]
+    C -.->|检测| C1["Object.isFrozen()"]
+```
+
+图解说明：
+
+- 三个级别是**层层包含**关系：冻结 ⊃ 密封 ⊃ 不可扩展，每升一级多禁一类操作。
+- 全部是浅层操作，嵌套对象需要自己递归冻结（并防循环引用）。
+- 非严格模式下违规操作会静默失败，所以使用这组 API 的代码应开启严格模式。
 
 ### 3.1 不可扩展对象（non-extensible）
 
@@ -462,6 +585,28 @@ function loop() {
 setTimeout(loop, 100);
 ```
 
+```text
+setInterval 堆积（间隔 100ms，任务偶尔耗时 150ms）
+
+  时间轴  0ms    100ms   200ms   300ms   400ms
+  队列    [fn1]  [fn2]   [fn3]   [fn4]   ...
+  执行    fn1──────────▶(150ms)
+                 fn2 排队中… fn3 排队中… → 越积越多，页面卡死
+
+链式 setTimeout（每次执行完再排下一次）
+
+  时间轴  0ms    100ms   250ms   350ms   500ms
+  队列    [fn1]
+  执行    fn1──────────▶(150ms)  → 执行完才 setTimeout(loop, 100)
+                                     下一轮 250ms 开始 → 永不堆积
+```
+
+图解说明：
+
+- `setInterval` 按**固定时间点**排队，不看上一次是否执行完，因此任务变慢时必然堆积。
+- 链式 `setTimeout` 按**固定间隔**调度，保证两次执行之间至少隔开指定时间，代价是整体节奏被拉长。
+- 无论哪种写法，组件销毁时都要 `clearTimeout` / `clearInterval`，否则闭包持有的引用会一直存活。
+
 区别：
 
 - `setInterval`：按固定**时间点**触发，可能堆积、可能丢帧。
@@ -494,6 +639,25 @@ function printValue(item) {
 }
 chunk(data, printValue);
 ```
+
+```text
+数组分块：把长任务切碎，把控制权还给浏览器
+
+  不分块（一次跑完）
+  主线程 ██████████████████████████████████████  10 万条
+          ↑ 期间页面无法响应任何输入、无法重绘 → 「卡死」
+
+  分块（每批之间让出主线程）
+  主线程 ██  ░░  ██  ░░  ██  ░░  ██  ░░  ██  ░░  ...
+          批   空闲 批   空闲 批   空闲
+          ↑ 空闲窗口内浏览器可以处理输入、滚动、渲染
+```
+
+图解说明：
+
+- 分块解决的是**响应性**问题而不是总耗时问题：总工作量不变，但中间可以穿插用户交互与渲染。
+- 间隔值是「喘息时间」与「吞吐」的取舍，间隔越长页面越流畅、任务跑得越慢。
+- 只是为了不阻塞 UI 时，优先考虑 `requestAnimationFrame`（与渲染帧同步）或 Web Worker（真正并行）。
 
 要点：
 
@@ -650,6 +814,28 @@ target.fire({ type: "message", message: "Hello world!" });
 
 `fire()` 中对 `event.target` 的补全是关键设计：它让订阅者知道「是谁发出的事件」，而无需把发布者引用传进来。
 
+```mermaid
+sequenceDiagram
+    participant P as 发布者 EventTarget
+    participant H as handlers 订阅表
+    participant S1 as 订阅者 A
+    participant S2 as 订阅者 B
+    S1->>H: addHandler("message", fnA)
+    S2->>H: addHandler("message", fnB)
+    P->>P: fire({ type: "message", message })
+    P->>P: 补全 event.target = this
+    P->>H: 取出 handlers["message"] 数组
+    H->>S1: fnA(event)
+    H->>S2: fnB(event)
+    Note over P,S2: 发布者不知道谁在听；订阅者靠 event.target 知道是谁发的
+```
+
+图解说明：
+
+- 观察者模式的全部状态就是那张「事件名 → 回调数组」的表，复杂度低但解耦效果明显。
+- `fire()` 里补全 `event.target` 是关键设计：订阅者不需要拿到发布者引用也能知道事件来源。
+- 三个必须注意的点：注销要传同一个函数引用、遍历时不要 `splice`、回调抛异常会中断后续通知。
+
 ### 5.2 混入与继承
 
 为了让普通对象也拥有事件能力，可以把事件能力**混入**（mixin）到目标对象上：
@@ -773,6 +959,25 @@ var DragDrop = (function () {
 
 DragDrop.enable();
 ```
+
+```mermaid
+stateDiagram-v2
+    [*] --> 空闲
+    空闲 --> 拖动中: mousedown 命中 .draggable<br/>记录 diffX / diffY
+    拖动中 --> 拖动中: mousemove<br/>left = clientX - diffX<br/>top = clientY - diffY
+    拖动中 --> 空闲: mouseup<br/>dragging = null（可触发『放下』事件）
+    空闲 --> 空闲: mousemove 被忽略（dragging === null）
+    note right of 拖动中
+        mousemove 必须挂在 document 上
+        否则鼠标快于元素时会丢事件
+    end note
+```
+
+图解说明：
+
+- 拖放的本质是一个只有两个状态的小状态机：是否持有 `dragging` 引用决定 `mousemove` 是否生效。
+- `diffX` / `diffY` 记录鼠标与元素左上角的偏移，不处理的话按下瞬间元素会「跳」到鼠标位置。
+- `mousemove` 挂在 `document` 上而不是被拖元素上，因为鼠标移动速度可能超过元素跟随速度。
 
 实现要点：
 

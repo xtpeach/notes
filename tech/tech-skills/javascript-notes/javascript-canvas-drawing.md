@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # JavaScript<使用 Canvas 绘图>
 
+> **一句话**：`<canvas>` 只是一块位图画布，所有绘制都通过 `getContext("2d")` 返回的上下文完成；它采用「立即模式」，画完就变成像素，不像 SVG 那样保留可交互的节点。
+
 不用说，HTML5 添加的最受欢迎的功能就是 `<canvas>` 元素。这个元素负责在页面中设定一个区域，然后就可以通过 JavaScript 动态地在这个区域中绘制图形。`<canvas>` 元素最早是由苹果公司推出的，当时主要用在其 Dashboard 微件中。很快，HTML5 加入了该元素，主流浏览器也迅速开始支持它。IE9+、Firefox 1.5+、Safari 2+、Opera 9+、Chrome、iOS 版 Safari 以及 Android 版 WebKit 都在某种程度上支持 `<canvas>`。
 
 ## 一、背景与基本认识
@@ -25,6 +27,25 @@ source: OneNote 本地全文索引导出
 | 可访问性 | 需自行提供替代文本 | 可用 `<title>` / `<desc>` |
 | 动画与像素处理 | 逐帧重绘，可读写像素 | 靠 CSS / SMIL 动画 |
 | 导出 | `toDataURL()` 导出位图 | 需先渲染到 canvas |
+
+```mermaid
+flowchart LR
+    subgraph SVG[SVG 保留模式]
+      S1[声明式 图形即 DOM 节点] --> S2[CSS 可选中 可绑定事件]
+      S2 --> S3[放大无损 但节点多时开销大]
+    end
+    subgraph CAN[Canvas 立即模式]
+      C1[脚本调用绘图指令] --> C2[一次性写入像素]
+      C2 --> C3[画完即失忆 交互与命中要自己算]
+      C3 --> C4[可读写像素 适合大量图元与特效]
+    end
+```
+
+图解说明：
+
+- 保留模式（SVG）记得「画了什么」，所以事件、样式、可访问性都自动具备；立即模式（Canvas）只记得「现在长什么样」。
+- Canvas 换来的是性能与像素控制能力，代价是命中测试、可访问性、导出污染等都要自己处理。
+- 选型判据很简单：图元数量巨大或需要像素级处理选 Canvas；图元少且需要交互/缩放无损选 SVG。
 
 ### 1.2 浏览器支持与降级
 
@@ -72,6 +93,32 @@ if (canvas.getContext) {
 2. **坐标系原点在左上角**，x 轴向右、y 轴向下，单位是像素。
 3. **画布初始是透明**的，页面上看到的是它背后的内容。
 4. **`getContext()` 多次调用返回同一个上下文对象**（同一类型），不需要重复获取。
+
+```text
+canvas 坐标系（原点在左上角，x 向右，y 向下，单位像素）
+
+  (0,0) ────────────────────────────────► x
+    │
+    │   ┌──────────────┐
+    │   │ fillRect     │
+    │   │ (10,10,100,60)│  ← 参数依次是 x, y, width, height
+    │   └──────────────┘
+    │            ● (130,10)  strokeRect 的左上角
+    │
+    ▼
+    y
+  注意：角度用弧度；arc 的 0 弧度指向正右方，默认顺时针
+
+  画布像素尺寸 ≠ CSS 显示尺寸
+    canvas.width/height  → 实际像素（改了会清空画布）
+    style.width/height   → 页面上显示多大（只改它 = 拉伸画面）
+```
+
+图解说明：
+
+- y 轴向下是 canvas 与数学坐标系最大的差别，也是「画出来的东西为什么在下面」这类困惑的根源。
+- 矩形方法的前两个参数是**左上角**坐标而不是中心，所以旋转时通常要先 `translate` 到中心再画。
+- 尺寸那一行是高清屏适配的关键：只改 CSS 尺寸等于把位图拉伸，画面会发虚。
 
 ### 2.2 导出图像：toDataURL()
 
@@ -169,6 +216,26 @@ ctx.stroke();             // 5. 描边或填充
 ```
 
 常见路径方法：
+
+```mermaid
+flowchart TD
+    A[beginPath 开始新路径<br/>丢弃之前残留的子路径] --> B[moveTo 移动画笔<br/>只定位 不画线]
+    B --> C[lineTo arc bezierCurveTo 等<br/>逐段追加线段]
+    C --> D{要闭合吗?}
+    D -->|是| E[closePath 回到起点]
+    D -->|否| F[保持开放]
+    E --> G[stroke 描边 或 fill 填充]
+    F --> G
+    G --> H{要裁剪吗?}
+    H -->|是| I[clip 把后续绘制限制在路径内]
+    H -->|否| J[绘制完成]
+```
+
+图解说明：
+
+- 路径是一条**未提交的几何描述**：`beginPath` 到 `stroke`/`fill` 之间只是记账，真正的像素写入发生在最后一步。
+- `beginPath` 不能省：上一条路径的子路径会残留，导致两个本不相干的图形之间出现意外连线。
+- `clip()` 会把当前路径变成裁剪区并**持续生效**，属于全局状态，务必用 `save()` / `restore()` 包裹。
 
 | 方法 | 作用 |
 | --- | --- |
@@ -300,6 +367,33 @@ ctx.restore();                    // 恢复到 save() 时的状态
 ```
 
 `save()` 压栈、`restore()` 出栈，可以嵌套使用。除了变换矩阵，**样式属性、线宽、裁剪区域、阴影设置、全局透明度**等也都属于被保存的状态。
+
+```text
+save / restore 是一棵状态栈
+
+  绘制开始
+    │
+    ├─ ctx.save()            栈: [S0 默认状态]
+    │    translate + rotate  ← 变换只影响这层之后
+    │    fillRect(...)
+    │
+    ├─ ctx.save()            栈: [S0, S1]
+    │    scale + clip        ← 嵌套：这一层再叠加新的变换
+    │    stroke()
+    │
+    ├─ ctx.restore()         栈: [S0]   ← 撤销 scale/clip，回到 S1 之前的 S0
+    └─ ctx.restore()         栈: []     ← 完全回到初始状态
+
+  被保存的状态：变换矩阵、fillStyle/strokeStyle、lineWidth、
+               lineCap/lineJoin、裁剪区、阴影四项、globalAlpha、
+               globalCompositeOperation、font/textAlign/textBaseline
+```
+
+图解说明：
+
+- 变换、样式、裁剪区都是**持续生效的全局状态**，不是「画完这个图形就结束」，这是 canvas 最常见的 bug 来源。
+- `save()` / `restore()` 必须成对且按栈的顺序使用：一次 `restore()` 只弹出一层，不会「一次性清空」。
+- 把「一段需要特殊变换的绘制」整体包在 `save/restore` 里，是让多次调用互不污染的标准做法（如指针绘制示例）。
 
 ### 6.2 绘制一个旋转的钟表指针
 
@@ -456,6 +550,30 @@ ctx.putImageData(imageData, 0, 0);    // putImageData(imageData, dx, dy)
 
 `createImageData(width, height)` 可以创建一块新的空白图像数据。
 
+```text
+ImageData 的内存布局（width * height * 4 字节）
+
+  像素 0        像素 1        像素 2
+  ┌───┬───┬───┬───┬───┬───┬───┬───┬───┬───┬───┬───┐
+  │ R │ G │ B │ A │ R │ G │ B │ A │ R │ G │ B │ A │  …
+  └───┴───┴───┴───┴───┴───┴───┴───┴───┴───┴───┴───┘
+   i  i+1 i+2 i+3  i+4 …            i += 4 步进
+
+  data 是 Uint8ClampedArray：赋值自动钳制到 0~255，不会溢出回绕
+  所以滤镜循环几乎总是写成 for (i = 0; i < data.length; i += 4)
+
+  三条铁律
+    1) 跨域图像会污染画布 → getImageData 抛 SecurityError
+    2) putImageData 忽略变换与裁剪 → 需要变换请改用 drawImage
+    3) 百万级像素逐个遍历会阻塞主线程 → 分块处理或改用 WebGL
+```
+
+图解说明：
+
+- 像素在内存里是**按行平铺的 RGBA 四元组**，没有「行」的概念，循环步长固定为 4。
+- `Uint8ClampedArray` 的钳制行为让「算错也不炸」：写 300 会变成 255，写 -5 会变成 0。
+- `putImageData()` 直接按像素覆盖写入，之前的 `translate`/`rotate`/`clip` 一律不生效，这是它与 `drawImage()` 最容易混淆的差别。
+
 ### 11.2 灰度滤镜示例
 
 ```javascript
@@ -520,6 +638,43 @@ ctx.globalCompositeOperation = "source-over";   // 还原
 ```
 
 完整取值还包含 `copy`、`multiply`、`screen`、`overlay`、`darken`、`lighten` 等混合模式（混合模式的支持情况以具体版本为准）。
+
+```mermaid
+mindmap
+  root((2D 上下文能力全景))
+    基本图形
+      fillRect strokeRect clearRect
+      路径 beginPath moveTo lineTo
+      arc arcTo
+      贝塞尔曲线
+    样式
+      fillStyle strokeStyle
+      lineWidth lineCap lineJoin
+      渐变 线性与径向
+      图案 createPattern
+      阴影 shadow 四项
+    文本
+      fillText strokeText
+      measureText
+      textAlign textBaseline
+    变换与状态
+      translate rotate scale transform
+      save restore 状态栈
+      clip 裁剪区
+    图像与像素
+      drawImage 三种重载
+      getImageData putImageData
+      toDataURL 导出
+    合成
+      globalAlpha
+      globalCompositeOperation
+```
+
+图解说明：
+
+- 这张脑图就是 2D 上下文 API 的全部骨架：任何复杂绘制都落在其中某一支上。
+- 样式、变换、合成三支都是**全局状态**，用完必须复位或用 `save/restore` 包裹——这是 canvas 三大坑之一。
+- 图像与像素这一支受同源策略约束：一旦画过跨域图像，导出与读像素都会被 `SecurityError` 拦住。
 
 ## 十三、典型示例：简易画板
 
@@ -609,6 +764,32 @@ ctx.globalCompositeOperation = "source-over";   // 还原
 输出说明：按住鼠标或手指在画布上拖动即可画出蓝色圆头线条；点击“清屏”擦除全部内容；点击“导出 PNG”把当前画布下载为 `drawing.png`。`touch-action: none` 与 `preventDefault()` 用来阻止移动端的页面滚动。
 
 这个例子体现了几个实践细节：**坐标必须换算到画布坐标系**、`mouseup` 绑在 `window` 上以免拖出画布后无法结束、`lineCap` / `lineJoin` 设为 `round` 让线条更自然、导出前要确认画布没有被跨域图像污染。
+
+```mermaid
+sequenceDiagram
+    participant U as 用户
+    participant C as canvas 元素
+    participant X as 2D 上下文
+    participant W as window
+    U->>C: mousedown / touchstart
+    C->>X: getPos 换算坐标
+    C->>X: beginPath + moveTo
+    U->>C: mousemove / touchmove
+    C->>X: lineTo + stroke 逐段描线
+    U->>W: mouseup（绑在 window 上）
+    W->>C: drawing = false 结束本笔
+    U->>C: 点击「清屏」
+    C->>X: clearRect 全画布
+    U->>C: 点击「导出 PNG」
+    C->>X: toDataURL
+    X-->>U: 触发下载 drawing.png
+```
+
+图解说明：
+
+- 一次「笔画」的生命周期是：`mousedown` 开始 → 若干次 `mousemove` 追加线段 → `mouseup` 结束。
+- `mouseup` 绑在 `window` 而不是 canvas 上，是为了防止「拖出画布后松手」导致 `drawing` 永远为 true。
+- 触摸分支必须 `preventDefault()` 并配合 `touch-action: none`，否则移动端会把手势当成页面滚动。
 
 ## 十四、WebGL 简述
 

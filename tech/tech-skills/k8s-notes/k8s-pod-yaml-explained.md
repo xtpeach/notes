@@ -9,6 +9,8 @@ source: OneNote 本地全文索引导出
 
 K8s创建pod yaml文件详解
 
+> **一句话**：Pod YAML = `apiVersion` + `kind` + `metadata` + `spec` 四段，真正的内容几乎都在 `spec.containers[]` 里；不确定字段时永远以本集群的 `kubectl explain` 为准。
+
 > 本篇整理自一份逐字段带注释的 Pod YAML 笔记。原文的字段、取值与注释全部保留；对于原文注释中**不准确**的地方，在对应小节用「勘误」标出，并给出正确说明。
 
 ## 一、背景：为什么要逐字段理解 Pod YAML
@@ -36,6 +38,68 @@ kubectl explain pod --recursive | head -200
 ```
 
 `kubectl explain` 读的是**当前集群**的 OpenAPI 定义，因此永远与集群版本一致，优先于任何笔记。
+
+```text
+Pod YAML 字段结构树（缩进层级 = 字段归属关系）
+
+apiVersion: v1                      ← 核心组固定 v1
+kind: Pod
+metadata:                           ← 「是谁」
+  name:                             ← 同 namespace 内唯一，DNS-1123 标签
+  namespace:                        ← 省略则用当前上下文
+  labels: {k: v}                    ← map，可被 selector 选中
+  annotations: {k: v}               ← map，不参与选择（原文写成 list 是错的）
+spec:                               ← 「要什么」
+  restartPolicy: Always|OnFailure|Never      ← Pod 级，不是容器级
+  nodeSelector: {zone: node1}                ← 最简单的节点约束
+  containers:                               ← 列表，可多个
+  - name:                                   ← Pod 内唯一
+    image:                                  ← 不写 tag 等价 latest
+    imagePullPolicy: Always|Never|IfNotPresent
+    command: [...]                          ← 覆盖 ENTRYPOINT
+    args: [...]                             ← 覆盖 CMD，$(VAR) 由 env 展开
+    env:
+    - name: / value: / valueFrom:
+    resources:
+      requests: {cpu:, memory:}             ← 调度依据 + 保证量
+      limits:   {cpu:, memory:}             ← 硬上限，超内存 OOMKill
+    ports:
+    - containerPort: / name: / protocol:    ← 声明性，不自动暴露
+    livenessProbe / readinessProbe / startupProbe
+    lifecycle: {postStart:, preStop:}
+    volumeMounts:
+    - name: / mountPath: / readOnly:
+  volumes:                                  ← 列表，与 volumeMounts[].name 对应
+  - name:
+    hostPath: / emptyDir: / configMap: / secret: / persistentVolumeClaim:
+```
+
+图解说明：
+
+- 读 YAML 的关键是**看缩进层级**：`imagePullPolicy`、`resources`、`ports`、探针都在**容器**层级，与 `name`、`image` 同级，而不是 `spec` 层级。
+- `metadata` 回答「这个对象是谁」，`spec` 回答「我要集群把它变成什么样」，两者职责完全不同。
+- `volumes` 声明卷、`volumeMounts` 把卷挂进容器，两边靠 `name` 关联——名字对不上，Pod 会一直卡在 `ContainerCreating`。
+
+```mermaid
+flowchart TD
+    POD[Pod<br/>最小调度单元<br/>共享网络命名空间与存储卷] --> C1[容器 web04-pod<br/>image: httpd:2.4]
+    POD --> C2["容器 sidecar（可选）<br/>日志/代理/适配器"]
+    POD --> NET[Pod IP<br/>容器间用 localhost 互访]
+    POD --> VOL["volumes<br/>emptyDir / hostPath / PVC"]
+    VOL -->|volumeMounts| C1
+    VOL -->|volumeMounts| C2
+    C1 --> P1[livenessProbe → 失败重启容器]
+    C1 --> P2[readinessProbe → 失败摘 Endpoints]
+    C1 --> P3[startupProbe → 保护慢启动]
+    C1 --> LC[lifecycle: postStart / preStop]
+    POD --> RP[restartPolicy<br/>Pod 级，kubelet 执行]
+```
+
+图解说明：
+
+- 一个 Pod 是「一组共享网络与存储的容器」，它们共用一个 Pod IP，彼此用 `localhost` 通信，这是 sidecar 模式的基础。
+- 探针是**容器级**的，但 `restartPolicy` 是 **Pod 级**的：探针失败只重启那个容器，Pod 本身不会换 IP。
+- 卷先在 `spec.volumes` 声明，再由各容器按 `name` 挂载到不同 `mountPath`，同一个卷可以被多个容器共享。
 
 ## 二、原始带注释 YAML（保留原文）
 
@@ -289,6 +353,54 @@ kubectl get nodes -l zone=node1
 
 调度约束：`requests` 不能大于 `limits`。QoS 等级由 requests/limits 的设置方式决定：所有容器都同时设置且两者相等 → `Guaranteed`；只设置了部分 → `Burstable`；都不设置 → `BestEffort`。QoS 影响内存压力下的驱逐顺序。
 
+```text
+  节点可分配资源（Allocatable）= Capacity − system-reserved − kube-reserved
+
+  requests（保证量，调度时按它预留）        limits（硬上限，运行时强制）
+  ┌──────────────┐                        ┌──────────────────┐
+  │ cpu: 100m    │  调度器看这一段         │ cpu: 500m        │  CPU 超限 → 限流(throttling)
+  │ memory: 32Mi │  保证能拿到             │ memory: 64Mi     │  内存超限 → OOMKill (exit 137)
+  └──────────────┘                        └──────────────────┘
+         └────── 两者之间是「可突发空间」──────┘
+
+  QoS 三档（内存压力下的驱逐顺序：先被杀的排在前面）
+    BestEffort   不写 requests/limits            ← 最先被驱逐
+    Burstable    只写一部分，或 requests < limits  ← 其次
+    Guaranteed   所有容器 requests == limits       ← 最后
+
+  典型坑：只写 limits 不写 requests → requests 默认等于 limits（不是 0）
+          什么都不写 → BestEffort，资源紧张时第一个被踢
+```
+
+图解说明：
+
+- `requests` 是「调度契约」：调度器按它挑节点，kubelet 保证容器至少能拿到这么多；`limits` 是「运行时红线」。
+- CPU 与内存超限的后果不同：CPU 会被限流（进程变慢但还活着），内存会直接被内核 OOM Kill。
+- QoS 决定节点资源紧张时谁先死，所以生产 Pod 一定要写 requests/limits，否则等同于「自愿当炮灰」。
+
+### 3.4.4.1 探针的分工与判定流程
+
+```mermaid
+flowchart TD
+    A[容器启动] --> B{有 startupProbe?}
+    B -->|有| C[startupProbe 探测中<br/>此期间 liveness/readiness 都不生效]
+    C -->|连续成功 successThreshold 次| D[启动完成]
+    C -->|连续失败超过 failureThreshold| E[kubelet 杀死并重启容器]
+    B -->|没有| D
+    D --> F[livenessProbe 周期性探测]
+    D --> G[readinessProbe 周期性探测]
+    F -->|失败 → 重启容器| H[容器重启<br/>Pod IP 不变]
+    G -->|失败 → 摘除流量| I[从 Service Endpoints 移除<br/>容器继续运行]
+    G -->|成功| J[重新加入 Endpoints]
+    F -->|成功| F
+```
+
+图解说明：
+
+- 三种探针的失败后果完全不同：**startup 失败→重启，liveness 失败→重启，readiness 失败→只摘流量不重启**。
+- 判定是「连续 N 次」，不是单次：单次抖动不会触发动作，`failureThreshold` 越大越不敏感。
+- 慢启动应用应该用 `startupProbe` 兜住启动期，而不是把 `livenessProbe.initialDelaySeconds` 调得很大——后者会让「运行中突然卡死」迟迟发现不了。
+
 #### 3.4.5 ports
 
 ```yaml
@@ -369,6 +481,36 @@ kubectl get nodes -l zone=node1
 
 > 经验：K8s 删除 Pod 的流程是「从 Endpoints 摘除 → 执行 preStop → 发送 SIGTERM → 等待宽限期 → SIGKILL」。`preStop` 里的 sleep 是最常见的"等流量摘干净"技巧。
 
+```mermaid
+sequenceDiagram
+    participant U as kubectl delete
+    participant API as apiserver
+    participant EP as Endpoints / EndpointSlice
+    participant K as 节点 kubelet
+    participant C as 容器主进程
+    U->>API: DELETE pod
+    API->>API: 打 deletionTimestamp<br/>宽限期 = terminationGracePeriodSeconds(默认30s)
+    API->>EP: 从 Endpoints 摘除（流量不再进来）
+    API->>K: 通知删除事件
+    K->>C: 执行 lifecycle.preStop（同步，可阻塞）
+    Note over K,C: preStop 里的 sleep 5<br/>就是在这里「等流量摘干净」
+    K->>C: 发送 SIGTERM
+    Note over C: 应用应在此处理收尾：<br/>停止接新请求、排空连接、刷盘
+    alt 在宽限期内正常退出
+        C-->>K: 进程退出
+    else 超时
+        K->>C: SIGKILL 强制结束
+    end
+    K-->>API: 上报 Pod 已终止
+    API->>API: 从 etcd 删除对象
+```
+
+图解说明：
+
+- 「摘 Endpoints」和「发 SIGTERM」是**并行**的，所以应用可能在收到信号后仍收到在途流量——`preStop: sleep` 就是用来覆盖这个窗口的。
+- `preStop` 是同步阻塞的，它消耗的时间**计入** `terminationGracePeriodSeconds`；写太长的 sleep 会挤掉应用自己收尾的时间。
+- 应用如果没处理 SIGTERM（或者 PID 1 是 shell 不转发信号），就会一直等到宽限期结束被 SIGKILL，表现为 `stop` 特别慢。
+
 #### 3.4.8 volumeMounts 与 volumes
 
 ```yaml
@@ -405,6 +547,30 @@ kubectl get nodes -l zone=node1
 | `nfs` / `csi` | 外部存储 / CSI 驱动 |
 
 `hostPath` 支持 `type` 校验（如 `Directory`、`DirectoryOrCreate`、`File`、`FileOrCreate` 等），不写时不做校验，路径不存在会导致挂载失败。
+
+```text
+  spec.volumes（声明：卷从哪来）            spec.containers[].volumeMounts（使用：挂到哪）
+  ┌─────────────────────────────┐          ┌──────────────────────────────┐
+  │ - name: volume              │◄──name──►│ - name: volume               │
+  │   hostPath:                 │   必须   │   mountPath: /data           │
+  │     path: /opt              │   一致   │   readOnly: true            │
+  │     type: DirectoryOrCreate │          │   subPath: （可选，单文件）    │
+  └─────────────────────────────┘          └──────────────────────────────┘
+        │
+        └─ 来源类型可替换：emptyDir / configMap / secret / persistentVolumeClaim / projected / downwardAPI / nfs / csi
+
+  生命周期对比：
+    emptyDir   ：Pod 内共享，容器重启不丢，Pod 删除即清空
+    hostPath   ：跟着节点走，Pod 换节点就找不到数据（强耦合，仅特殊场景用）
+    PVC        ：独立于 Pod，生产标准做法，可扩容/迁移/回收策略
+    configMap  ：文件形式注入，kubelet 会定期同步更新（subPath 挂载除外）
+```
+
+图解说明：
+
+- `volumes` 与 `volumeMounts` 是「定义」与「引用」的关系，靠 `name` 精确对应，写错就卡在 `ContainerCreating`。
+- 一个卷可以被多个容器同时挂载到不同路径，Pod 内容器共享文件就是这么实现的（典型如 sidecar 读主容器日志）。
+- `subPath` 挂载的单文件**不会**随 ConfigMap/Secret 更新而刷新，需要重建 Pod 才会生效——这是配置热更新失效的常见原因。
 
 ## 四、典型示例：完整可运行的 Pod
 
@@ -516,6 +682,40 @@ kubectl delete pod web04-pod
 8. **requests/limits 不要省略**：不写 requests 的 Pod 属于 BestEffort，资源紧张时最先被驱逐。
 9. **裸 Pod 不会被重建**：直接创建的 Pod 挂了就是挂了，需要自愈请用 Deployment（原文的 rc 属于历史对象，新集群应使用 `apps/v1` 的 Deployment）。
 10. **字段随版本变化**：新增字段（如 `startupProbe`、`grpc` 探针、探针级 `terminationGracePeriodSeconds`）在旧集群上不存在，务必用目标集群的 `kubectl explain` 核对。
+
+```mermaid
+flowchart TD
+    A[Pod 状态不是 Running/READY 1/1] --> B{STATUS 是什么?}
+    B -->|Pending| C{有 Events 吗?}
+    C -->|FailedScheduling| D[节点资源不足 / nodeSelector 不匹配<br/>看 describe pod 的 Events]
+    C -->|ContainerCreating 卡住| E[卷挂载失败 / 网络插件异常<br/>name 对不上、hostPath 不存在]
+    B -->|ImagePullBackOff / ErrImagePull| F{镜像名与 tag 对吗?}
+    F -->|不对| G[改 image]
+    F -->|对| H{imagePullPolicy 是什么?}
+    H -->|Never 但本地没镜像| I[预加载镜像到节点或改 IfNotPresent]
+    H -->|Always/IfNotPresent| J[私有仓库缺 imagePullSecrets<br/>或节点连不上 registry]
+    B -->|CrashLoopBackOff| K[kubectl logs --previous<br/>看 Last State 的 Reason]
+    K --> K1{Reason 是什么?}
+    K1 -->|OOMKilled| L[内存超 limits<br/>调大 limits 或修内存泄漏]
+    K1 -->|Error 退出码非 0| M[command/args 写错<br/>或 $(VAR) 未定义被字面量传入]
+    B -->|Running 但 READY 0/1| N[readinessProbe 失败<br/>describe 看探针报错]
+    B -->|频繁重启| O[livenessProbe 过激<br/>改用 startupProbe 或调大 failureThreshold]
+    D --> P[kubectl describe pod 永远是第一站]
+    E --> P
+    G --> P
+    I --> P
+    J --> P
+    L --> P
+    M --> P
+    N --> P
+    O --> P
+```
+
+图解说明：
+
+- 按 STATUS 分叉是最快的路径：每个状态对应的根因范围很窄，`describe pod` 的 Events 段几乎总能给出原始报错。
+- `CrashLoopBackOff` 必须用 `kubectl logs --previous` 看**上一次**的输出，当前容器可能根本没来得及打印。
+- 探针配错导致的「反复重启」和「READY 0/1」是两类问题：前者是 liveness，后者是 readiness，处理方向完全不同。
 
 ## 六、小结
 

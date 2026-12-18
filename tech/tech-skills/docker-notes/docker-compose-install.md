@@ -9,6 +9,8 @@ source: OneNote 本地全文索引导出
 
 Docker-Compose 安装
 
+> **一句话**：新装环境一律装 **v2**（`docker compose`，空格，CLI 插件形式）；原始笔记记录的 v1 手工安装（`curl -L` 下载单文件 → 赋权 → 建软链）已停止维护，仅作复盘参考。
+
 官方网址： https://docs.docker.com/compose/install/
 
 ## 一、背景与是什么
@@ -44,6 +46,53 @@ Compose 是**单机**工具（不是集群编排，跨主机编排是 Swarm / Ku
 | 配置文件 | `docker-compose.yml` | `compose.yaml`（也兼容 `docker-compose.yml`） |
 
 **结论：新装环境一律用 v2。** 原始笔记记录的是 v1 的手工安装方式（`1.25.0` + 下载独立二进制 + 建软链），本篇会完整保留并说明，同时给出 v2 的安装方式。
+
+```mermaid
+flowchart TD
+    A[我要装 Compose] --> B{装的是哪一代?}
+    B -->|新环境 / 2024 之后| C[v2：docker compose 空格]
+    B -->|维护老项目 / 复盘| D[v1：docker-compose 连字符]
+    C --> C1{系统是什么?}
+    C1 -->|Debian / Ubuntu / CentOS / RHEL| C2["apt/yum install docker-compose-plugin"]
+    C1 -->|Windows / macOS / Linux Desktop| C3[装 Docker Desktop<br/>已内置 v2]
+    C1 -->|离线 / 受限网络| C4[手工下载 docker-compose-linux-arch<br/>放进 CLI 插件目录 + chmod +x]
+    D --> D1[curl -L 下载单文件到 /usr/local/bin<br/>chmod +x<br/>可选软链到 /usr/bin]
+    D --> D2[pip3 install docker-compose<br/>新 Python 上常有兼容问题]
+    C2 --> E[验证：docker compose version]
+    C3 --> E
+    C4 --> E
+    D1 --> F[验证：docker-compose --version]
+    D2 --> F
+```
+
+图解说明：
+
+- 选型的第一刀是「哪一代」，它决定了命令写法（空格 vs 连字符）、文件名（小写 `linux` vs 大写 `Linux`）和安装方式。
+- v2 的三种装法里，包管理器最省事，Docker Desktop 零配置，手工下载适用于离线环境。
+- v1 两条路都有坑：手工下载容易漏 `-L` 或拼错文件名，pip 装法在新 Python 上常因依赖版本报错。
+
+### 1.3 v1 与 v2 的包名/命令对照
+
+```text
+                    v1（Python，独立二进制）      v2（Go，Docker CLI 插件）
+  命令               docker-compose              docker compose
+  发布包名           docker-compose-Linux-x86_64  docker-compose-linux-x86_64
+                     （uname -s 大写）            （全小写）
+  安装位置           /usr/local/bin/             /usr/local/lib/docker/cli-plugins/
+                                                 或 ~/.docker/cli-plugins/
+  配置文件           docker-compose.yml          compose.yaml（也兼容旧名）
+  version 字段       必写（v3 / 2.x）             可省略，写了会警告并忽略
+  当前状态           已停止维护                  官方推荐，持续更新
+
+  易混点：两代的包名只有「Linux / linux」大小写之差，装错会得到
+          cannot execute binary file 或 command not found。
+```
+
+图解说明：
+
+- v1 是**独立可执行文件**，所以必须自己管 PATH；v2 是 **Docker CLI 的插件**，所以只要放在 CLI 会搜索的目录里就能被 `docker compose` 找到。
+- 包名的大小写差异是最典型的踩坑点：`uname -s` 在 Linux 上返回大写 `Linux`，v2 的发布包却是小写 `linux`。
+- 两代可以共存（命令不同互不冲突），但同一个 compose 文件在两代之间行为可能有差异，团队内必须统一。
 
 > 版本敏感提醒：Compose 的安装路径、插件目录、YAML 字段（尤其是 `version:` 字段是否还需要写）都在随版本变化，**一切以 `https://docs.docker.com/compose/install/` 与你本机 `docker compose version` 的输出为准**。
 
@@ -112,6 +161,31 @@ chmod +x ~/.docker/cli-plugins/docker-compose
 docker compose version
 ```
 
+```text
+docker CLI 找插件的路径（系统级优先于用户级，具体以版本为准）
+
+  docker compose
+        |
+        +--> 1. /usr/local/lib/docker/cli-plugins/docker-compose      ← 手工安装常用
+        +--> 2. /usr/local/libexec/docker/cli-plugins/docker-compose
+        +--> 3. /usr/lib/docker/cli-plugins/docker-compose            ← 包管理器常装这里
+        +--> 4. /usr/libexec/docker/cli-plugins/docker-compose
+        +--> 5. ~/.docker/cli-plugins/docker-compose                   ← 用户级，免 sudo
+
+  找不到任何一个 → docker: 'compose' is not a docker command
+
+  手工安装三步：
+    curl -L <url> -o <上述任一目录>/docker-compose   # ① -L 必须带，否则下到 HTML
+    chmod +x <目录>/docker-compose                    # ② 用绝对路径，别拼错文件名
+    docker compose version                            # ③ 验证；失败先 file 一下看是不是 HTML
+```
+
+图解说明：
+
+- v2 不是独立命令，而是 `docker` 的子命令，所以「命令找不到」= 插件没放在 CLI 会搜索的目录里。
+- 系统级目录需要 `sudo`，用户级 `~/.docker/cli-plugins/` 不需要——多人共用机器时用用户级更干净。
+- `curl` 少写 `-L` 是最常见故障：GitHub Releases 会 302 到 CDN，拿到的是一个几行的 HTML 跳转页，用 `file <路径>` 一查便知。
+
 ### 2.3 方式三：Docker Desktop
 
 在 Windows / macOS 上，**Docker Desktop 已内置 Compose v2**，装好 Docker Desktop 就有 `docker compose`，无需单独安装。Linux 上如果装了 Docker Desktop 同样自带。
@@ -127,6 +201,33 @@ chmod 777 docker-compse
 
 ln -s /usr/local/bin/docker-compose /usr/bin/docker-compose
 ```
+
+```mermaid
+flowchart TD
+    A[开始装 v1] --> B["① curl -L ... -o /usr/local/bin/docker-compose"]
+    B --> B1{带 -L 了吗?}
+    B1 -->|否| B2[下到的是 HTML 跳转页<br/>后续报 Syntax error<br/>重下并带 -L]
+    B1 -->|是| C[② 赋可执行权限]
+    B2 --> C
+    C --> C1{原笔记写的是 chmod 777 docker-compse}
+    C1 -->|是| C2[文件名拼错 → No such file or directory<br/>权限过大 → 777 不安全<br/>改为 sudo chmod +x /usr/local/bin/docker-compose]
+    C1 -->|否| D[③ 可选：ln -s 到 /usr/bin]
+    C2 --> D
+    D --> D1{/usr/bin 下已存在?}
+    D1 -->|是| D2[ln: File exists<br/>先 ls -l 判断再决定是否删]
+    D1 -->|否| E[④ 验证 docker-compose --version]
+    D2 --> E
+    E --> F{输出正常?}
+    F -->|是| G[安装完成]
+    F -->|Permission denied| C2
+    F -->|cannot execute binary file| H[架构不匹配<br/>核对 uname -m 重下]
+```
+
+图解说明：
+
+- v1 的三步（下载 → 赋权 → 软链）每一步都有一个专属坑：`curl` 漏 `-L`、文件名拼错、`ln` 目标已存在。
+- 原始笔记里的 `chmod 777 docker-compse` 同时踩了两个坑：文件名少了个 `o`（赋权实际没生效），权限 777 又过于宽松。
+- `cannot execute binary file` 基本可以断定是架构不匹配（ARM 机器下了 x86_64 的包），`uname -m` 核对后重下即可。
 
 逐步解析与勘误：
 
@@ -257,6 +358,55 @@ docker compose stop
 
 其中 `myproj` 是**项目名**，默认取 compose 文件所在目录名；`myproj-web-1` 是容器名（`<项目名>-<服务名>-<序号>`）。可以用 `docker compose -p <项目名>` 或环境变量 `COMPOSE_PROJECT_NAME` 覆盖。
 
+```mermaid
+sequenceDiagram
+    participant U as 用户
+    participant C as docker compose
+    participant E as Docker Engine
+    U->>C: docker compose up -d
+    C->>C: 读取 compose.yaml + .env，渲染变量
+    C->>E: 创建网络 myproj_default
+    C->>E: 拉取缺失镜像
+    C->>E: 创建并启动容器 myproj-web-1
+    E-->>C: Started
+    C-->>U: [+] Running 3/3 ✔
+    U->>C: docker compose ps / logs -f web
+    C->>E: 只查询本项目（按项目标签过滤）
+    U->>C: docker compose down
+    C->>E: 停止并删除容器 + 网络
+    Note over C,E: 默认保留命名卷与数据<br/>加 --volumes 才会一起删
+```
+
+图解说明：
+
+- `up` 一次性完成「建网络 → 拉镜像 → 起容器」三件事，`down` 则按相反方向清理，所以项目生命周期只有两条命令。
+- `ps` / `logs` / `exec` 都只作用于**本项目**（Compose 给资源打了项目标签），不会看到同一台机器上别的目录的容器。
+- `down` 默认不动卷，这是刻意的：避免一次误操作连数据库数据一起删掉；要连卷一起删必须显式加 `--volumes`。
+
+### 4.4 命名规则与项目隔离
+
+```text
+  目录 myproj/ + compose.yaml
+        |
+        +-- 项目名  myproj            （默认=目录名，可用 -p / COMPOSE_PROJECT_NAME 覆盖）
+        |
+        +-- 网络    myproj_default    （所有服务自动接入，服务名即 DNS 名）
+        +-- 容器    myproj-web-1      （<项目名>-<服务名>-<序号>）
+        |           myproj-db-1
+        +-- 命名卷  myproj_pgdata     （卷名带项目前缀）
+
+  同一台机器放两个目录：
+    ~/myproj/compose.yaml    → myproj-web-1   ↘
+    ~/otherproj/compose.yaml → otherproj-web-1 ↗  互不干扰
+    （若用 -p 显式指定了相同项目名，两份文件会争抢同一批资源）
+```
+
+图解说明：
+
+- 项目名是所有资源名的前缀，也是 Compose 做「本项目过滤」和「清理」的依据。
+- 目录名天然唯一，所以「一个项目一个目录」是避免资源互相覆盖的最简单做法。
+- 用 `-p` 或 `COMPOSE_PROJECT_NAME` 可以让同一个 compose 文件在同机跑多套（例如 `-p myproj-test`），但要自己保证镜像、端口、卷不冲突。
+
 ### 4.3 v1 写法对照
 
 ```bash
@@ -314,6 +464,34 @@ docker-compose down
     sudo rm /usr/local/lib/docker/cli-plugins/docker-compose
     rm ~/.docker/cli-plugins/docker-compose
     ```
+
+```mermaid
+flowchart TD
+    A[Compose 装完用不了] --> B{报错文本是什么?}
+    B -->|docker: 'compose' is not a docker command| C{插件装了吗?}
+    C -->|没装| D[apt/yum install docker-compose-plugin<br/>或手工放进 cli-plugins 目录]
+    C -->|装了| E["ls -l /usr/local/lib/docker/cli-plugins/<br/>确认文件名与可执行权限"]
+    B -->|docker-compose: command not found| F[装的是 v1 且 PATH 里没有 /usr/local/bin<br/>检查 echo $PATH 或建软链]
+    B -->|Permission denied| G["sudo chmod +x /usr/local/bin/docker-compose<br/>（注意别写成 docker-compse）"]
+    B -->|Syntax error: '(' unexpected| H[下到的是 HTML<br/>curl 漏了 -L<br/>file 一下确认后重下]
+    B -->|cannot execute binary file| I[架构不匹配<br/>uname -m 核对后重下对应包]
+    B -->|curl: command not found| J[yum/apt 装 curl，或改用 wget -O]
+    B -->|ln: File exists| K[ls -l /usr/bin/docker-compose<br/>确认是残留后删除重建]
+    D --> L[验证 docker compose version]
+    E --> L
+    F --> L
+    G --> L
+    H --> L
+    I --> L
+    J --> L
+    K --> L
+```
+
+图解说明：
+
+- 九成问题靠报错文本就能定位，所以第一步永远是「把完整报错读清楚」，而不是重装一遍。
+- `command not found` 与 `is not a docker command` 指向不同代：前者是 v1 的 PATH 问题，后者是 v2 的插件目录问题。
+- `Syntax error` / `cannot execute binary file` 都属于「下载环节出错」，先 `file` 看文件类型再决定重下还是换架构。
 
 ## 六、小结
 

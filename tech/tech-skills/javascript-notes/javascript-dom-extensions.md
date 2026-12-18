@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # JavaScript<DOM 扩展>
 
+> **一句话**：DOM 扩展走过「私有实现 → 事实标准 → 写入规范」三步，学习时要分清哪些已经标准化（`querySelector*`、`classList`、`dataset`）、哪些仍是带前缀或行为不一的私有实现（`document.all`、部分滚动 API）。
+
 ## 一、背景：为什么会有「DOM 扩展」
 
 尽管 DOM 作为 API 已经非常完善了，但为了实现更多的功能，仍然会有一些标准或专有的扩展。2008 年之前，浏览器中几乎所有的 DOM 扩展都是专有的。此后，W3C 着手将一些已经成为事实标准的专有扩展标准化并写入规范当中。
@@ -21,6 +23,22 @@ source: OneNote 本地全文索引导出
 | 元素遍历 | `firstElementChild`、`nextElementSibling` 等 | 已标准化 |
 | HTML5 扩展 | `getElementsByClassName()`、`classList`、`dataset`、`innerHTML` 等 | 已标准化 |
 | 专有扩展 | `children`、`contains()`、`innerText`、`outerHTML`、`scrollIntoView()` 等 | 部分标准化、部分仍私有 |
+
+```mermaid
+flowchart LR
+    A[某家浏览器先造一个私有 API<br/>可能带前缀] --> B{其他浏览器跟进吗?}
+    B -->|是 形成事实标准| C[W3C 或 WHATWG 写入规范<br/>前缀被去掉 行为被统一]
+    B -->|否| D[停留在私有<br/>只在特定浏览器可用]
+    C --> E[可放心使用<br/>querySelector classList dataset]
+    D --> F[需要兼容分支或避免依赖<br/>document.all scrollByLines]
+    D -.部分后来被收编.-> C
+```
+
+图解说明：
+
+- 这条链解释了 DOM 扩展的「出身」：今天用得最顺手的 API，几乎都是当年某家浏览器的私有实现。
+- 走到「写入规范」这一格的可以放心用；停在「私有」那一格的要么写兼容分支，要么干脆别用。
+- 判断某 API 处在哪一格，最实用的办法是查 MDN 的兼容表 + 在目标浏览器上实测，而不是看它名字像不像标准。
 
 ## 二、选择符 API（Selectors API）
 
@@ -66,6 +84,23 @@ console.log(still.length);  // 与原来相同
 ```
 
 **输出说明**：往列表里追加一个 `<li>` 之后，动态集合的长度加 1，静态集合的长度保持不变。这一特性让 `querySelectorAll()` 在「边遍历边修改」的场景下更安全。
+
+```mermaid
+flowchart TD
+    A[查询一组元素] --> B{用哪种 API?}
+    B -->|getElementsByTagName<br/>getElementsByClassName<br/>children| C[动态集合 HTMLCollection]
+    B -->|querySelectorAll| D[静态集合 NodeList]
+    C --> C1[内部只是一个查询条件<br/>每次读取都重新匹配 DOM]
+    C1 --> C2[DOM 变化后 length 自动跟着变<br/>边遍历边删除会漏元素或死循环]
+    D --> D1[查询瞬间的快照<br/>之后不再跟随 DOM]
+    D1 --> D2[遍历时修改 DOM 是安全的<br/>但拿到的元素可能已经不在文档里]
+```
+
+图解说明：
+
+- 动态集合「记的是查询条件」，静态集合「记的是查询结果」，这是两者一切差异的根源。
+- 边遍历边删除元素时，动态集合的下标会错位（典型 bug：删不干净或跳项），静态集合则不会。
+- 静态集合也不是万能的：元素被移除后引用仍在手里，访问它的属性要注意是否还有效。
 
 **性能提示**：选择符 API 的底层是 CSS 引擎，对于「频繁查询同一个结果」的场景，最好把结果缓存起来；不要在循环里反复调用 `querySelectorAll()`。
 
@@ -140,6 +175,36 @@ console.log(ul.lastElementChild.nextElementSibling); // null
 **输出说明**：`childNodes.length` 因空白文本节点而偏大，`childElementCount` 精确等于 3；遍历到最后一项时 `nextElementSibling` 为 `null`，可作为循环终止条件。
 
 **遍历所有子元素的推荐写法**：
+
+```text
+childNodes 与 children 看到的不是同一个世界
+
+  <ul id="list">
+    <li>item 1</li>
+    <li>item 2</li>
+    <li>item 3</li>
+  </ul>
+
+  childNodes（什么都算）          children / 元素遍历属性（只认元素）
+  ┌──────────────────────┐       ┌──────────────────────┐
+  │ #text "\n  "         │  ──►  │ （跳过）              │
+  │ LI  item 1           │  ──►  │ LI  item 1           │
+  │ #text "\n  "         │  ──►  │ （跳过）              │
+  │ LI  item 2           │  ──►  │ LI  item 2           │
+  │ #text "\n  "         │  ──►  │ （跳过）              │
+  │ LI  item 3           │  ──►  │ LI  item 3           │
+  │ #text "\n"           │  ──►  │ （跳过）              │
+  └──────────────────────┘       └──────────────────────┘
+     length = 7                      length = 3
+
+  缩进换行 → 空白文本节点 → 长度随排版变化，这是无数「数量对不上」的来源
+```
+
+图解说明：
+
+- 空白文本节点是 HTML 排版的副产品：同一份 DOM 逻辑结构，格式化方式不同，`childNodes.length` 就不同。
+- `children`、`childElementCount`、`firstElementChild` 等「只认元素」的属性正是为了消掉这个不确定性。
+- 判断是否到了末尾时用 `nextElementSibling === null`，比用 `childNodes` 下标可靠得多。
 
 ```js
 var child = ul.firstElementChild;
@@ -295,6 +360,30 @@ console.log(div.getAttribute("data-my-color"));// "red"
 
 **关键映射规则**：特性名是**短横线命名（kebab-case）**，属性名是**驼峰命名（camelCase）**。`data-app-id` 对应 `dataset.appId`，`data-my-color` 对应 `dataset.myColor`。赋值给 `dataset` 的属性也会写回到 DOM 的特性上，因此 `getAttribute()` 能读到。
 
+```text
+dataset 的双向映射
+
+  HTML 特性（kebab-case）        JS 属性（camelCase）
+  ─────────────────────────  ──►  ─────────────────────────
+  data-app-id                ◄──►  dataset.appId
+  data-my-color              ◄──►  dataset.myColor
+  data-created               ◄──►  dataset.created
+
+  规则：去掉 data- 前缀 → 短横线后首字母大写 → 合并成驼峰
+  反向：驼峰遇到大写字母 → 插入短横线并转小写 → 加回 data- 前缀
+
+  三条约束
+    1) 值永远是字符串：dataset.count 读出来是 "3" 不是 3
+    2) 赋值会同步写回特性，getAttribute 能读到
+    3) 内容出现在 HTML 源码里 → 不要放敏感信息
+```
+
+图解说明：
+
+- 映射是**双向且自动**的，所以既可以直接写特性，也可以改 `dataset` 属性，两边保持一致。
+- 值永远是字符串是常见坑：比较、运算前要自己 `Number()` / `parseInt()`。
+- 它本质是「把数据挂在 DOM 上」，因此会随 HTML 一起被看到，不适合放密钥或用户隐私。
+
 **注意**：`dataset` 的值始终是**字符串**；不要在 `data-` 里放敏感信息（它会出现在 HTML 源码里）；`dataset` 在 IE10 及更早版本不支持（IE11 起支持）。老代码常见做法是直接用 `getAttribute("data-xxx")`。
 
 ### 4.6 插入标记：`innerHTML`、`outerHTML`、`insertAdjacentHTML()`
@@ -367,6 +456,31 @@ div.insertAdjacentHTML("afterend",    "<p>之后</p>");
 **输出说明**：执行后 `#myDiv` 前后各多一个 `<p>`，内部在原有内容的前后各多一个 `<p>`，而原有的 `<p>原有内容</p>` 保持不变（`innerHTML` 写法会把原有内容整体重写）。
 
 **同族方法**：`insertAdjacentElement(position, element)` 与 `insertAdjacentText(position, text)`，语义相同但插入的是元素节点 / 纯文本（后者天然避免 XSS）。
+
+```text
+insertAdjacentHTML 的四个落点（对照元素自身）
+
+            beforebegin
+                 │
+        ┌────────▼─────────┐
+        │     元素自身      │
+        │  ┌─────────────┐ │
+ afterbegin│  原有内容    │ │ beforeend
+        │  └─────────────┘ │
+        └──────────────────┘
+                 │
+             afterend
+
+  beforebegin / afterend  → 作为元素的前后同胞，落在元素外面
+  afterbegin / beforeend  → 落在元素内部的最前 / 最后
+  四个位置都不会重写原有内容 —— 这正是它比 innerHTML += 高效的原因
+```
+
+图解说明：
+
+- 四个位置围绕「元素自身」分成两类：带 `begin`/`end` 且指向外部的是同胞位置，指向内部的是子节点位置。
+- 与 `innerHTML +=` 的本质差别：后者要把整棵子树重新解析再写回，前者只插入新增的一小段。
+- 同样接收 HTML 字符串，因此**同样有 XSS 风险**；插入纯文本请改用 `insertAdjacentText()`。
 
 ### 4.7 滚动
 
@@ -508,6 +622,25 @@ console.log(d.innerText);     // "Hello world"（不含 script 内容）
 **输出说明**：`textContent` 把 `<script>` 里的文本也一并返回，`innerText` 只返回渲染出来的文字。
 
 **实践建议**：写入纯文本时优先用 `textContent`（性能好、语义清晰、无 XSS 风险）；需要「所见即所得」的文本提取时才用 `innerText`，并注意它在旧版 Firefox 中不支持，需要 `textContent` 兜底：
+
+```mermaid
+flowchart TD
+    A[要往页面里写内容] --> B{内容来自用户或第三方?}
+    B -->|是 不可信| C{需要保留 HTML 结构吗?}
+    C -->|不需要| D[textContent 或 insertAdjacentText<br/>纯文本 天然无 XSS]
+    C -->|需要| E[先做净化 白名单标签与属性<br/>再写入 innerHTML]
+    B -->|否 自己生成的固定片段| F{只插入一小段还是整体替换?}
+    F -->|只插入| G[insertAdjacentHTML<br/>不重写整棵子树]
+    F -->|整体替换| H[innerHTML<br/>注意旧子节点事件与引用会丢]
+    D --> I[不要用 innerHTML 拼用户输入]
+    E --> I
+```
+
+图解说明：
+
+- 这棵树的第一个分叉是**安全性**，而不是性能：不可信内容默认走纯文本路径，需要保留结构时必须先净化。
+- `textContent` 与 `innerText` 的差别是「读的是 DOM 文本」还是「读的是渲染结果」，写入纯文本时优先选 `textContent`。
+- `innerHTML` 插入的 `<script>` 不会执行，但 `onerror`、`onload` 之类的事件属性会执行——这是「为什么过滤了 script 标签还是被 XSS」的常见答案。
 
 ```js
 function getInnerText(element) {

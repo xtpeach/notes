@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # JavaScript<BOM>
 
+> **一句话**：BOM 就是「JavaScript 操作浏览器外壳」的接口层——核心是兼任全局对象的 `window`，其余能力分散在 `location`、`navigator`、`screen`、`history` 四个对象上。
+
 ## 一、BOM 是什么
 
 ECMAScript 是 JavaScript 的核心，但如果要在 Web 中使用 JavaScript，那么 BOM（浏览器对象模型）则无疑才是真正的核心。BOM 提供了很多对象，用于访问浏览器的功能，这些功能与任何网页内容无关。多年来，缺少事实上的规范导致 BOM 既有意思又有问题，因为浏览器提供商会按照各自的想法随意去扩展它。于是，浏览器之间共有的对象就成为了事实上的标准。这些对象在浏览器中得以存在，很大程度上是由它们提供了与浏览器的互操作性。W3C 为了把浏览器中 JavaScript 最基本的部分标准化，已经将 BOM 的主要方面纳入了 HTML5 的规范中。
@@ -22,6 +24,55 @@ ECMAScript 是 JavaScript 的核心，但如果要在 Web 中使用 JavaScript�
 | `history` | 会话历史记录的前进/后退 |
 
 BOM 没有统一的正式规范（DOM 有 W3C 规范），它的形态是「各家浏览器都这么做，于是成为事实标准」，因此**跨浏览器差异是 BOM 最大的坑**——本篇大量内容就是在讲如何绕开这些差异。
+
+```mermaid
+mindmap
+  root((window 对象))
+    双重身份
+      浏览器窗口接口
+      ECMAScript 全局对象
+        var 声明即 window 属性
+        parseInt 等全局函数
+        this 默认指向 window
+    窗口关系
+      top 最外层窗口
+      parent 直接上层
+      self 等于 window
+      frames 框架集合
+    位置与尺寸
+      screenLeft screenTop
+      screenX screenY
+      innerWidth innerHeight
+      outerWidth outerHeight
+      moveTo moveBy
+      resizeTo resizeBy
+    导航
+      open 返回新窗口引用
+      close 关闭弹出窗口
+      opener 打开它的窗口
+      closed 是否已关闭
+    定时
+      setTimeout clearTimeout
+      setInterval clearInterval
+    系统对话框
+      alert
+      confirm
+      prompt
+      print find
+    挂载的子对象
+      location
+      navigator
+      screen
+      history
+      document 属于 DOM
+```
+
+图解说明：
+
+- `window` 的双重身份是理解一切的前提：**顶层对象 + 全局对象**，所以全局变量就是它的属性，全局函数就是它的方法。
+- BOM 的四个子对象是「分工」而非「层级」：`location` 管 URL 与导航，`navigator` 管环境信息，`screen` 管屏幕，`history` 管会话历史。
+- `document` 虽然挂在 `window` 下，但它属于 **DOM** 体系，有 W3C 规范；BOM 的其余部分长期是「事实标准」，所以差异大。
+- 记忆顺序可以按「**窗口 → 位置尺寸 → 导航 → 定时 → 对话框 → 子对象**」，正好也是本篇的章节顺序。
 
 ## 二、window 对象
 
@@ -135,6 +186,39 @@ var newValue = window.oldValue;
 
 所有这些对象都是 window 对象的属性，可以通过 `window.parent`、`window.top` 等形式来访问。同时，这也意味着可以将不同层次的 window 对象连缀起来，例如 `window.parent.parent.frames[0]`。
 
+```text
+框架层级与 window 引用关系（第二个框架集示例）
+
+  top（最外层窗口，永远指向它）
+  ┌────────────────────────────┬────────────────────────────┐
+  │ topFrame                  │ rightFrame（内嵌框架集）     │
+  │ window / self             │ parent === top              │
+  │ parent === top            │ ┌───────────┬───────────┐   │
+  │ frames[0]                 │ │ redFrame  │ blueFrame │   │
+  │                           │ │ parent →  │ parent →  │   │
+  │                           │ │ rightFrame│ rightFrame│   │
+  │                           │ └───────────┴───────────┘   │
+  └────────────────────────────┴────────────────────────────┘
+
+  在 redFrame 里写代码时：
+    self / window  → redFrame 自己的 window
+    parent         → rightFrame
+    top            → 最外层窗口（跨两层直接到顶）
+    top.frames[0]  → topFrame
+
+  没有框架时：parent === top === self === window（四者合一）
+  索引顺序：frames 按「从左到右、从上到下」编号；也可用 name 访问
+```
+
+图解说明：
+
+- `self` 永远等于当前 `window`，`parent` 是**直接上一层**，`top` 是**最外层**——三层引用只是「方便跳层」，不代表包含关系。
+- 因为 `parent` 可能等于 `top`，所以跨框架访问顶层资源时**一律用 `top`**，不要用 `parent`（否则层级一变就失效）。
+- 每个框架都是**独立的 Global 对象**，各有一套原生构造函数，`top.Object !== top.frames[0].Object`——跨框架对象做 `instanceof` 会返回 `false`。
+- HTML5 已废弃 `frameset`/`frame`，今天跨窗口通信请用 `postMessage()`，而不是这套 `parent.frames[...]` 访问链。
+
+
+
 **注意**：在使用框架的情况下，浏览器中会存在多个 Global 对象。在每个框架中定义的全局变量会自动成为该框架中 window 对象的属性。由于每个 window 对象都包含原生类型的构造函数，因此每个框架都有一套自己的构造函数，这些构造函数一一对应，但并不相等。例如，`top.Object` 并不等于 `top.frames[0].Object`。这个问题会影响到对跨框架传递的对象使用 `instanceof` 操作符——跨框架的 `instanceof` 可能返回 `false`，这是排查「同一个对象为什么类型判断失败」时的经典原因。
 
 ### 2.3 窗口位置
@@ -207,6 +291,39 @@ if (typeof pageWidth != "number") {
 由于与桌面浏览器间存在这些差异，最好是先检测一下用户是否在使用移动设备，然后再决定使用哪个属性。
 
 **注意**：有关移动设备视口的话题比较复杂，有很多非常规的情形，也有各种各样的建议；移动端视口行为与设备、浏览器版本密切相关，具体以目标环境实测为准。
+
+```text
+屏幕 / 窗口 / 视口 / 文档 四个尺寸的关系
+
+  整个屏幕 screen.width × screen.height（availWidth/Height 扣掉任务栏）
+  ┌──────────────────────────────────────────────────────────┐
+  │  浏览器窗口 outerWidth × outerHeight                       │
+  │  ┌────────────────────────────────────────────────────┐  │
+  │  │ 标签栏 / 地址栏 / 工具栏 / 书签栏                    │  │
+  │  ├────────────────────────────────────────────────────┤  │
+  │  │ 视口 innerWidth × innerHeight                      │  │
+  │  │  ┌──────────────────────────────────────────────┐  │  │
+  │  │  │ document.documentElement.clientWidth/Height   │  │  │
+  │  │  │ 去掉滚动条后的可视区域（布局计算用它）          │  │  │
+  │  │  └──────────────────────────────────────────────┘  │  │
+  │  │  ↕ 文档总高度 scrollHeight 可能远大于视口          │  │
+  │  └────────────────────────────────────────────────────┘  │
+  │  状态栏                                                   │
+  └──────────────────────────────────────────────────────────┘
+  ▲ screenLeft / screenTop（或 screenX / screenY）= 窗口距屏幕左上的距离
+
+  可靠性排序（跨浏览器）：
+    视口大小  innerWidth / clientWidth      ✓ 稳定可用
+    窗口大小  outerWidth / outerHeight      ✗ 各家定义不同
+    窗口位置  screenLeft / screenX          ✗ 语义不一致
+```
+
+图解说明：
+
+- 四个尺寸的包含关系是**屏幕 ⊃ 窗口 ⊃ 视口 ⊃ 可视文档区域**，一层比一层小。
+- 实践中唯一稳定可依赖的是**视口大小**：`window.innerWidth/innerHeight`，老环境用 `documentElement.clientWidth`（标准模式）或 `body.clientWidth`（混杂模式）兜底。
+- `outerWidth` 在不同浏览器里含义不同（窗口尺寸 vs 视口尺寸），`screenLeft` 与 `screenX` 也有「含工具栏 / 不含工具栏」的差别，因此不要拿它们做精确计算。
+- `document.documentElement.clientWidth` 会**扣掉滚动条宽度**，`window.innerWidth` 通常不扣——做全屏布局时这个差值会造成横向溢出。
 
 另外，使用 `resizeTo()` 和 `resizeBy()` 方法可以调整浏览器窗口的大小。这两个方法都接收两个参数，其中 `resizeTo()` 接收浏览器窗口的新宽度和新高度，而 `resizeBy()` 接收新窗口与原窗口的宽度和高度之差。来看下面的例子：
 
@@ -355,6 +472,36 @@ if (blocked) {
 
 在任何情况下，以上代码都可以检测出调用 `window.open()` 打开的弹出窗口是不是被屏蔽了。但要注意的是，检测弹出窗口是否被屏蔽只是一方面，它并不会阻止浏览器显示与被屏蔽的弹出窗口有关的消息。
 
+```mermaid
+sequenceDiagram
+    participant U as 用户
+    participant P as 父窗口 window
+    participant C as 弹出窗口 wroxWin
+    U->>P: 点击按钮（必须有用户手势）
+    P->>C: window.open(url, "wroxWindow", "width=400,height=400")
+    alt 被浏览器内置屏蔽程序拦截
+        C-->>P: 返回 null
+        P->>P: if (wroxWin == null) blocked = true
+    else 被扩展/安全软件拦截
+        C-->>P: 抛出异常
+        P->>P: catch (ex) blocked = true
+    else 打开成功
+        C-->>P: 返回新窗口引用
+        P->>P: wroxWin.opener === window
+        C->>P: 弹窗内可反向访问 opener
+        P->>C: wroxWin.resizeTo(500, 500) / moveTo(...)
+        P->>C: wroxWin.close()
+        P->>P: wroxWin.closed === true（引用仍在）
+    end
+```
+
+图解说明：
+
+- 两条引用是**单向**的：弹窗里有 `opener` 指回父窗口，父窗口手里只有 `open()` 的返回值；浏览器**不记录**一个窗口打开过哪些弹窗，需要自己维护。
+- 能否打开弹窗取决于**用户手势**：页面加载过程中直接调用 `window.open()` 多半会被拦截，返回 `null` 或抛错。
+- 弹窗被关闭后引用**不会失效**，但除了读 `closed` 之外基本没用了，判断存活必须先看 `closed`。
+- 把 `opener` 设为 `null` 可切断联系，让新标签页在独立进程中运行（Chrome 的做法），但**断开后无法恢复**。
+
 ### 2.6 间歇调用和超时调用
 
 JavaScript 是单线程语言，但它允许通过设置超时值和间歇时间值来调度代码在特定的时刻执行。前者是在指定的时间过后执行代码，而后者则是每隔指定的时间就执行一次代码。
@@ -432,6 +579,44 @@ setTimeout(incrementNumber, 500);
 
 可见，在使用超时调用时，没有必要跟踪超时调用 ID，因为每次执行代码之后，如果不再设置另一次超时调用，调用就会自动停止。一般认为，使用超时调用来模拟间歇调用是一种最佳模式。在开发环境下，很少使用真正的间歇调用，原因是后一个间歇调用可能会在前一个间歇调用结束之前启动。而像前面实例中那样使用超时调用，则完全可以避免这一点。所以，最好不要使用间歇调用。
 
+```mermaid
+sequenceDiagram
+    participant T as 定时器队列
+    participant S as JS 主线程（调用栈）
+    participant Q as 任务队列
+    T->>Q: 0ms 到期，回调入队
+    Note over S: 主线程正在执行长任务（同步代码）
+    Q-->>S: 等主线程空闲后才执行
+    S->>S: 执行回调（可能再次 setTimeout 自我调度）
+    S->>T: 注册下一次 setTimeout(fn, 500)
+    T->>Q: 500ms 后回调再次入队
+    Note over T,Q: 延迟是「至少这么久」，不是精确时刻
+```
+
+图解说明：
+
+- 定时器回调**不会打断正在执行的同步代码**，它只是到点后进入任务队列，等调用栈清空（以及页面渲染）之后才执行。
+- 所以 `setTimeout(fn, 0)` 并不等于「立刻执行」，只等于「尽快、但排在当前同步代码之后」；主线程忙时会明显延后。
+- `setInterval` 按固定间隔往队列里塞回调，**不会等上一个执行完**；如果回调耗时超过间隔就会堆积、连续触发。
+- 用 `setTimeout` 自我调度（每次执行完再注册下一次）可以保证「上一个完成之后才开始计时」，是推荐的周期性任务写法。
+
+```text
+setInterval（可能堆积）              setTimeout 自我调度（不会堆积）
+ 时间轴 ─────────────────►          时间轴 ─────────────────►
+ |a1|  |a2|    |a3|                  |a1|      |a2|      |a3|
+  ↑   ↑        ↑                      ↑         ↑         ↑
+  固定 500ms 间隔，a3 可能在            每次执行完才开始计时，
+  a2 还没跑完时就入队                   间隔 = 耗时 + 500ms
+```
+
+图解说明：
+
+- 左图的风险是「回调耗时 > 间隔」时任务叠加，容易造成页面卡顿甚至雪崩；右图天然排队，不会叠加。
+- 自我调度还有一个好处：取消只需不再注册下一次，不需要保存 ID（但要中途取消时仍需 `clearTimeout`）。
+- 无论哪种写法，定时器在页面卸载时都会被清掉；需要跨页面存活请用 Worker 或服务端。
+
+
+
 ### 2.7 系统对话框
 
 浏览器通过 `alert()`、`confirm()` 和 `prompt()` 方法可以调用系统对话框向用户显示消息。系统对话框与在浏览器中显示的网页没有关系，也不包含 HTML。它们的外观由操作系统及（或）浏览器设置决定，而不是由 CSS 决定。此外，通过这几个方法打开的对话框都是**同步和模态**的。也就是说，显示这些对话框的时候代码会停止执行，而关掉这些对话框代码又恢复执行。
@@ -495,6 +680,28 @@ location 是最有用的 BOM 对象之一，它提供了与当前窗口中加载
 | port | `"8080"` | 返回 URL 中指定的端口号。如果 URL 中不包含端口号，则这个属性返回空字符串 |
 | protocol | `"http:"` | 返回页面使用的协议。通常是 `http:` 或 `https:` |
 | search | `"?q=javascript"` | 返回 URL 的查询字符串。这个字符串以问号开头 |
+
+```text
+URL 拆解成 location 的各个属性
+
+  http://www.wrox.com:8080/WileyCDA/?q=javascript#contents
+  └─┬─┘   └────┬─────┘ └┬─┘ └───┬────┘ └─────┬─────┘ └───┬────┘
+   protocol   hostname   port   pathname     search       hash
+   "http:"   "www.wrox.com" "8080" "/WileyCDA/" "?q=javascript" "#contents"
+
+  host = hostname + ":" + port  →  "www.wrox.com:8080"（无端口时省略冒号）
+  href = 上面整条 URL            →  location.toString() 也返回它
+
+  读：任何属性都只是「当前 URL 的一部分」，可随时读取
+  写：除 hash 外，赋值任一属性都会触发整页跳转并新增一条历史记录
+```
+
+图解说明：
+
+- 拆分规则很直观：**协议 → 主机名 → 端口 → 路径 → 查询串 → 哈希**，`host` 是「主机名 + 端口」的组合，`href` 是整体。
+- 端口没写时 `port` 返回空字符串（不是 `80`），所以判断是否默认端口不能靠 `port === "80"`。
+- 只有 `hash` 的赋值**不会重新加载页面**（只会新增一条历史记录），这是前端 hash 路由的基础。
+- `window.location` 与 `document.location` 是**同一个对象**，通过任一路径访问结果一致。
 
 ### 3.1 查询字符串参数
 
@@ -612,9 +819,56 @@ location.reload(true);  // 重新加载（从服务器重新加载）
 
 位于 `reload()` 调用之后的代码可能会也可能不会执行，这要取决于网络延迟或系统资源等因素。为此，最好将 `reload()` 放在代码的最后一行。
 
+```mermaid
+flowchart TD
+    A[要改变浏览器位置] --> B{要回到原页面吗?}
+    B -->|要保留后退能力| C["location.assign(url)<br/>= location.href = url<br/>= window.location = url"]
+    B -->|不要回退，如登录后跳转| D["location.replace(url)"]
+    B -->|只换锚点，不重载| E["location.hash = '#xxx'"]
+    B -->|重新加载当前页| F{"强制从服务器拿?"}
+    C --> G["历史记录 +1<br/>整页重新加载"]
+    D --> H["不新增历史记录<br/>后退按钮不可回到本页"]
+    E --> I["不重新加载页面<br/>但历史记录 +1"]
+    F -->|否| J["location.reload()<br/>可能走缓存"]
+    F -->|是| K["location.reload(true)<br/>从服务器重新加载"]
+    J --> L[建议放在代码最后一行]
+    K --> L
+```
+
+图解说明：
+
+- 三种跳转里只有 `replace()` **不产生历史记录**——用于登录跳转、错误页替换，避免用户后退回到「已失效」的页面。
+- `assign()` 与直接给 `location.href`、`window.location` 赋值完全等价，最常用的写法反而是最短的 `location.href = url`。
+- 只有 `hash` 赋值不重载页面，因此 hash 路由不会丢失页面状态；`search`、`pathname`、`hostname`、`port` 都会整页跳转。
+- `reload()` 之后的代码可能执行也可能不执行（取决于网络与资源），所以要放在最后一行。
+
 ## 四、navigator 对象
 
 `navigator` 对象提供了关于浏览器本身的信息，最常见的用途是**能力检测**（检测某个功能是否存在），而**不是**浏览器嗅探（根据 `userAgent` 字符串判断厂商）。能力检测更可靠，因为同一厂商的不同版本能力差异很大。
+
+```mermaid
+flowchart TD
+    A[需要判断运行环境] --> B{是判断「能不能做」吗?}
+    B -->|是| C[能力检测]
+    B -->|否，只想知道厂商/版本| D[浏览器嗅探]
+    C --> C1["typeof window.API !== 'undefined'"]
+    C1 --> C2["✓ 结论与厂商无关<br/>✓ 同一厂商不同版本也能正确区分"]
+    C2 --> C3{有特性但行为不同?}
+    C3 -->|是| C4["再做一层行为探测<br/>或用 try-catch 实测"]
+    C3 -->|否| C5[直接使用]
+    D --> D1["解析 navigator.userAgent"]
+    D1 --> D2["✗ UA 可被伪造或精简<br/>✗ 版本分支越堆越多<br/>✗ 新版本出现即失效"]
+    D2 --> D3[仅用于统计/降级提示<br/>不作为功能开关]
+```
+
+图解说明：
+
+- 能力检测问的是「**这个 API 在不在**」，浏览器嗅探问的是「**你是谁**」；前者直接对应代码需求，后者需要维护一堆版本分支。
+- `userAgent` 会被精简、伪造（UA Client Hints 正是为此而生），因此**不要**拿它做功能开关。
+- 某些能力「存在但行为不同」（如老版本 API 存在却缺参数），此时最稳的是**实际调用一次**并用 `try-catch` 兜底。
+- 嗅探唯一还算合理的用途是统计与「建议升级浏览器」提示，不参与业务逻辑判断。
+
+
 
 ### 4.1 检测插件
 
@@ -758,6 +1012,40 @@ history.go("http://www.wrox.com"); // 跳到最近一次访问过的该地址（
 ```
 
 `history` 对象保存着用户访问过的页面记录，可以用于实现「返回上一页」。注意出于安全与隐私考虑，脚本不能读取历史记录中具体的 URL，只能做相对跳转。另外，随着 History API 的普及，现在也可以用 `history.pushState()` / `replaceState()` 配合 `popstate` 事件，在不刷新页面的前提下改写地址栏并维护历史栈。
+
+```text
+history 会话栈与「指针」模型
+
+  栈（只能看到长度，看不到具体 URL）
+  ┌──────────────┬──────────────┬──────────────┬──────────────┐
+  │ 页面 A       │ 页面 B       │ 页面 C       │ 页面 D       │
+  └──────────────┴──────────────┴──────────────┴──────────────┘
+        ▲                                            ▲
+   history.go(-2)                              当前位置（指针）
+   back() = go(-1)                             forward() = go(1)
+
+  length = 4    ← 只是数量，不泄露 URL（隐私限制）
+
+  三种改变方式对栈的影响
+  ┌────────────────────────┬──────────────┬────────────────────────┐
+  │ 操作                   │ 是否新增记录 │ 是否刷新页面           │
+  ├────────────────────────┼──────────────┼────────────────────────┤
+  │ location.assign / href │ ✓ 新增       │ ✓ 整页加载             │
+  │ location.replace       │ ✗ 替换当前   │ ✓ 整页加载             │
+  │ history.pushState      │ ✓ 新增       │ ✗ 不刷新（地址栏改变） │
+  │ history.replaceState   │ ✗ 替换当前   │ ✗ 不刷新               │
+  │ location.hash = '#x'   │ ✓ 新增       │ ✗ 不刷新               │
+  └────────────────────────┴──────────────┴────────────────────────┘
+```
+
+图解说明：
+
+- 只能**相对跳转**（`back` / `forward` / `go(n)`），脚本读不到历史里的具体 URL——这是浏览器的隐私边界。
+- `history.length` 只说明「栈里有几条」，不代表当前页是第几条（前进方向的条目也算在内）。
+- `pushState` / `replaceState` 改地址栏但**不刷新页面**，是现代单页应用路由的基础；配合 `popstate` 事件处理前进后退。
+- `location.replace()` 与 `history.replaceState()` 都「不留痕」，区别是前者会整页重新加载。
+
+
 
 ## 六、常见问题与注意事项
 

@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # JavaScript<高级程序设计>
 
+> **一句话**：这本书把 JavaScript 拆成「语言机制」（第 1～7 章）与「浏览器宿主」（第 8～25 章）两条线；前者决定代码上限，后者决定能不能真正和页面打交道。
+
 ## 一、背景与定位
 
 本篇是对《JavaScript 高级程序设计》（Professional JavaScript for Web Developers）全书知识体系的整理。原始笔记按章节顺序记录了每一章的简介，本篇在此基础上把全书串成一条完整的学习主线，并补充每章的核心概念、关键 API 与实践要点，作为查漏补缺和复习的索引。
@@ -15,6 +17,29 @@ source: OneNote 本地全文索引导出
 
 - **语言本身**：语法、类型、作用域、引用类型、面向对象、函数表达式、闭包、继承；
 - **宿主环境**：BOM、DOM、事件、表单、Canvas、HTML5 API、Ajax、客户端存储。
+
+```mermaid
+flowchart TD
+    A["浏览器中的 JavaScript"] --> B["ECMAScript<br/>语言规范（ECMA-262）"]
+    A --> C["DOM<br/>W3C 标准：文档节点树"]
+    A --> D["BOM<br/>无统一标准：window / location / navigator / history"]
+    B --> B1["语法与类型"]
+    B --> B2["作用域与内存"]
+    B --> B3["引用类型"]
+    B --> B4["对象、原型、继承"]
+    B --> B5["函数表达式与闭包"]
+    C --> C1["Node 节点层次"]
+    C --> C2["Document / Element / Text"]
+    C --> C3["DOM2/DOM3 扩展"]
+    D --> D1["与浏览器自身交互"]
+    D --> D2["各浏览器实现差异大"]
+```
+
+图解说明：
+
+- 「JavaScript = ECMAScript + DOM + BOM」是全书的地基：ECMAScript 讲语言，DOM 讲文档，BOM 讲浏览器窗口。
+- DOM 有 W3C 标准可依，BOM 长期没有规范，所以浏览器兼容性问题主要出在 BOM 一侧。
+- 这张图同时也是全书章节的索引：第 1～7 章对应左边的语言分支，第 8～25 章对应右边的宿主分支。
 
 涉及版本敏感内容时以具体版本为准。书中以 ES3/ES5 为基准描述，部分章节（E4X、XML、XSLT）所依赖的技术在现代浏览器中已经边缘化，复习时应把重点放在语言原理与仍在广泛使用的宿主 API 上。
 
@@ -98,6 +123,24 @@ nums.sort(function (a, b) { return a - b; });   // [1, 5, 10, 20]
 
 ---
 
+```mermaid
+flowchart LR
+    C1["第 1 章 简介<br/>JS = ES + DOM + BOM"] --> C2["第 2 章 在 HTML 中使用<br/>&lt;script&gt; / defer / async"]
+    C2 --> C3["第 3 章 基本概念<br/>语法、类型、操作符、语句"]
+    C3 --> C4["第 4 章 变量、作用域与内存<br/>值模型、作用域链、GC"]
+    C4 --> C5["第 5 章 引用类型<br/>Object / Array / Date / RegExp / 包装类型"]
+    C5 --> C6["第 6 章 面向对象<br/>属性、原型、继承"]
+    C6 --> C7["第 7 章 函数表达式<br/>闭包、this、模块模式"]
+    C3 -.->|贯穿全书的坑| X["类型转换、== 与 ===、ASI"]
+    C4 -.->|闭包与 GC 的前提| C7
+```
+
+图解说明：
+
+- 前五章是严格递进的：不懂类型与作用域，第五章的引用类型和第七章的闭包就只是背概念。
+- 第 3 章的隐式类型转换与第 4 章的变量提升是「日常 bug 两大来源」，值得反复回看。
+- 第四章的作用域链是第七章闭包的前置知识，两章最好连着复习。
+
 ## 三、第二部分：面向对象与函数（第 6～7 章）
 
 ### 第六章「面向对象的程序设计」
@@ -110,6 +153,29 @@ nums.sort(function (a, b) { return a - b; });   // [1, 5, 10, 20]
 - **创建对象**：工厂模式、构造函数模式（`new` 的四个步骤、`constructor` 与 `instanceof`）、原型模式（`prototype`、`[[Prototype]]`、`isPrototypeOf()`、`Object.getPrototypeOf()`、原型动态性、原生对象原型）、组合模式、动态原型模式、寄生构造函数模式、稳妥构造函数模式。
 - **继承**：原型链、借用构造函数、组合继承、原型式继承（`Object.create()`）、寄生式继承、寄生组合式继承。
 - **ES6 的 `class`** 是原型机制的语法糖，不引入新的继承模型。
+
+```text
+原型链：属性查找沿 [[Prototype]] 一路上溯
+
+  var p = new Person("Nicholas");
+
+  p                ──▶ Person.prototype ──▶ Object.prototype ──▶ null
+  │  [[Prototype]]      │  constructor ──▶ Person（函数）
+  │  name: "Nicholas"   │  sayName: fn
+  │  （实例自有属性）    │
+  └─ 读 p.sayName → 本对象没有 → 沿 [[Prototype]] 找到 Person.prototype
+
+  写 p.name = "Greg" → 只在实例上新增/覆盖属性，不会改原型（读是委托，写是遮蔽）
+
+  六种继承方式（由弱到强）：
+    原型链 → 借用构造函数 → 组合继承 → 原型式 → 寄生式 → 寄生组合式（最常用）
+```
+
+图解说明：
+
+- 「读属性」是沿原型链逐级委托查找，「写属性」只作用于实例本身，这是原型机制最容易混淆的一点。
+- 组合继承与寄生组合式继承的差别在于「是否重复调用父构造函数」，后者避免了多余的实例属性。
+- ES6 的 `class` 只是这套机制的语法糖，底层仍是 `[[Prototype]]` 委托。
 
 ### 第七章「函数表达式」
 
@@ -156,6 +222,26 @@ counter.count;         // undefined —— 外部无法直接访问
 - **`navigator`**：`userAgent`、`platform`、`plugins` 等，主要用于客户端检测（现代开发中应优先做特性检测）。
 - **`screen`**：屏幕尺寸与颜色深度信息，用得较少。
 - **`history`**：`go()`、`back()`、`forward()`、`length`，以及 HTML5 的 `pushState()` / `replaceState()`（见第十六章）。
+
+```mermaid
+flowchart TD
+    W["window（全局对象 + 浏览器窗口）"] --> D["document<br/>文档，DOM 入口"]
+    W --> L["location<br/>URL 解析与跳转"]
+    W --> N["navigator<br/>userAgent / platform / plugins"]
+    W --> S["screen<br/>屏幕尺寸与色深"]
+    W --> H["history<br/>go / back / forward / pushState"]
+    W --> T["定时器<br/>setTimeout / setInterval"]
+    W --> DLG["对话框<br/>alert / confirm / prompt"]
+    L --> L1["href / protocol / host / pathname / search / hash"]
+    L --> L2["assign() 跳转 / replace() 替换 / reload() 重载"]
+    H --> H1["pushState / replaceState → SPA 路由基础"]
+```
+
+图解说明：
+
+- `window` 是 BOM 的根：既是全局对象，又是浏览器窗口实例，其余 BOM 对象几乎都是它的属性。
+- `location` 管「当前地址」，`history` 管「地址的历史」，单页应用路由正是靠这两者配合 `popstate` 实现。
+- `navigator.userAgent` 属于「能查到但不可靠」的信息，第九章因此强调优先做能力检测。
 
 ### 第九章「客户端检测」
 
@@ -270,6 +356,29 @@ ctx.stroke();
 
 ---
 
+```text
+Canvas 2D 坐标系统：原点左上角，y 轴向下
+
+   (0,0) ────────────────────────────────▶ x
+     │  ┌───────────────────────────────┐
+     │  │ fillRect(10,10,100,50)        │  ← x 向右、y 向下
+     │  │                               │
+     │  │              (150,60) 圆心     │
+     │  │                ◯ r=30         │
+     │  │                               │
+     │  └───────────────────────────────┘
+     ▼ y
+   先设 width/height 再画，否则画布被重置；变换（translate/rotate/scale）会叠加到后续所有绘制
+
+   绘制流程：beginPath → moveTo/lineTo/arc/rect → closePath → stroke() 或 fill()
+```
+
+图解说明：
+
+- 坐标系与数学直觉相反：**y 轴向下**，所以「往上画」要用负的 y。
+- 路径必须显式 `beginPath()` 开启，否则会连到上一次的路径上，这是常见的「多出一条线」的原因。
+- 修改 `width` / `height` 会重置整个画布（包括已绘制的图像），因此尺寸要先定好再绘制。
+
 ## 五、第四部分：HTML5 能力与数据通信（第 16～23 章）
 
 ### 第十六章「HTML5 脚本编程」
@@ -370,6 +479,29 @@ async function loadUser(id) {
 }
 ```
 
+```mermaid
+sequenceDiagram
+    participant P as 页面脚本
+    participant B as 浏览器（同源策略）
+    participant S as 服务器
+    P->>B: fetch("/api/user/1") / xhr.open + send
+    B->>B: 同源检查（协议 + 域名 + 端口）
+    alt 跨域：先发预检
+        B->>S: OPTIONS 预检请求
+        S-->>B: Access-Control-Allow-Origin 等响应头
+    end
+    B->>S: 实际请求
+    S-->>B: 200 + 响应体
+    B-->>P: res.json() / responseText
+    Note over P,S: 失败、超时、取消（AbortController）都要有明确分支
+```
+
+图解说明：
+
+- 浏览器是同源策略的**执行者**，跨域请求能否成功取决于服务端返回的 CORS 响应头，而不是前端代码。
+- 预检请求（OPTIONS）只在「非简单请求」时出现，会额外多一次往返，设计接口时应尽量用简单请求。
+- 无论用 `XMLHttpRequest` 还是 `fetch`，都必须显式处理失败与超时，否则问题会被静默吞掉。
+
 ### 第二十二章「高级技巧」
 
 深入讲解了一些 JavaScript 中较为复杂的模式，包括函数柯里化（currying）、部分函数应用和动态函数。这一章还讨论了如何创建自定义的事件框架和使用 ECMAScript 5 创建防篡改对象。
@@ -404,6 +536,32 @@ var data = raw ? JSON.parse(raw) : null;
 ```
 
 ---
+
+| 维度 | cookie | localStorage | sessionStorage | IndexedDB |
+| --- | --- | --- | --- | --- |
+| 生命周期 | 可设过期时间 | 持久化，需手动清 | 标签页关闭即清 | 持久化 |
+| 作用域 | 域 + 路径 | 同源 | 同源 + 同标签页 | 同源 |
+| 容量 | 很小（约 4KB 量级） | 较大（常见约 5MB 量级） | 同 localStorage | 很大 |
+| 数据类型 | 字符串 | 字符串（需自行 JSON） | 字符串（需自行 JSON） | 结构化对象 |
+| 是否随请求发送 | 是（放 HTTP 头） | 否 | 否 | 否 |
+| 读写方式 | 同步 | 同步 | 同步 | 异步、支持事务与索引 |
+
+```text
+选择思路
+
+  要随请求自动带上（会话标识）        → cookie（配 Secure / HttpOnly / SameSite）
+  存少量偏好设置，跨会话保留          → localStorage
+  只在当前标签页有效的临时状态        → sessionStorage
+  大量结构化数据、离线缓存            → IndexedDB（异步，不阻塞主线程）
+
+  共同底线：以上都是「客户端可见」的存储，敏感数据不要直接放进来
+```
+
+图解说明：
+
+- 四种存储的差别主要在**生命周期**、**是否随请求发送**和**同步/异步**三点，按这三点选基本不会错。
+- cookie 每次请求都会带上，体积直接计入网络开销，所以只适合放极小的会话标识。
+- Web Storage 是同步 API，容量大或频繁读写会卡主线程；数据量大时应当用 IndexedDB。
 
 ## 六、第五部分：工程化（第 24～25 章）
 
@@ -460,6 +618,24 @@ list.innerHTML = html;
 | ③ 宿主环境 | 8～15 | BOM、DOM、事件、表单、Canvas——能与页面真正交互 |
 | ④ 数据与能力 | 16～23 | HTML5 API、JSON、Ajax、存储——能做出完整应用 |
 | ⑤ 工程化 | 24～25 | 最佳实践、性能、部署、新兴 API——能交付可维护的产品 |
+
+```mermaid
+flowchart TD
+    S1["① 语言地基 1～5 章<br/>语法 / 类型 / 作用域 / 引用类型"] --> S2["② 对象与函数 6～7 章<br/>原型 / 继承 / 闭包 / this"]
+    S2 --> S3["③ 宿主环境 8～15 章<br/>BOM / DOM / 事件 / 表单 / Canvas"]
+    S3 --> S4["④ 数据与能力 16～23 章<br/>HTML5 / JSON / Ajax / 存储"]
+    S4 --> S5["⑤ 工程化 24～25 章<br/>最佳实践 / 性能 / 部署 / 新 API"]
+    S1 -.->|"内功，任何时候复习都不亏"| S1
+    S3 -.->|"依赖浏览器实现，先查兼容性"| S3
+    S4 -.->|"最易过时：E4X / AppCache / IE 方案"| S4
+    S5 --> MOD["现代补充<br/>ES6+ / TypeScript / 构建工具 / 框架"]
+```
+
+图解说明：
+
+- 这条路线是**依赖顺序**而不是难度顺序：跳着学会反复卡在「为什么这里拿不到变量」这类问题上。
+- ①② 是内功，决定代码上限；③ 依赖浏览器实现，写之前应先查兼容性；④⑤ 最容易过时，需要按今天的标准重筛。
+- 全书没有覆盖的 ES6+、TypeScript 与现代工具链，必须在读完之后另行补上。
 
 实践建议：
 

@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # 搭建邮件服务
 
+> **一句话**：用 Mailu + Docker 搭邮件服务，「把容器跑起来」只占一半工作量；另一半是 DNS（A / MX / SPF / DKIM / DMARC / PTR）——没有这些，邮件能发出去但进不了收件箱。
+
 搭建邮件服务
 
 参考资料：https://blog.csdn.net/weixin_52270081/article/details/124614060
@@ -29,6 +31,48 @@ Mailu.io 是一款免费开源且性能强大、功能丰富的域名邮箱系�
 
 自建邮件服务涉及组件非常多：MTA（Postfix 负责 SMTP 收发）、MDA/LDA（Dovecot 负责 IMAP 存取）、反垃圾（SpamAssassin / rspamd）、防病毒（ClamAV）、DKIM 签名、Webmail、数据库、Web 管理端，再加上一套 SSL 证书。手工逐个安装配置需要几天，而 Mailu 把这些全部容器化，用一份 `docker-compose.yml` + 一份 `mailu.env` 描述完整拓扑，升级就是改镜像 tag，备份就是打包数据卷。
 
+```text
+Mailu 容器拓扑（docker-compose -p mailu up -d 后的样子）
+
+                 公网                      宿主机
+   ┌──────────────────────────┐   ┌───────────────────────────────────────┐
+   │  别人的 MTA（发信方）     │   │  docker-proxy / 端口映射              │
+   │  别人的 IMAP 客户端       │   │   25  465 587  993  80  443           │
+   │  浏览器（Webmail/Admin）  │   └───────┬───────────────────────────────┘
+   └────────────┬─────────────┘           │
+                │                         ▼
+                │            ┌──────────────────────────────────────┐
+                └───────────►│ front（nginx：TLS 终结 + 反向代理）  │
+                             └───┬─────────┬─────────┬────────────┘
+              ┌──────────────────┘         │         └──────────────┐
+              ▼                            ▼                        ▼
+     ┌─────────────────┐        ┌───────────────────┐      ┌────────────────┐
+     │ smtp（Postfix） │        │ imap（Dovecot）   │      │ web / webmail  │
+     │ 收发 + 中继     │        │ 存取 + LDA 投递   │      │ 后台 / 网页邮箱 │
+     └────┬───────┬────┘        └─────────┬─────────┘      └───────┬────────┘
+          │       │                       │                        │
+          ▼       ▼                       │                        │
+  ┌───────────┐ ┌───────────┐             │               ┌────────▼───────┐
+  │ antispam  │ │ antivirus │◄────────────┤               │ admin（flask） │
+  │ rspamd    │ │ ClamAV    │             │               │ 管理 API/CLI   │
+  └───────────┘ └───────────┘             │               └────────┬───────┘
+                                          │                        │
+                             ┌────────────▼────────────────────────▼───────┐
+                             │ redis（缓存/队列）  +  数据存储（sqlite 等）  │
+                             └──────────────────────────────────────────────┘
+
+  数据落盘位置（备份就打包这里）：
+    /mailu/  （docker-compose.yml、mailu.env、dkim 密钥）
+    /var/lib/docker/volumes/  （邮件正文、数据库）
+```
+
+图解说明：
+
+- `front` 是唯一对公网暴露的一层：它负责 TLS 终结与分发，smtp / imap / web 都挂在它后面。
+- `antispam` 与 `antivirus` 是可选组件但很吃内存——低配机器不要勾选 ClamAV。
+- `admin` 容器里的 `flask mailu` 命令是管理入口，创建管理员、重置密码都靠它。
+- 备份边界很清晰：配置与密钥在 `/mailu`，邮件正文与数据库在数据卷，两处都要打包。
+
 ### 自建邮件的核心难点
 
 邮件能不能「送出去并进收件箱」不只取决于服务本身，还取决于外部世界对你的信任度。主要有五道关卡：
@@ -40,6 +84,36 @@ Mailu.io 是一款免费开源且性能强大、功能丰富的域名邮箱系�
 5. **DKIM / DMARC**：邮件签名与对齐校验，证明内容未被篡改且确实来自该域。
 
 本篇的 DNS 配置部分，讲的就是把这几关逐个打通过去。
+
+```mermaid
+flowchart TD
+    A[一封邮件从我的服务器发到 Gmail] --> B{出方向 25 通吗?}
+    B -->|云厂商封禁| C[申请解封 25 端口<br/>或换实体服务器]
+    B -->|通| D{对方查我的 PTR<br/>反向解析对得上吗?}
+    C --> D
+    D -->|无 PTR 或不匹配| E[扣分 容易进垃圾箱<br/>向 VPS 商申请 PTR]
+    D -->|匹配 mail.域名| F{SPF 通过吗?}
+    E --> F
+    F -->|fail| G[对方判定伪造<br/>直接拒收或进垃圾箱]
+    F -->|pass| H{DKIM 验签通过吗?}
+    H -->|fail| I[无法证明未被篡改<br/>查 TXT 分段引号问题]
+    H -->|pass| J{DMARC 对齐通过吗?}
+    J -->|fail| K[按 p= 策略处置<br/>none/quarantine/reject]
+    J -->|pass| L{IP 在黑名单里吗?}
+    L -->|是| M[申请移除 SBL 等列表]
+    L -->|否| N[进入收件箱 ✓]
+    I --> O[修 DNS 记录后重发]
+    G --> O
+    K --> O
+    M --> O
+    O --> F
+```
+
+图解说明：
+
+- 这是一条**串联**的关卡：任何一关不过，邮件要么被拒收、要么进垃圾箱，所以必须逐项 `dig` 验证。
+- 前两关（25 端口、PTR）是「物理条件」，只能靠向云厂商/运营商申请；后三关（SPF/DKIM/DMARC）是自己写 DNS 就能解决的。
+- 收件方原始邮件头里的 `Authentication-Results` 会同时给出 `spf=` / `dkim=` / `dmarc=` 三个结果，是判断卡在哪一关的最直接证据。
 
 ## 二：安装之前的准备
 
@@ -238,6 +312,47 @@ ss -lntp | grep -E ':25|:465|:587|:993|:80|:443'
 
 应当能看到 25（SMTP）、465 / 587（提交）、993（IMAPS）、80 / 443（Web）端口在监听。**缺任何一个都要查原因**，尤其是 25 与 443。
 
+```text
+端口与数据流：谁在什么时候连哪个端口
+
+  发信（我的服务器 → 对方）  走 25，必须直连对方 MX
+  ┌──────────┐  SMTP:25   ┌──────────────┐
+  │ mailu    │───────────►│ 对方 MX 服务器│   ← 云厂商常封，必须申请解封
+  │ smtp     │            │ (gmail/qq)   │
+  └──────────┘            └──────────────┘
+
+  收信（对方 → 我的服务器）  对方查我域名的 MX 记录后连我的 25
+  ┌──────────────┐  SMTP:25   ┌──────────┐
+  │ 对方 MTA     │───────────►│ mailu    │   ← 入方向 25 也要放行
+  └──────────────┘            │ smtp     │
+                              └──────────┘
+
+  客户端提交（邮件客户端 → 我的服务器）  不走 25
+  ┌──────────┐  465 隐式 TLS   ┌──────────┐
+  │ Foxmail/ │───────────────►│ mailu    │   465 = 一连上就是 TLS
+  │ 手机邮箱 │───────────────►│ front    │   587 = STARTTLS 升级
+  └──────────┘  587 STARTTLS  └──────────┘
+
+  客户端读信
+  ┌──────────┐  993 IMAPS     ┌──────────┐
+  │ 客户端   │───────────────►│ imap     │   IMAP over TLS
+  └──────────┘                └──────────┘
+
+  Web
+  ┌──────────┐  80 / 443      ┌──────────┐
+  │ 浏览器   │───────────────►│ front    │   80 还承担 Let's Encrypt 验证
+  └──────────┘                └──────────┘
+
+  端口速记：25 = 服务器之间对投（硬性依赖）；465/587 = 客户端提交；
+            993 = 客户端读信；80/443 = 网页 + 证书签发
+```
+
+图解说明：
+
+- **只有 25 是不可替代的**：服务器之间的投递只能用它，这也是云厂商封禁后必须申请解封的原因；465/587 只是给客户端用的提交端口，替代不了。
+- 80 端口有两个用途：既是 HTTP 访问入口，也是 Let's Encrypt HTTP 验证的必要通道，缺了它证书签不下来。
+- 「能发不能收」几乎总是入方向 25 没放行，或 MX 记录没生效——用 `dig +short MX 域名` 与 `ss -lntp | grep :25` 两边一对照就能定位。
+
 ## 四：Mailu 的 email 相关配置
 
 ### 1：登录
@@ -368,6 +483,37 @@ dig +short -x <你的服务器公网IP>
 
 ## 五、完整部署流程示例
 
+```mermaid
+sequenceDiagram
+    participant O as 运维
+    participant D as DNS 服务商
+    participant S as 服务器
+    participant M as Mailu 容器组
+    participant G as Gmail（验证方）
+    O->>S: telnet smtp.qq.com 25 自检出方向
+    S-->>O: 220 横幅 = 25 通；停在 Trying = 被封
+    O->>D: 配 A 记录 mail → 公网 IP
+    O->>D: 配 MX 记录 @ → mail.域名
+    O->>D: dig +short A / MX 确认生效
+    O->>S: hostnamectl set-hostname mail.域名
+    O->>S: mkdir /mailu && cd /mailu
+    O->>S: wget docker-compose.yml + mailu.env
+    O->>M: docker-compose -p mailu up -d
+    M-->>O: Creating mailu_xxx ... done（9 个服务）
+    O->>M: exec admin flask mailu admin admin 域名 密码
+    O->>S: ss -lntp 确认 25/465/587/993/80/443
+    O->>D: 后台生成 DKIM 密钥，填 SPF/DKIM/DMARC TXT
+    O->>G: webmail 发一封测试邮件
+    G-->>O: Authentication-Results 三项 pass？
+    O->>O: mail-tester.com 打分，定位扣分项（常见是 PTR）
+```
+
+图解说明：
+
+- 顺序很重要：**先确认 25 端口与 DNS，再启动容器**；反过来做会陷入「装好了却发不出去」的死胡同。
+- 部署阶段结束的标志不是容器全 `done`，而是 `ss -lntp` 里六个端口齐全 + 三条 `dig` 都能查到预期值。
+- 发信验证要看收件方的原始邮件头，而不是「我这边没报错」——`Authentication-Results` 三项 `pass` 才是配置到位的证据。
+
 把上面的步骤串成一份从零到可用的命令清单：
 
 ```bash
@@ -450,7 +596,34 @@ mail.ywbj.cc.
 
 ## 六、常见问题与注意事项
 
+```mermaid
+flowchart TD
+    A[邮件服务出问题] --> B{现象是什么?}
+    B -->|容器起不来/反复重启| C[docker-compose -p mailu ps<br/>logs --tail=100 front/smtp]
+    B -->|能发不能收| D{入方向 25 通吗?}
+    B -->|全进垃圾箱| E[看收件方原始邮件头<br/>Authentication-Results]
+    B -->|证书签发失败| F[Let's Encrypt 需 80 公网可达]
+    B -->|发信被直接拒收| G[对方返回 4xx/5xx<br/>看 SMTP 响应码]
+    C --> C1{日志里是什么?}
+    C1 -->|Address already in use :80| C2[nginx/apache 占用 80<br/>ss -lntp | grep :80]
+    C1 -->|mailu.env 域名/密钥错误| C3[重新生成配置]
+    C1 -->|OOM / 内存不足| C4[关掉 antivirus<br/>ClamAV 很吃内存]
+    D --> D1[查安全组 + firewalld<br/>确认 MX 记录已生效]
+    E --> E1{哪一项不是 pass?}
+    E1 -->|spf=fail| E2[查 TXT @ 的 v=spf1 记录]
+    E1 -->|dkim=fail| E3[查 selector._domainkey<br/>注意去掉分段引号]
+    E1 -->|dmarc=fail| E4[查 _dmarc TXT<br/>确认与 From 域对齐]
+    E1 -->|三项 pass 仍进垃圾箱| E5[PTR / IP 黑名单 / 邮件内容]
+    F --> F1[确认 Cloudflare 代理已关<br/>A 记录指向本机 + 放行 80/443]
+```
+
 **1. 容器起不来 / 反复重启**
+
+图解说明：
+
+- 先按**现象**分类，再往日志和 DNS 两侧下钻，比一上来就重装容器快得多。
+- 「全进垃圾箱」是最需要耐心的一类：必须看收件方的原始邮件头，由 `spf=` / `dkim=` / `dmarc=` 三项结果决定查哪条 DNS。
+- 三项全 `pass` 仍进垃圾箱时，问题就不在 DNS 而在**信誉**（PTR、IP 黑名单、内容质量），这类只能靠向供应商申请或长期养 IP。
 
 ```bash
 docker-compose -p mailu ps

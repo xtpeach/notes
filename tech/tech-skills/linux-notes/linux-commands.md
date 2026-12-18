@@ -9,6 +9,8 @@ source: OneNote 本地全文索引导出
 
 Linux常用命令
 
+> **一句话**：这份速查表按「系统信息 → 开关机 → 文件目录 → 搜索 → 挂载 → 磁盘 → 用户 → 权限 → 特殊属性 → 压缩 → RPM → YUM」十二类组织；原文命令全部保留，本篇补上原理、参数释义与正确写法。
+
 ## 1. 基本命令
 
 ```bash
@@ -277,6 +279,69 @@ yum clean all 删除所有缓存的包和头文件
 
 因此本篇在**完整保留原文全部命令**的基础上，补上原理说明、参数释义、输出解读、正确写法与注意事项。需要留意的是：**不同发行版、不同版本的参数与默认行为可能存在差异，涉及版本敏感的内容请以实际环境为准。**
 
+### 1.1 十二类命令全景脑图
+
+```mermaid
+mindmap
+  root((Linux 常用命令 12 类))
+    1 系统与硬件
+      uname / arch
+      cat /proc/cpuinfo /meminfo
+      lspci / lsusb
+      dmidecode / hdparm
+      date / cal
+    2 关机与重启
+      shutdown -h/-r/-c
+      init 0 / telinit 0
+      reboot / logout
+    3 文件与目录
+      cd / pwd / ls
+      mkdir / rmdir / rm
+      cp / mv / ln
+      touch / file / iconv
+    4 文件搜索
+      find 实时遍历
+      locate 索引查询
+      which / whereis
+    5 挂载文件系统
+      mount / umount
+      fuser 强制卸载
+      /etc/fstab 开机挂载
+    6 磁盘空间
+      df 分区使用率
+      du 目录占用
+      rpm/dpkg 包体积
+    7 用户与群组
+      useradd / usermod / userdel
+      groupadd / groupdel
+      passwd / chage
+    8 文件权限
+      chmod 符号法/数字法
+      chown / chgrp
+      SUID / SGID / Sticky
+      umask
+    9 特殊属性
+      chattr a/i/c/d/s/S/u
+      lsattr
+    10 打包压缩
+      tar 打包
+      gzip / bzip2 / xz
+      zip / rar
+    11 RPM 包
+      rpm -i/-U/-e/-q/-V
+      rpm2cpio / rpmbuild
+    12 YUM 升级器
+      yum install/remove/update
+      yum search/list/clean
+```
+
+图解说明：
+
+- 十二个主题就是原文十二节的顺序，从「看系统」到「管软件」，覆盖了运维的主要操作面。
+- 第 7、8、9 节是**同一套权限体系的三层**：谁能用（用户/群组）→ 能做什么（rwx + 特殊位）→ 连 root 都不能做什么（chattr 属性）。
+- 第 11、12 节是**同一套包管理的两层**：`rpm` 管单个包（不解决依赖），`yum`/`dnf` 管仓库与依赖。
+- 现代系统上有对应的新工具：`netstat`→`ss`、`ifconfig`→`ip`、`init`→`systemctl`、`yum`→`dnf`，老命令可能根本没装。
+
 ## 二、核心概念速览
 
 ### 2.1 命令的通用结构
@@ -289,6 +354,34 @@ yum clean all 删除所有缓存的包和头文件
 - **带值选项**会消费后面一个参数，如 `find -maxdepth 1`、`tar -f x.tar`，顺序不当是常见错误来源。
 - `--` 用于表示"选项结束"，之后的内容一律当作参数（处理以 `-` 开头的文件名时必须用）。
 - `man 命令` 查看手册，`命令 --help` 查看简要帮助，`tldr 命令`（若安装）看示例。
+
+```text
+命令名   [选项]        [参数...]
+  │        │              └── 作用对象：文件、目录、路径、用户名……
+  │        └───────────────── 以 - 或 -- 开头；短选项可合并，长选项不能
+  └────────────────────────── 要执行什么
+
+三种写法对比
+  tar -czf a.tar.gz dir      粘连短选项：-c -z -f（最常见，短）
+  tar -c -z -f a.tar.gz dir  分开写：最清晰，不易错
+  tar --create --gzip --file=a.tar.gz dir   长选项：最易读，脚本里推荐
+
+带值选项会「吃掉」后面一个参数（顺序错了就出事故）
+  find . -maxdepth 1 -name '*.log'    ✓ -maxdepth 的值是 1
+  tar -cfz a.tar.gz dir               ✗ -f 的值变成了 z，归档名变成 "z"
+  find . -name *.log                  ✗ 没加引号，shell 先展开通配符
+
+-- 的作用：告诉命令「选项到此结束」
+  rm -- -weird-name        删除名为 -weird-name 的文件
+  grep -- -v file          搜索字面量 "-v"
+```
+
+图解说明：
+
+- 记住一条规则就能避免大部分「参数写错」事故：**带值选项后面紧跟的那个词是它的值**，`-f`、`-maxdepth`、`-o`、`-C` 都属于这一类。
+- 短选项可以粘连（`-lSr` = `-l -S -r`）但**长选项不能合并**，且粘连时带值选项必须放最后（`-czf 归档名`）。
+- 通配符（`*`、`?`）由 **shell 先展开**，不是命令自己展开 —— 所以 `find -name *.log` 会先被当前目录的 `.log` 文件替换，必须加引号或转义。
+- `--` 是处理「以 `-` 开头的文件名」的唯一办法，脚本里删文件时写 `rm -- "$f"` 更安全。
 
 ### 2.2 Linux 的权限模型
 
@@ -310,6 +403,39 @@ drwxrwxrwt  2 root root   4096 Mar 26 20:16 tmp
 
 八进制表示：`rwx` = 4+2+1 = 7，`rw-` = 6，`r-x` = 5，`r--` = 4，`---` = 0。所以 `chmod 755` 等价于 `u=rwx,go=rx`。
 
+```text
+ls -l 首列 10 个字符的完整拆解（含特殊位）
+
+  位：  1    2 3 4    5 6 7    8 9 10
+       ┌─┐  ┌─────┐  ┌─────┐  ┌─────┐
+  示例 │ │  │ r w x │  │ r - x │  │ r - - │
+       └─┘  └─────┘  └─────┘  └─────┘
+        │      │         │         └── others  其他人
+        │      │         └──────────── group    属组
+        │      └────────────────────── user     属主
+        └───────────────────────────── 类型：- 文件 / d 目录 / l 软链接
+                                              b 块设备 / c 字符设备 / s 套接字
+
+  特殊位落在「执行位」上：
+    属主的 x 位 → SUID：显示 s（有执行权限）或 S（无执行权限）
+    属组的 x 位 → SGID：显示 s 或 S
+    其他的 x 位 → Sticky：显示 t 或 T
+    大写字母 = 特殊位已设但执行位缺失 → 需要警惕
+
+  数字法对照
+    r=4  w=2  x=1        rwx=7   rw-=6   r-x=5   r--=4   ---=0
+    特殊位在前面加一位：SUID=4  SGID=2  Sticky=1
+      4755 = SUID + rwxr-xr-x      2755 = SGID + rwxr-xr-x
+      1777 = Sticky + rwxrwxrwx    644  = rw-r--r--（普通文件）
+```
+
+图解说明：
+
+- 首列拆成 **1 + 3 + 3 + 3**：第 1 位是文件类型，之后三组依次是属主、属组、其他人的 `rwx`。
+- 特殊位（SUID/SGID/Sticky）**借用执行位的位置**显示，所以 `rwsr-xr-x` 里属主的 `x` 变成了 `s`。
+- 大写 `S`/`T` 表示「特殊位已设置但没有执行权限」—— 这种状态通常意味着配置有误或被刻意用来做防护，审计时应重点关注。
+- 数字法里特殊位是**第四位**（最高位）：`4` = SUID、`2` = SGID、`1` = Sticky，所以 `chmod 4755` 才是「SUID + 755」。
+
 ### 2.3 文件系统与挂载
 
 Linux 没有"盘符"，一切文件都在一棵从 `/` 开始的树里。磁盘分区、光盘、U 盘、网络共享都需要**挂载（mount）**到某个目录（挂载点）才能访问。
@@ -318,12 +444,70 @@ Linux 没有"盘符"，一切文件都在一棵从 `/` 开始的树里。磁盘�
 - 挂载信息记录在 `/etc/fstab`（开机自动挂载）与 `/etc/mtab`（当前挂载表，系统自动维护）。
 - 现代系统上 `/etc/mtab` 通常是指向 `/proc/self/mounts` 的符号链接。
 
+```text
+Linux 的「一棵文件树」—— 没有盘符，设备必须挂载才能访问
+
+                        /  （根）
+        ┌───────────────┼───────────────┬──────────────┐
+       bin             etc             var            mnt（挂载点）
+        │               │               │              │
+   (指向/usr/bin)   nginx/my.cnf     log/lib        ├── hda2 ◄── /dev/hda2 分区
+        │                               │          ├── cdrom ◄── /dev/cdrom 光盘
+       usr                             home         └── share ◄── //WinClient/share
+        │                               │
+   bin sbin local lib                user1/user2
+
+  未挂载的设备 = 裸设备文件（/dev/sdb1 只是一个节点，访问不到里面的文件）
+  挂载 = 把设备「接」到树上的某个目录（挂载点），该目录原有内容被暂时遮住
+
+  /etc/fstab  → 开机自动挂载的清单（写错会导致系统起不来，改完必须 mount -a 验证）
+  /etc/mtab   → 当前挂载表，系统自动维护（现代系统是指向 /proc/self/mounts 的链接）
+```
+
+图解说明：
+
+- Linux 没有 C:、D: 这样的盘符，**一切都在从 `/` 开始的一棵树里**；磁盘分区、光盘、U 盘、网络共享都要先挂载（mount）到某个目录才能访问。
+- 挂载点是**目录**，必须事先存在（`mkdir -p /mnt/xxx`）；挂载后该目录原有内容被暂时遮住，卸载后恢复。
+- `/etc/fstab` 是开机自动挂载清单，**改完必须 `mount -a` 验证** —— 写错会导致系统卡在启动阶段。
+- 设备名约定：`/dev/hdX`（旧 IDE）、`/dev/sdX`（SATA/SCSI/USB），分区加数字（`/dev/sda1`）；现代系统更推荐用 `blkid` 查到的 UUID 写进 fstab，避免设备名漂移。
+
 ### 2.4 包管理
 
 - **RPM 系**（RHEL、CentOS、Fedora、openEuler）：底层 `rpm`，高层 `yum`（RHEL 8+ 为 `dnf`，`yum` 仍是其兼容别名）。
 - **DEB 系**（Debian、Ubuntu）：底层 `dpkg`，高层 `apt`/`apt-get`/`aptitude`。
 
 底层工具只管单个包、不自动解决依赖；高层工具负责从软件仓库（repository）解析依赖并下载。
+
+```mermaid
+flowchart TD
+    subgraph RPM["RPM 系（RHEL / CentOS / Fedora / openEuler）"]
+        R1["高层：yum / dnf<br/>解析依赖 + 仓库下载"]
+        R2["底层：rpm<br/>单包安装 / 查询 / 校验"]
+        R3["软件仓库 repo<br/>CentOS-Base / EPEL …"]
+        R1 --> R3
+        R1 --> R2
+    end
+    subgraph DEB["DEB 系（Debian / Ubuntu）"]
+        D1["高层：apt / apt-get / aptitude<br/>解析依赖 + 仓库下载"]
+        D2["底层：dpkg<br/>单包安装 / 查询"]
+        D3["软件仓库<br/>main / universe …"]
+        D1 --> D3
+        D1 --> D2
+    end
+    R3 --> PKG1["xxx.rpm 包文件"]
+    D3 --> PKG2["xxx.deb 包文件"]
+    R2 --> FS["落到文件系统的文件"]
+    D2 --> FS
+    R1 --> N1["新系统：RHEL 8+ 的 yum 是 dnf 的兼容别名"]
+    D1 --> N2["apt 正在逐步统一 apt-get / apt-cache"]
+```
+
+图解说明：
+
+- 两层分工必须分清：**底层工具（`rpm`/`dpkg`）只管单个包、报错依赖就停**；**高层工具（`yum`/`dnf`/`apt`）负责从仓库解析依赖、批量下载、自动安装**。
+- 所以「用 `rpm -ivh` 装包报依赖缺失」是正常现象 —— 那是 `yum install` 该干的活。
+- 两系命令不可混用：Debian/Ubuntu 上没有 `rpm`/`yum`，RHEL 系上也没有 `apt`/`dpkg`。
+- 仓库（repo）决定能装到什么版本：发行版官方源通常保守（版本旧但稳定），EPEL、第三方源提供更新的包，但也带来兼容与安全风险。
 
 ## 三、分节详解
 
@@ -802,6 +986,31 @@ type cd        # 输出：cd is a shell builtin
 type ll        # 输出：ll is aliased to `ls -alF'
 command -v halt
 ```
+
+四种「找东西」工具的定位：
+
+```mermaid
+flowchart TD
+    Q["我要找东西"] --> C1{"找的是什么?"}
+    C1 -->|"命令/可执行文件在哪"| C2{"要不要认别名与内建命令?"}
+    C2 -->|"要"| T1["type / command -v<br/>内建、别名、函数、PATH 全覆盖"]
+    C2 -->|"只要 PATH 里的"| T2["which<br/>只找 PATH 里的可执行文件"]
+    C2 -->|"还要 man 与源码"| T3["whereis<br/>固定目录集：二进制+源码+man"]
+    C1 -->|"按文件名找文件"| C3{"文件是刚创建的吗?"}
+    C3 -->|"是（几分钟/几小时内）"| T4["find<br/>实时遍历，慢但绝对准确"]
+    C3 -->|"否（很久以前的）"| T5["locate<br/>查索引，毫秒级，但可能过期"]
+    C1 -->|"找占空间的元凶"| T6["du -sh * | sort -rh<br/>按目录大小降序"]
+    C1 -->|"找已删除仍占空间"| T7["lsof | grep deleted<br/>定位未释放的 fd"]
+    T4 --> N1["慢的优化：限目录 / -maxdepth / -xdev / prune 排除 /proc /sys"]
+    T5 --> N2["找不到新文件时先 updatedb 重建索引"]
+```
+
+图解说明：
+
+- 找命令用 `which`/`type`/`command -v`（查的是 `$PATH`，不是磁盘）；找文件用 `find`（实时遍历）或 `locate`（查索引）。
+- `locate` 快但可能过期：索引由定时任务每日更新，**刚创建的文件它找不到**；`find` 慢但永远准确。
+- `find /` 全盘搜索极慢的四个提速手段：**限定起始目录**、`-maxdepth` 限深度、`-xdev` 不跨文件系统、`-prune` 排除 `/proc` `/sys`。
+- 脚本里判断命令是否存在一律用 `command -v`（POSIX 兼容、不受别名干扰），不要用 `which`。
 
 ### 3.5 第 5 节：挂载文件系统
 

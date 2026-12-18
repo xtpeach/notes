@@ -7,6 +7,34 @@ source: OneNote 本地全文索引导出
 
 # Linux<Nginx安装>
 
+> **一句话**：源码编译 Nginx 的本质是「先用 configure 决定功能与路径，再 make 出二进制」，依赖链是 openssl → pcre → zlib → nginx；编译期没开的模块后面加不回来。
+
+## 安装全景图
+
+```mermaid
+flowchart TD
+    A[准备编译环境<br/>gcc make] --> B{依赖用系统 devel 包<br/>还是源码编译?}
+    B -->|推荐| C[yum install openssl-devel<br/>pcre-devel zlib-devel]
+    B -->|离线/定制| D[源码编译 openssl<br/>pcre zlib 到独立前缀]
+    C --> E[./configure 决定功能与路径]
+    D --> E
+    E --> F[make 编译]
+    F --> G[make install 安装到 prefix]
+    G --> H[nginx -V 看编译参数]
+    H --> I[nginx -t 查语法]
+    I --> J[启动 / 写 systemd unit]
+    J --> K[ps + ss + curl 三重验证]
+    K --> L{需要 HTTPS?}
+    L -->|是且未开 ssl| M[重新 configure 加<br/>--with-http_ssl_module 重编]
+    L -->|否| N[上线]
+```
+
+图解说明：
+
+- 整条链路里只有 `./configure` 这一步是「做决定」的，其余都是执行；决定错了只能回头重编。
+- 依赖走系统 `-devel` 包还是源码编译，是全流程第一个岔路口，直接决定后面要不要处理 `ldconfig`、CVE 修补等麻烦。
+- 验证环节 `nginx -V` / `nginx -t` / `ps + ss + curl` 缺一不可：`-V` 证明模块编进去了，`-t` 证明配置能读，进程与端口证明真的起来了。
+
 ## 一、背景：为什么要源码编译 Nginx
 
 Nginx（读作 "engine x"）是一款高性能的 HTTP 服务器与反向代理服务器，同时也常被用作负载均衡器、API 网关、静态资源服务器和 TCP/UDP 代理。它由 Igor Sysoev 于 2002 年开始开发，2004 年发布首个公开版本，采用事件驱动、异步非阻塞的架构，在高并发场景下的内存与 CPU 开销远低于传统的"一请求一线程/进程"模型（如 Apache 的 prefork）。
@@ -56,6 +84,33 @@ Nginx 是**编译期决定功能**的：每个模块（HTTP SSL、gzip、stream�
 
 - 用于响应体 gzip 压缩。
 - 缺失时 configure 会报：`./configure: error: the HTTP gzip module requires the zlib library.`
+
+### 2.2.1 依赖链与「谁依赖谁」
+
+```mermaid
+flowchart LR
+    subgraph 底层库
+      O[OpenSSL<br/>libssl / libcrypto]
+      P[PCRE<br/>正则引擎]
+      Z[zlib<br/>压缩库]
+    end
+    subgraph Nginx 编译期探测
+      C[./configure]
+    end
+    O -->|--with-http_ssl_module<br/>或 --with-openssl| C
+    P -->|rewrite / location<br/>正则匹配| C
+    Z -->|gzip 压缩响应体| C
+    C --> M[nginx 二进制<br/>模块已固化]
+    M --> R1[https 监听 443]
+    M --> R2[location 正则路由]
+    M --> R3[gzip on]
+```
+
+图解说明：
+
+- 三条依赖是**并列**的底层库，各自对应 Nginx 的一类能力；所谓「顺序」只是编译安装时的先后习惯，不是技术依赖层级。
+- `configure` 阶段会逐个探测头文件与库，缺哪个就报哪条 error（PCRE 报 rewrite、zlib 报 gzip），报错信息本身就是在告诉你缺哪个 `-devel` 包。
+- 编译产物是**固化**的：二进制里没有的模块，配置文件里写了对应指令就是 `unknown directive`。
 
 ### 2.3 用系统开发包还是源码编译依赖
 
@@ -210,6 +265,55 @@ ls /usr/local/include/pcre.h
 
 编译耗时通常几十秒到几分钟，取决于机器。`make install` 需要 root 权限。
 
+三步各自在做什么：
+
+```text
+源码目录 nginx-1.10.2/
+├── auto/          configure 用到的探测脚本
+├── src/           C 源码（core / event / http / mail / stream）
+├── objs/          【make 后才有】中间产物与最终二进制
+│   ├── ngx_auto_config.h    ← configure 生成的开关宏
+│   ├── *.o                  ← make 编译出的目标文件
+│   └── nginx                ← 链接好的可执行文件
+└── conf/          示例配置，install 时拷到 prefix/conf
+
+./configure  → 只做「探测 + 生成 Makefile 和 ngx_auto_config.h」，不编译
+               产出：Makefile、objs/ngx_auto_config.h
+               失败即终止（依赖缺失、参数写错都在这一步暴露）
+
+make          → 按 Makefile 把 src/ 编成 objs/*.o 再链接成 objs/nginx
+               失败常见：头文件找不到（-I 路径错）、库找不到（-L 路径错）
+
+make install  → 按 prefix 把二进制、conf、html 拷到目标目录
+               默认 prefix=/usr/local/nginx，需要 root
+```
+
+图解说明：
+
+- `configure` 不产生任何可执行代码，它只回答「这台机器上有什么、我要开哪些模块」，并把答案写进 `ngx_auto_config.h` 和 Makefile。
+- `make` 的产物留在源码目录的 `objs/` 下；`make install` 只是「按 prefix 拷贝 + 建目录」，所以源码目录删掉不影响已安装的 Nginx。
+- 用 `&&` 串联三步的意义在于：configure 失败时不会产生半成品 Makefile，也不会继续跑 make 出一堆报错。
+
+### 3.5.1 启动后的进程模型
+
+```mermaid
+flowchart TD
+    M[master 进程<br/>root 身份<br/>读配置、管 worker] -->|fork| W1[worker 1]
+    M -->|fork| W2[worker 2]
+    M -->|fork| W3[worker N<br/>worker_processes 决定]
+    W1 --> E[epoll 事件循环<br/>非阻塞处理多连接]
+    W2 --> E
+    W3 --> E
+    E --> C[client 连接]
+    S[nginx -s reload/quit/stop] -->|读 logs/nginx.pid 发信号| M
+```
+
+图解说明：
+
+- master 以 root 启动（为了绑 80 端口、读配置），worker 以 `--user` 指定的普通用户运行，这是 Nginx 权限隔离的基本模型。
+- worker 数量由 `worker_processes` 决定，每个 worker 单线程跑 epoll 事件循环，一个 worker 就能同时扛住成千上万连接。
+- `-s` 系列命令本质是「读 pid 文件 → 给 master 发信号」，所以 pid 文件丢失或主进程已死时会报 `invalid PID number`。
+
 ### 3.6 目录结构与验证
 
 安装完成后 `/usr/local/nginx` 的典型结构：
@@ -292,6 +396,32 @@ curl -I http://127.0.0.1/
 # 期望：HTTP/1.1 200 OK
 ```
 
+### 3.7.1 启动与验证的排查顺序
+
+```mermaid
+flowchart TD
+    A[/usr/local/nginx/sbin/nginx/] --> B{启动报错?}
+    B -->|invalid PID number| B1[logs/nginx.pid 不存在或主进程已死<br/>先 ps -ef 看进程]
+    B -->|Permission denied 绑 80| B2[非 root 绑 1024 以下端口<br/>改 8080 或加 CAP_NET_BIND_SERVICE]
+    B -->|Address already in use| B3[ss -lntp 查占用者<br/>多半是 Apache 或另一个 nginx]
+    B -->|无报错| C[ps -ef 看 master + worker]
+    C --> D{进程在?}
+    D -->|否| D1[看 logs/error.log]
+    D -->|是| E[ss -lntp 查 80 是否 LISTEN]
+    E --> F{端口在?}
+    F -->|否| F1[配置 listen 写错或被 SELinux 拦]
+    F -->|是| G[curl -I http://127.0.0.1/]
+    G --> H{返回 200?}
+    H -->|否| H1[看 logs/access.log 与 error.log<br/>403 多半是 root 路径/权限问题]
+    H -->|是| I[启动成功]
+```
+
+图解说明：
+
+- 这条链是「进程 → 端口 → 协议」三层递进，缺哪一层就说明问题出在哪一层之前。
+- 启动报错要分清是**绑定失败**（权限/占用）还是**配置失败**（先跑 `nginx -t` 就能把后者提前暴露）。
+- `ps` 有进程但 `curl` 不通，最常见的是 `server` 块里 `listen` 端口与实际访问端口不一致，或者 `root` 指向的目录没有 index 文件。
+
 ### 3.8 做成 systemd 服务（生产必备）
 
 源码安装的 Nginx 没有自带服务单元，需要自己写 `/etc/systemd/system/nginx.service`：
@@ -322,6 +452,25 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now nginx
 sudo systemctl status nginx
 ```
+
+### 3.8.1 systemd 托管下的服务状态流转
+
+```mermaid
+stateDiagram-v2
+    [*] --> inactive
+    inactive --> active: systemctl start<br/>先跑 ExecStartPre=nginx -t
+    active --> active: systemctl reload<br/>= nginx -s reload 平滑
+    active --> inactive: systemctl stop<br/>= nginx -s quit 优雅退出
+    active --> failed: 进程崩溃 / ExecStartPre 语法检查失败
+    failed --> inactive: systemctl reset-failed
+    inactive --> [*]: disable 后重启不再拉起
+```
+
+图解说明：
+
+- `ExecStartPre=/usr/local/nginx/sbin/nginx -t` 的作用是把「配置写错」拦在启动之前：语法不过就直接 failed，不会把已经在跑的进程搞挂。
+- `Type=forking` 表示 systemd 等待 master fork 出 worker 后就认为启动成功，因此必须配 `PIDFile`，否则 systemd 找不到主进程。
+- `active → active` 的 reload 是热更新：老 worker 处理完手头请求再退出，客户端无感知，这是 Nginx 相对其他服务器的重要优势。
 
 ### 3.9 最小配置示例
 
@@ -482,6 +631,33 @@ Reading: 6 Writing: 179 Waiting: 106
 
 ## 四、常见问题与注意事项
 
+```mermaid
+flowchart TD
+    A[遇到问题] --> B{报错出现在哪个阶段?}
+    B -->|configure 阶段| C{报错关键词}
+    C -->|requires the PCRE library| C1[装 pcre-devel<br/>或 --with-pcre 指向源码目录]
+    C -->|requires the zlib library| C2[装 zlib-devel<br/>或 --with-zlib 指向源码目录]
+    C -->|openssl/ssl.h not found| C3[装 openssl-devel<br/>或 --with-openssl 指对路径]
+    B -->|启动阶段| D{报错关键词}
+    D -->|unknown directive ssl| D1[没编 --with-http_ssl_module<br/>只能重新 configure + make]
+    D -->|Permission denied| D2[非 root 绑特权端口]
+    D -->|Address already in use| D3[端口被占<br/>ss -lntp 查占用者]
+    D -->|invalid PID number| D4[pid 文件缺失/主进程已死]
+    B -->|运行阶段| E{现象}
+    E -->|error while loading shared libraries| E1[ldconfig 刷新<br/>或改静态链接]
+    E -->|访问 403| E2[root 路径/权限/无 index 文件]
+    E -->|访问 502| E3[后端 proxy_pass 不通<br/>看 error.log upstream 报错]
+    E -->|连接数上不去| E4[调大 worker_connections<br/>并同步 LimitNOFILE]
+```
+
+图解说明：
+
+- 按「configure → 启动 → 运行」三个阶段切分，能把 12 类常见问题迅速定位到一小类里，避免乱试。
+- configure 阶段的报错几乎都是「依赖没找到」，而 `--with-pcre`/`--with-zlib` 指向**源码目录**这一点是最常见的理解偏差。
+- 运行阶段的问题优先看 `logs/error.log`，Nginx 的报错信息通常很具体（含 upstream 地址、文件路径、errno）。
+
+
+
 1. **`unknown directive "ssl"`**。最典型的问题，原因是编译时没加 `--with-http_ssl_module`。用 `nginx -V` 确认 `configure arguments` 里是否有该参数；没有就必须重新编译。
 2. **`error: the HTTP rewrite module requires the PCRE library`**。缺 `pcre-devel`（`yum install pcre-devel`）或 `--with-pcre` 路径指错。`--with-pcre` 指向的是源码目录，不是安装目录。
 3. **`error: the HTTP gzip module requires the zlib library`**。缺 `zlib-devel`，或 `--with-zlib` 路径不对。
@@ -496,6 +672,44 @@ Reading: 6 Writing: 179 Waiting: 106
 12. **平滑升级**。Nginx 支持热升级：把旧二进制改名，新二进制放回原位，发 `USR2` 给主进程，再发 `WINCH` 让旧 worker 优雅退出，最后发 `QUIT` 给旧主进程。细节建议参考官方文档，不要凭记忆操作生产。
 
 ## 五、小结
+
+```mermaid
+mindmap
+  root((Nginx 源码安装))
+    依赖
+      OpenSSL → HTTPS
+      PCRE → rewrite/location 正则
+      zlib → gzip
+      优先用系统 -devel 包
+    编译三步
+      configure 决定功能
+      make 编译
+      make install 拷贝
+    关键参数
+      --prefix
+      --with-http_ssl_module
+      --with-pcre 指向源码目录
+      --with-zlib 指向源码目录
+      --add-module 第三方模块
+    运维四件套
+      nginx -V 看模块
+      nginx -t 查语法
+      nginx -s reload 平滑
+      systemd unit 托管
+    生产落地
+      专用非 root 用户
+      logrotate + reopen 切割
+      stub_status 监控
+      定期重新编译修 CVE
+```
+
+图解说明：
+
+- 五个分支对应本笔记的五条主线：依赖、编译、参数、命令、生产化，复习时按分支回忆即可。
+- 「关键参数」与「运维四件套」是最高频的两块，前者决定能不能用，后者决定出问题能不能查。
+- 最后一支提醒源码编译的隐性成本：不受包管理器升级管理，必须自建重编流程。
+
+
 
 - Nginx 源码编译的经典依赖链是 **openssl → pcre → zlib → nginx**，顺序不能乱：先有库，Nginx 的 `./configure` 才能探测到。
 - 三步走：`./configure`（决定功能与路径）→ `make` → `make install`。`&&` 串联可以让失败时及时停下。

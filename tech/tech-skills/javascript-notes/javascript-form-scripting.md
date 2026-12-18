@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # JavaScript<表单脚本>
 
+> **一句话**：表单脚本的两层职责是「基础校验（减少无效往返）」与「增强控件（补齐原生做不到的能力）」；无论前端做得多好，服务端都必须重新校验——前端校验负责体验，服务端校验负责安全。
+
 ## 背景：表单脚本解决什么问题
 
 JavaScript 最初的一个应用，就是分担服务器处理表单的责任，打破处处依赖服务器的局面。尽管目前的 Web 和 JavaScript 已经有了长足的发展，但 Web 表单的变化并不明显。由于 Web 表单没有为许多常见的任务提供现成的解决手段，很多开发人员不仅会在验证表单时使用 JavaScript，而且还增强了一些标准表单控件的默认行为。
@@ -17,6 +19,27 @@ JavaScript 最初的一个应用，就是分担服务器处理表单的责任，
 2. **增强职责**：标准控件能力有限（日期选择、级联下拉、实时搜索建议、文件拖拽上传、富文本输入），需要脚本补齐。
 
 理解表单脚本的关键在于分清**两种校验**：浏览器内置的约束校验（HTML 属性 + Constraint Validation API）与自定义 JS 校验。前者不写代码就能生效、体验统一；后者用于复杂规则。**无论哪一种，前端校验都只是体验优化，服务端必须重新校验**，因为前端代码可以被绕过。
+
+```mermaid
+flowchart TD
+    A[用户填写表单] --> B[第一道 浏览器约束校验<br/>required pattern min max type]
+    B -->|不通过| C[浏览器提示并聚焦<br/>invalid 事件 不冒泡]
+    B -->|通过| D[第二道 自定义 JS 校验<br/>submit 事件里 checkValidity]
+    D -->|不通过| E[阻止提交 preventDefault<br/>展示自定义错误]
+    D -->|通过| F[前端加工 FormData 提交]
+    F --> G[第三道 服务端校验<br/>唯一的安全边界]
+    G -->|不通过| H[返回错误 保留用户输入]
+    G -->|通过| I[入库成功]
+    C --> A
+    E --> A
+    H --> A
+```
+
+图解说明：
+
+- 三道关卡各管一件事：原生属性管「格式与必填」，JS 管「复杂业务规则」，服务端管「安全」。
+- 前两道都发生在浏览器里，用户可以关掉 JS、改 DOM 属性、直接发请求——所以它们只算体验优化。
+- 校验失败时的正确姿势是**保留输入、聚焦第一个出错字段**，而不是清空表单或直接禁用提交按钮。
 
 ## 一、表单基础
 
@@ -63,6 +86,35 @@ form.addEventListener('submit', function (event) {
 
 `reset` 事件同理：通过 `form.reset()` 或点击重置按钮触发，默认行为是把所有字段恢复到初始值，可以在处理函数中 `preventDefault()` 阻止。
 
+```mermaid
+sequenceDiagram
+    participant U as 用户
+    participant F as form 元素
+    participant V as 约束校验
+    participant J as 你的 submit 处理函数
+    U->>F: 点击提交按钮 或 按回车
+    F->>V: 先做约束校验
+    alt 校验不通过
+      V-->>U: 显示提示 触发 invalid 事件（不冒泡）
+      Note over F: 提交被中止 不会触发 submit
+    else 校验通过
+      V->>J: 触发 submit 事件
+      alt 处理函数调用 preventDefault
+        J->>J: 收集 FormData 走 fetch 提交
+      else 未阻止
+        J->>F: 浏览器按 action 与 method 正常提交
+      end
+    end
+    Note over F: form.submit() 完全跳过校验与 submit 事件
+    Note over F: form.requestSubmit() 则两条都会走
+```
+
+图解说明：
+
+- 顺序很重要：**约束校验先于 `submit` 事件**，所以校验不通过时你的提交处理函数根本不会执行。
+- `form.submit()` 是「后门」：不触发 `submit` 事件也不校验，做拦截或 AJAX 提交应使用 `requestSubmit()`。
+- 走 `preventDefault()` 这条路时，表单数据建议用 `new FormData(form)` 收集，文件也能一并带上。
+
 ### 1.3 通过 `form.elements` 访问字段
 
 `form.elements` 是一个包含所有表单字段的集合（`HTMLFormControlsCollection`），既可以按下标访问，也可以按 `name` 访问：
@@ -77,6 +129,31 @@ console.log(qty.value);                  // 输出 "1"
 ```
 
 > 注意：**按 name 访问时，返回的不一定是单个元素**。如果多个控件共用同一个 `name`（典型的就是单选按钮组），`form.elements[name]` 返回的是一个 `RadioNodeList`，需要按 `length` / 下标处理。
+
+```text
+表单的对象结构（form.elements 是唯一的入口）
+
+  form#order
+  ├── elements  ← HTMLFormControlsCollection
+  │   ├── [0] input#name   name="name"   → 按下标访问
+  │   ├── [1] input#qty    name="qty"    → 按下标访问
+  │   ├── [2] button[type=submit]        → 不提交自身
+  │   └── ["pay"]  → RadioNodeList（同名的一组）
+  │        ├── input[type=radio] value=wx  checked
+  │        └── input[type=radio] value=ali
+  └── 提交时的键值来源：只有「带 name + 未 disabled」的控件
+
+  同名返回集合的三种典型场景
+    radio 组      → RadioNodeList
+    checkbox 组   → 同名多个
+    select multiple → 多值，序列化时要逐个输出
+```
+
+图解说明：
+
+- `form.elements` 同时支持**下标**与 **name** 两种访问方式，按 name 拿到的可能是集合而不是单个元素。
+- 排查「表单数据丢了」按这张图从上往下看：有没有 `name`、是不是 `disabled`、是不是未选中的单选/复选、是不是文件域。
+- `disabled` 与 `readOnly` 的区别也在这里：前者不提交也不校验，后者不能改但照常提交。
 
 ## 二、表单字段的共性
 
@@ -114,6 +191,32 @@ nameInput.addEventListener('change', () => {
   console.log('输入结束，最终值：', nameInput.value);
 });
 ```
+
+```text
+文本框上四个事件的触发时机（以「输入 abc 后点到别处」为例）
+
+  时间轴 ────────────────────────────────────────────────────────►
+  聚焦        敲 a   敲 b   敲 c      点击别处
+   │           │      │      │          │
+   ├─ focus    │      │      │          ├─ blur
+   │           │      │      │          │
+   ├─ focusin  │      │      │          ├─ focusout
+   │           │      │      │          │
+   │        input   input   input       │
+   │           │      │      │          │
+   └───────────┴──────┴──────┴──────────┴─ change（值变了 + 失去焦点 才触发）
+
+  focus / blur      不冒泡   → 只能绑在元素自己身上
+  focusin / focusout 会冒泡  → 适合在 form 上做事件委托
+  input             每次变化 → 实时搜索 字符计数
+  change            结束一次编辑 → 失焦校验 提交前加工
+```
+
+图解说明：
+
+- `input` 与 `change` 的区别是「每次变化」还是「一次编辑结束」，做实时提示必须用 `input`。
+- `focus`/`blur` 不冒泡，想在表单上统一监听焦点流转请改用 `focusin`/`focusout`。
+- 选择框、单选、复选上的 `change` 在**选中改变时立刻触发**，不需要等失去焦点——这是最容易搞混的一点。
 
 ## 三、文本框
 
@@ -227,6 +330,34 @@ console.log('已选标签：', chosen);   // 例如 ["a", "c"]
 ```
 
 `option` 的 `value` 缺省时取其文本内容；`text` / `label` 用于显示。多选框要用 `multiple` 属性并配合 `size`。
+
+```text
+select 的对象结构与两种取值方式
+
+  select#city  (type = "select-one" 或 "select-multiple")
+  ├── selectedIndex → 2        当前选中项的下标（单选用它最省事）
+  ├── value        → "sh"      当前选中项的 value（单选）
+  └── options      → HTMLOptionsCollection
+       ├── [0] option  value=""    text="请选择"  selected=false
+       ├── [1] option  value="bj"  text="北京"    selected=false
+       ├── [2] option  value="sh"  text="上海"    selected=true
+       └── [3] option  value="gz"  text="广州"    selected=false
+
+  单选取值：sel.value  或  sel.options[sel.selectedIndex].value
+  多选取值：遍历 options 收集所有 selected === true 的项
+
+  增删改
+    清空     select.options.length = 0      （比逐个 remove 快）
+    追加     select.add(new Option(text, value))
+    指定位置 select.add(opt, index)
+    删除     select.remove(index)
+```
+
+图解说明：
+
+- `selectedIndex` 与 `options` 是两个视角：前者说「选的是第几个」，后者说「有哪些可选」。
+- 多选没有单一 `value`，必须遍历 `options` 收集 `selected` 为真的项。
+- 级联选择的核心动作就是「清空 + 重新 add」，清空用 `options.length = 0` 效率最高。
 
 ### 4.1 级联选择
 
@@ -401,6 +532,31 @@ console.log(serialize(document.getElementById('order')));
 
 关键是**对键和值都做 `encodeURIComponent`**，否则中文、`&`、`=` 会破坏结构。
 
+```mermaid
+flowchart TD
+    A[遍历 form.elements 的每个字段] --> B{有 name 吗?}
+    B -->|没有| X[跳过 不提交]
+    B -->|有| C{disabled 吗?}
+    C -->|是| X
+    C -->|否| D{type 属于 submit button reset file?}
+    D -->|是| X
+    D -->|否| E{是 checkbox 或 radio?}
+    E -->|是| F{checked 吗?}
+    F -->|否| X
+    F -->|是| Y[输出 name=value]
+    E -->|否| G{是 select multiple?}
+    G -->|是| H[遍历 options 输出所有 selected]
+    G -->|否| Y
+    Y --> Z[键值都做 encodeURIComponent 后用 & 连接]
+    H --> Z
+```
+
+图解说明：
+
+- 这棵树就是「手写序列化」的全部规则，漏掉任何一个判断都会造成数据丢失或多余字段。
+- 用 `new FormData(form)` 可以省掉整棵树：它自动遵守「有 name、未 disabled」这条规则，并且能带上文件。
+- 手写 URL 编码时**键和值都要编码**，否则中文、`&`、`=` 会破坏 `a=1&b=2` 的结构。
+
 ## 八、约束校验 API
 
 HTML5 提供了一套不写 JS 就能生效的校验机制，属性写在标签上：
@@ -480,6 +636,28 @@ form.addEventListener('invalid', (e) => {
 ```
 
 > `invalid` 事件**不冒泡**，要在 `form` 上统一监听必须使用捕获（第三个参数 `true`）或 `addEventListener` 的 `capture: true` 选项。这是实践中很容易踩的一个坑。
+
+```mermaid
+flowchart TD
+    A[要校验一个字段] --> B{规则能用 HTML 属性表达吗?}
+    B -->|能 必填 范围 长度 格式| C[写 required min max minlength pattern]
+    C --> D[不写 JS 就有校验 提示由浏览器统一给出]
+    B -->|不能 例如公司邮箱后缀| E[setCustomValidity 自定义错误]
+    E --> F[注意 先清空旧消息 否则字段永远 invalid]
+    B -->|需要跨字段或异步| G[submit 事件里手动判断]
+    G --> H{整表通过吗?}
+    H -->|否| I[querySelector :invalid 找第一个并 focus<br/>同时展示全部错误]
+    H -->|是| J[FormData 提交 服务端再校验一遍]
+    D --> K{要统一提示文案吗?}
+    K -->|要| L[form 上加 novalidate<br/>自己读 validity 渲染提示]
+    K -->|不要| M[用浏览器原生提示]
+```
+
+图解说明：
+
+- 决策的第一原则是**能用原生属性就用原生**：不写代码就有校验，且体验与无障碍都由浏览器负责。
+- `setCustomValidity()` 的最大坑是**不会自动清除**：再次校验前必须先设为空字符串，否则字段会一直 invalid。
+- 统一提示文案时用 `novalidate` + 自己读 `validity` 各标志位渲染，但别忘了服务端仍然要重新校验。
 
 ## 九、富文本编辑
 

@@ -7,6 +7,33 @@ source: OneNote 本地全文索引导出
 
 # Linux<jdk 安装>
 
+> **一句话**：手工装 JDK 只有两件事——把 tarball 解压到一个固定目录、把 `JAVA_HOME` 与 `PATH` 配好并 `source` 生效；真正的坑是「环境变量对 systemd 启动的服务不生效」和「JDK 8 的 `java.security` 路径在 9+ 已变」。
+
+## JDK / JRE / JVM 的包含关系
+
+```mermaid
+flowchart TD
+    subgraph JDK
+      subgraph JRE
+        JVM[JVM<br/>执行字节码的虚拟机]
+        RT[运行时类库<br/>rt.jar 等]
+        BIN1[java 启动器]
+      end
+      C[javac 编译器]
+      T[开发与诊断工具<br/>jar / jps / jstack / jmap / jstat / jdeps]
+      SRC[src.zip 源码]
+    end
+    APP[Java 应用 / Tomcat] --> JRE
+    DEV[编译打包排障] --> JDK
+    T -.->|线上 OOM 死锁高 CPU<br/>必须靠这些工具| OPS[运维排障]
+```
+
+图解说明：
+
+- 三者是**包含**关系：JVM ⊂ JRE ⊂ JDK；只装 JRE 能跑不能编译，也没有 `jstack`/`jmap` 这些排障工具。
+- 「服务器只需要 JRE」是个常见误区：线上遇到 OOM、线程死锁、高 CPU 时全靠 JDK 里的诊断工具，所以生产环境直接装 JDK。
+- `jdeps` 也是 JDK 独有能力，升级 JDK 前用它静态检查应用是否引用了 JDK 内部 API，是评估升级风险的第一道关。
+
 ## 一、背景：为什么要在 Linux 上手工装 JDK
 
 Java 应用的运行离不开 JVM（Java Virtual Machine，Java 虚拟机），而 JVM 来自 JDK/JRE 安装包。在 Linux 服务器上部署 Java 服务，常见的 JDK 获取方式有三种：
@@ -54,6 +81,28 @@ jdk1.8.0_161/
 
 关于 `CLASSPATH`：原文写的是 `export CLASSPATH=.:${JAVA_HOME}/lib:${JRE_HOME}/lib`。需要说明的是，JDK 8 以后 JVM 默认会加载 `$JAVA_HOME/lib` 下的核心类库，`CLASSPATH` 中的 `.`（当前目录）是重点——它保证在当前目录编译出的 class 文件能被找到（命令行下 `java Hello` 才能直接跑）。保留这个写法没有问题，属于传统习惯做法。
 
+### 2.2.1 环境变量的加载链与「谁读不到」
+
+```mermaid
+flowchart TD
+    A[登录 shell<br/>ssh 登录 / 终端登录] --> B[/etc/profile]
+    B --> C[for i in /etc/profile.d/*.sh<br/>按文件名顺序加载]
+    C --> D[~/.bash_profile → ~/.bashrc]
+    D --> E[JAVA_HOME / PATH 生效]
+    F[非登录交互 shell<br/>su 之后 / 脚本里] --> G[只读 ~/.bashrc<br/>不一定经过 /etc/profile]
+    H[systemd 服务 / crontab] --> I[完全不读 shell 初始化脚本<br/>环境是干净的]
+    I --> J[必须在 unit 里写 Environment=<br/>或启动脚本里 source jdk.sh]
+    E --> K[java / javac 命令可用]
+    G --> K
+    J --> K
+```
+
+图解说明：
+
+- `/etc/profile` 只对**登录 shell** 生效；`source /etc/profile` 只能让**当前终端**立刻生效，其他会话要重新登录。
+- systemd 启动的服务、crontab 任务拿不到 shell 初始化里的变量，这是「手工配了但 Tomcat 起不来报找不到 JAVA_HOME」的最常见原因。
+- 推荐做法是写在 `/etc/profile.d/jdk.sh`（一个软件一个文件，便于升级回滚），同时在 systemd unit 里显式 `Environment="JAVA_HOME=..."` 双保险。
+
 ### 2.3 为什么用 `/etc/profile`
 
 `/etc/profile` 是**登录 shell** 的全局初始化脚本，对所有用户生效。常见的环境变量配置位置有：
@@ -64,6 +113,63 @@ jdk1.8.0_161/
 - `/etc/environment`：非 shell 方式读取的环境定义，不支持 `export`/变量展开。
 
 注意：`/etc/profile` 只对**之后新开的登录会话**生效，当前会话需要手工 `source`。原文最后一步 `source /etc/profile` 做的就是这件事。
+
+## 安装流程与 PATH 顺序
+
+```mermaid
+flowchart TD
+    A[rpm -qa | grep java] --> B{有旧 JDK?}
+    B -->|有且确认可删| B1[rpm -e 包名<br/>必要时 --nodeps]
+    B -->|有但不敢删| B2[保留共存<br/>靠 JAVA_HOME 切换]
+    B -->|无| C
+    B1 --> C[tar -zxvf jdk-8-linux-x64.tar.gz]
+    B2 --> C
+    C --> D[mkdir -p /usr/java<br/>mv jdk1.8.0_161 /usr/java/]
+    D --> E[写环境变量<br/>/etc/profile 或 /etc/profile.d/jdk.sh]
+    E --> F[source 使当前会话生效]
+    F --> G[echo $JAVA_HOME 确认路径]
+    G --> H[which java 确认命中的是新 JDK]
+    H --> I[java -version / javac -version<br/>两者版本应一致]
+    I --> J[编译运行 Hello World 端到端验证]
+    J --> K{跑 Tomcat 吗?}
+    K -->|是| L[改 java.security 的 securerandom.source<br/>或加 -Djava.security.egd]
+    K -->|否| M[完成]
+```
+
+图解说明：
+
+- 「卸载旧 JDK」这一步要谨慎：加 `--nodeps` 强删可能连带破坏依赖它的系统工具，多数情况下让多版本共存更安全。
+- 验证环节是**递进**的：变量值 → 命中的可执行文件 → 版本号一致性 → 真正编译运行一次，任何一层不对都说明前面有步骤没生效。
+- 最后一步的 `java.security` 修改是可选优化，但升级 JDK 后必须重做，否则「启动加速」会静默失效。
+
+PATH 顺序为什么重要：
+
+```text
+PATH=${JAVA_HOME}/bin:$PATH   ✓ 新 JDK 放最前
+
+  命令查找顺序（从左到右，命中即止）
+  ┌──────────────────────────┐
+  │ /usr/java/jdk1.8.0_161/bin/java   ← 先命中，新版本生效 ✓
+  │ /usr/bin/java                    ← 系统自带 OpenJDK
+  │ /usr/local/bin/...
+  └──────────────────────────┘
+
+PATH=$PATH:${JAVA_HOME}/bin   ✗ 新 JDK 放最后
+
+  ┌──────────────────────────┐
+  │ /usr/bin/java                    ← 先命中，系统旧版本生效 ✗
+  │ ...                              ← 永远不会走到这里
+  │ /usr/java/jdk1.8.0_161/bin/java
+  └──────────────────────────┘
+
+排查命令：which -a java javac   ← 列出所有命中的路径，能看出 PATH 里到底有几个 JDK
+```
+
+图解说明：
+
+- `PATH` 是「先到先得」的列表，新 JDK 放在最前面才能覆盖系统自带的 `/usr/bin/java`。
+- 版本号不一致（`java` 是 1.8 而 `javac` 是 1.7）几乎总是因为 PATH 里混了多个 JDK，用 `which -a` 一次就能看出来。
+- `JAVA_HOME` 不参与命令查找，它只给 Tomcat、Maven 等程序用来定位 JDK；两者要指向同一个目录才不会打架。
 
 ## 三、详细安装步骤
 
@@ -240,6 +346,34 @@ securerandom.source=file:/dev/./urandom
 - `/dev/urandom` 是**非阻塞**的：熵池不足时用伪随机算法继续输出，不等待。把它作为熵源可以让启动瞬间完成。
 - 写法上的怪点是 `file:/dev/./urandom` 中间多了个 `/./`。这是历史上的一个**兼容性写法**：早期某些 JDK 版本内部会对路径做字符串处理，直接写 `file:/dev/urandom` 可能被解析成相对路径或被符号链接规则干扰，加 `/./` 能规避该问题。后来很多版本已不需要，但保留这个写法仍然兼容，属于业界沿用的惯用写法。
 
+### 3.5.1 SecureRandom 阻塞导致启动慢的时序
+
+```mermaid
+sequenceDiagram
+    participant T as Tomcat 启动
+    participant S as SecureRandom
+    participant R as /dev/random 阻塞式
+    participant U as /dev/urandom 非阻塞
+    Note over T: 生成 Session ID / 加密密钥
+    T->>S: 请求随机数
+    alt 默认：securerandom.source=file:/dev/random
+        S->>R: 读取熵
+        Note over R: 熵池不足（无键盘鼠标、刚开机）<br/>一直阻塞等待
+        R-->>S: 迟迟不返回
+        S-->>T: 启动日志停在最后一行<br/>「看起来卡死」，可能等数分钟到数十分钟
+    else 改为 file:/dev/./urandom
+        S->>U: 读取
+        U-->>S: 熵不足时用伪随机继续输出，立即返回
+        S-->>T: 启动瞬间完成
+    end
+```
+
+图解说明：
+
+- 症状特征很固定：启动日志停在最后一行不动、CPU 几乎为 0、没有报错——这不是死锁，是**在等熵**。
+- `/dev/random` 阻塞、`/dev/urandom` 不阻塞是核心差别；现代内核（Linux 4.8 之后）两者熵池已合并，输出质量基本一致，所以改用 urandom 在绝大多数场景是安全且推荐的。
+- 不想全局改文件时，用 `-Djava.security.egd=file:/dev/./urandom` 在应用层覆盖；或装 `rng-tools` 从根本补充熵池。
+
 **安全权衡**：
 
 - `/dev/urandom` 在密码学上并不"弱"，现代内核（Linux 4.8 之后）已经把 `/dev/random` 和 `/dev/urandom` 的熵池合并，两者的输出质量基本一致，`/dev/random` 的阻塞特性更多是历史遗留。所以这个修改在绝大多数场景是安全且推荐的。
@@ -342,6 +476,31 @@ echo "已切换到 $TARGET，新开的登录会话生效；当前会话请执行
   fi
   ```
   这类前置检查能把"环境变量没继承"的问题在启动第一秒就暴露出来，而不是等到应用启动一半才失败。
+
+### 4.14 多版本切换与升级的决策
+
+```mermaid
+flowchart TD
+    A[需要换 JDK 版本] --> B{只是临时切一下?}
+    B -->|是| B1[改 /etc/profile.d/jdk.sh 的 JAVA_HOME<br/>source 后当前会话生效]
+    B -->|否| C[评估应用兼容性<br/>jdeps -jdkinternals app.jar]
+    C --> D{有内部 API 引用?}
+    D -->|有| D1[先在测试环境改造<br/>不要直接升级生产]
+    D -->|无| E[新版本解压到并列目录<br/>不要覆盖旧目录]
+    E --> F[改 JAVA_HOME 指向新目录]
+    F --> G[重做 java.security 修改]
+    G --> H[测试环境完整回归<br/>启动日志 GC 日志 JNI 字体]
+    H --> I{通过?}
+    I -->|否| I1[改回旧 JAVA_HOME 重启<br/>并列目录保证秒级回滚]
+    I -->|是| J[灰度升级一台<br/>观察一个业务高峰]
+    J --> K[全量推广<br/>旧版本保留一个迭代周期]
+```
+
+图解说明：
+
+- 多版本共存的关键是「并列目录 + 改一个变量」，永远不要覆盖旧目录，否则出问题没有回滚路径。
+- 升级前用 `jdeps` 静态检查内部 API 引用，是成本最低的风险预判手段；`sun.misc.Unsafe`、反射访问内部类是高危信号。
+- 已运行的 Java 进程不会因为改环境变量而换 JVM，必须重启服务；systemd 场景下重启时会重新读取 `Environment=`。
 
 ## 五、小结
 

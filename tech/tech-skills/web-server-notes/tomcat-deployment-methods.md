@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Tomcat<部署方式>
 
+> **一句话**：所有部署方式本质只有一件事——让 Tomcat 把一个带 `WEB-INF` 的目录（或 WAR）登记为一个 Context，区别只在「由谁触发登记」。
+
 Tomcat<部署方式>
 
 ## 一、背景
@@ -31,6 +33,88 @@ myapp/
 ```
 
 两个关键点：`WEB-INF/classes` 与 `WEB-INF/lib` 是类加载器搜索路径，应用的类与依赖 jar 都从这里来；`WEB-INF` 目录受容器保护，浏览器无法直接 URL 访问其中内容（配置文件、class 不会泄露），这是 Web 应用的安全边界。
+
+### 1.1.1 五种部署方式如何登记 Context
+
+```mermaid
+flowchart TD
+    A["构建产物<br/>target/myapp/ 或 myapp.war"] --> B{"选择哪种登记方式?"}
+    B -->|放 webapps| C["① 目录 / WAR 自动扫描<br/>Host 扫描 appBase"]
+    B -->|conf/Catalina/localhost| D["② 独立 Context 描述文件<br/>文件名即 path"]
+    B -->|写 server.xml| E["③ 内联 &lt;Context&gt;<br/>需重启"]
+    B -->|java -jar| F["④ Spring Boot 内嵌 Tomcat<br/>Context 就是应用自身"]
+    B -->|加 Nginx| G["⑤ 反向代理收口<br/>不改变登记方式"]
+    C --> H["StandardContext 注册完成"]
+    D --> H
+    E --> H
+    F --> H
+    G -.仍需前四种之一.-> H
+    H --> I["可访问 http://host:port/path/"]
+```
+
+图解说明：
+
+- 五种方式里只有前四种会**真正登记 Context**；Nginx 反代只是把流量转发过来，Tomcat 侧仍要有一个已登记的 Context。
+- ① 是「目录即配置」，② 是「文件即配置」，③ 是「写在主配置里」——可控性依次升高，运维友好度则是 ② > ① > ③。
+- ④ 干脆把容器塞进应用进程，「部署」退化为进程管理，这也是 Spring Boot 时代的默认形态。
+- 无论哪种方式，最终产物都是同一个 `StandardContext` 对象，运行时行为完全一致。
+
+```text
+webapp 目录结构与「谁能访问它」
+
+myapp/                          ← docBase（物理位置，容器从这里读文件）
+├── index.jsp        ────────────  ✔ 浏览器可直接 URL 访问
+├── static/app.js    ────────────  ✔ 浏览器可直接 URL 访问
+├── META-INF/
+│   └── context.xml  ────────────  ✘ 容器读取，浏览器访问不到
+└── WEB-INF/         ────────────  ✘ 整个目录受保护，URL 访问一律 404
+    ├── web.xml      ────────────  部署描述符
+    ├── classes/     ────────────  编译后的 .class（按包名分目录）
+    │   └── com/demo/OrderServlet.class
+    └── lib/         ────────────  依赖 jar
+        ├── mysql-connector-j.jar
+        └── spring-core.jar
+
+访问 /myapp/index.jsp      → DefaultServlet/JspServlet 读文件返回
+访问 /myapp/WEB-INF/web.xml → 404（容器主动拦截）
+```
+
+图解说明：
+
+- `WEB-INF` 是**安全边界**而不是约定：容器会在 URL 匹配阶段直接拒绝，任何放在里面的配置、class、jar 都不会被下载走。
+- 类加载器只搜索 `WEB-INF/classes` 与 `WEB-INF/lib`，所以把 jar 放在别处是无效的（容易踩的坑）。
+- `META-INF/context.xml` 属于「应用自带配置」，随 war 一起发布，升级时会被覆盖。
+- 静态资源（`static/`、`index.jsp`）可以直接访问，正是它们决定了「目录式部署能直接跑页面」。
+
+### 1.1.2 部署位置与磁盘布局
+
+```text
+三种「手动」部署方式分别把配置写在哪
+
+$CATALINA_HOME/
+├── conf/
+│   ├── server.xml                      ← ③ 内联 <Context path="/myapp" docBase="..."/>
+│   └── Catalina/
+│       └── localhost/
+│           ├── myapp.xml               ← ② 独立描述文件，文件名 = context path
+│           └── ROOT.xml                ← ② 访问路径为 ""（根应用）
+├── webapps/                            ← ① appBase，Host 启动/运行期扫描这里
+│   ├── ROOT/                           ← 根应用，访问 /
+│   ├── myapp/                          ← 解包目录，访问 /myapp
+│   └── myapp.war                       ← WAR 包，unpackWARs=true 时解压成 myapp/
+└── logs/
+    └── catalina.out                    ← 部署成功与否的第一现场
+
+另：② 可以把 docBase 指向 webapps 之外，例如 /opt/apps/myapp，
+    这样应用文件与容器安装目录彻底分离，升级 Tomcat 不影响应用。
+```
+
+图解说明：
+
+- ① 的 context path 由**目录名/包名**决定，改名即改访问路径——这是最直观的「约定优于配置」。
+- ② 的 context path 由**文件名**决定，docBase 由文件内容决定，两者解耦，因此能把应用放到任意磁盘位置。
+- ③ 写在主配置里，改动需重启，且会与 ① 的扫描结果冲突（双重部署）。
+- ② 是生产首选：单文件单应用、可随环境拷贝、不动 `server.xml`。
 
 ### 1.2 部署的本质
 
@@ -67,6 +151,34 @@ curl -I http://localhost:8080/myapp/
 # 部署日志在 $CATALINA_HOME/logs/catalina.out：
 # 出现 "Deployment of deployment descriptor ... / deployment ... has finished in ... ms" 即成功
 ```
+
+```mermaid
+sequenceDiagram
+    participant MVN as Maven
+    participant FS as 磁盘
+    participant T as Tomcat（Host）
+    participant C as Context
+    participant B as 浏览器
+    MVN->>FS: mvn clean package → target/myapp/
+    MVN->>FS: cp -r target/myapp/ $CATALINA_HOME/webapps/
+    Note over T: 启动时 deployOnStartup 扫描 appBase
+    T->>FS: 扫描到目录 myapp，含 WEB-INF
+    T->>C: 创建 StandardContext（path=/myapp）
+    C->>C: 解析 WEB-INF/web.xml + 注解
+    C->>C: 加载 WEB-INF/classes 与 lib
+    C->>C: 初始化 Listener → Filter → Servlet
+    C-->>T: 部署完成，写入 catalina.out
+    B->>T: GET /myapp/
+    T->>C: 路由到 /myapp 的 Context
+    C-->>B: 200 OK
+```
+
+图解说明：
+
+- 部署的**触发点是 Host 扫描 appBase**，不是「拷文件」本身——文件放进去只是等待被扫描。
+- Context 启动顺序固定：先解析描述符，再加载类，最后按 Listener → Filter → Servlet 的顺序初始化。
+- 只有看到 `Deployment of web application ... has finished` 才算成功，浏览器白屏先回日志确认。
+- 运行期 `autoDeploy="true"` 时，Host 的后台线程会周期性做同样的扫描，因此新放的应用会被自动发现。
 
 ### 2.4 自动部署开关
 
@@ -222,6 +334,51 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/myapp/health
 ```
 
 回滚：软链指回上一版本目录，重启即完成——这是目录式部署相对 war 覆盖式部署最大的工程优势。
+
+### 8.4.1 版本化目录 + 软链的发布模型
+
+```text
+/opt/apps/
+├── myapp-2.3.0/          ← 历史版本，保留用于回滚
+├── myapp-2.3.1/          ← 本次发布的新版本
+├── myapp-2.3.2/          ← 正在制作中的下一个版本
+└── myapp -> myapp-2.3.1  ← 软链，Context 的 docBase 指向它
+
+conf/Catalina/localhost/myapp.xml:
+  <Context docBase="/opt/apps/myapp" reloadable="false"/>
+
+发布：rsync 到 myapp-2.3.2/ → ln -sfn myapp-2.3.2 myapp → 重启
+回滚：ln -sfn myapp-2.3.1 myapp → 重启（几十秒级，且不依赖旧包是否还在）
+清理：确认新版本稳定后，删除更早的版本目录
+```
+
+图解说明：
+
+- 软链让「应用实际内容」与「Tomcat 看到的路径」解耦，回滚只是改一个链接，不涉及文件复制。
+- `docBase` 始终写软链名而不写版本目录名，这样切换版本**不需要改配置文件**。
+- 对比 war 覆盖式发布：一旦覆盖失败或新版本有缺陷，旧文件已经没了，只能重新构建。
+- 前提是 `reloadable="false"`、`autoDeploy` 关闭——否则文件变化会触发意外重载，打乱发布节奏。
+
+```mermaid
+stateDiagram-v2
+    [*] --> 未部署
+    未部署 --> 部署中: Host 扫描到目录/WAR
+    部署中 --> 运行中: Context 启动成功
+    部署中 --> 部署失败: 类加载/描述符/JNDI 异常
+    运行中 --> 重载中: reloadable 触发 / autoDeploy 检测到更新
+    重载中 --> 运行中: 重新加载成功
+    重载中 --> 部署失败: 重载抛出异常
+    运行中 --> 已停止: shutdown / undeploy / 删除文件
+    已停止 --> [*]
+    部署失败 --> 部署中: 修复后重新触发
+```
+
+图解说明：
+
+- 「重载」不是「重启」：重载只重建该 Context 的类加载器，Tomcat 进程与其它应用不受影响。
+- 每次重载都会留下一个可能无法回收的 ClassLoader，反复重载最终导致 `OutOfMemoryError: Metaspace`。
+- 「部署失败」状态下应用通常无法访问（404 或 503），必须回到日志看第一处异常栈。
+- 生产环境的正确姿势是「运行中 → 已停止 → 部署中 → 运行中」这条完整路径，跳过重载态。
 
 ## 九、部署方式选型与排错决策树
 

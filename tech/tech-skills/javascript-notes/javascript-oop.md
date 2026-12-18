@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # JavaScript<面向对象的程序设计>
 
+> **一句话**：JavaScript 没有类，只有「对象 + 原型链」；弄懂属性描述符、`new` 的四个步骤和原型链查找顺序，就掌握了它全部的「面向对象」。
+
 ## 一、背景：ECMAScript 里的「对象」到底是什么
 
 面向对象（Object-Oriented，OO）的语言有一个标志，那就是它们都有类的概念，而通过类可以创建多个具有相同属性和方法的对象。ECMAScript 中没有类的概念，因此它的对象也与基于类的语言中的对象有所不同。
@@ -147,6 +149,37 @@ Object.defineProperty(person, "name", {
 > IE8 是第一个实现 `Object.defineProperty()` 方法的浏览器版本。然而，这个版本的实现存在诸多限制：只能在 DOM 对象上使用这个方法，而且只能创建访问器属性。由于实现不彻底，建议读者不要在 IE8 中使用 `Object.defineProperty()` 方法。
 
 补充一条实践要点：`Object.defineProperty()` 描述符里的字段是「全有或全有」的关系——**数据描述符**（`value`/`writable`）与**访问器描述符**（`get`/`set`）不能混用，同时出现会抛出 `TypeError`。另外，给一个已存在的不可配置属性重复定义同名属性，即使描述符完全相同，也会抛错。
+
+```text
+两种属性 × 四个特性
+
+  数据属性（存一个值）                 访问器属性（存一对函数）
+  ┌────────────────────────┐          ┌────────────────────────┐
+  │ [[Value]]      实际值  │          │ [[Get]]   读时调用     │
+  │ [[Writable]]  能否改值 │          │ [[Set]]   写时调用     │
+  │ [[Enumerable]] 能否枚举│          │ [[Enumerable]] 能否枚举│
+  │ [[Configurable]] 能否删│          │ [[Configurable]] 能否删│
+  └────────────────────────┘          └────────────────────────┘
+        ▲                                     ▲
+        └── 只能二选一，同一个描述符里混用 → TypeError
+
+  默认值对照（最容易踩的坑）
+  ┌──────────────────┬───────────────┬───────────────────────┐
+  │ 特性             │ 直接赋值创建  │ defineProperty 不写   │
+  ├──────────────────┼───────────────┼───────────────────────┤
+  │ configurable     │ true          │ false（不可逆！）     │
+  │ enumerable       │ true          │ false                 │
+  │ writable         │ true          │ false                 │
+  │ value / get / set│ 指定的值      │ undefined             │
+  └──────────────────┴───────────────┴───────────────────────┘
+```
+
+图解说明：
+
+- 四个特性里 `[[Configurable]]` 是**单向门**：一旦设为 `false`，就再也改不回 `true`，只能把 `writable` 从 `true` 改成 `false`（不能反向）。
+- 「直接赋值」与「`defineProperty`」的默认值**完全相反**，这是 `Object.defineProperty` 最大的坑：不写 `enumerable` 就等于不可枚举，`for-in`/`Object.keys()` 里直接消失。
+- 数据描述符和访问器描述符是互斥的两套字段，同时出现 `value` 和 `get` 会直接抛 `TypeError`。
+- 判别属性类型用 `Object.getOwnPropertyDescriptor(obj, "prop")`，返回的对象里有 `value`/`writable` 就是数据属性，有 `get`/`set` 就是访问器属性。
 
 ### 3.2 访问器属性
 
@@ -373,6 +406,27 @@ var person2 = new Person("Greg", 27, "Doctor");
 3. 执行构造函数中的代码（为这个新对象添加属性）；
 4. 返回新对象。
 
+```mermaid
+flowchart TD
+    A["new Person('Nicholas', 29)"] --> B["1. 创建一个空对象 obj"]
+    B --> C["2. obj.[[Prototype]] = Person.prototype"]
+    C --> D["3. this 指向 obj<br/>绑定构造函数作用域"]
+    D --> E["4. 执行函数体<br/>this.name = 'Nicholas' ..."]
+    E --> F{"构造函数 return 了吗?"}
+    F -->|没 return 或 return 基本值| G["返回 obj（忽略基本值返回值）"]
+    F -->|return 一个对象| H["返回那个对象（obj 被丢弃）"]
+    G --> I["person1.constructor === Person<br/>person1 instanceof Person"]
+    H --> I2["instanceof Person 为 false<br/>（寄生构造函数模式）"]
+```
+
+图解说明：
+
+- `new` 做的第一件事不是「调用函数」，而是**造一个空对象并把它的原型指向 `Person.prototype`**——这就是实例与构造函数原型之间那条唯一的连线。
+- `this` 只是被「借来」指向这个新对象，所以构造函数里所有 `this.xxx = ...` 都是往新对象上挂自有属性。
+- **返回值规则很反直觉**：`return` 基本值会被忽略（仍返回新对象），只有 `return` 一个对象才会顶替新对象——这正是 4.6 寄生构造函数模式能成立的原因。
+- 忘记 `new` 时，步骤 2、3 全部失效，`this` 变成全局对象或 `undefined`，属性就写到全局去了。
+
+
 在前面例子的最后，`person1` 和 `person2` 分别保存着 `Person` 的一个不同的实例。这两个对象都有一个 `constructor`（构造函数）属性，该属性指向 `Person`，如下所示：
 
 ```js
@@ -557,6 +611,34 @@ alert(p1.name);          // "Nicholas"
 
 `hasOwnProperty()` 只在属性属于实例自身时才返回 `true`，可以用来区分「实例属性」和「原型属性」。
 
+```mermaid
+flowchart TD
+    A["读取 obj.prop"] --> B{实例自有属性有吗?}
+    B -->|有| C[返回实例上的值]
+    B -->|没有| D{是访问器属性吗?}
+    D -->|是| E[调用 getter]
+    D -->|否| F["沿 [[Prototype]] 找原型对象"]
+    F --> G{原型上有吗?}
+    G -->|有| H[返回原型上的值]
+    G -->|没有| I{原型是 Object.prototype 吗?}
+    I -->|否| F
+    I -->|是| J{Object.prototype 上有吗?}
+    J -->|有| K[返回 Object.prototype 上的值]
+    J -->|没有| L["返回 undefined"]
+    M["写入 obj.prop = v"] --> N{原型上有同名访问器且只有 getter?}
+    N -->|是| O["写入被忽略 / 严格模式抛错"]
+    N -->|否| P["在实例上新建自有属性<br/>原型的同名属性不受影响"]
+```
+
+图解说明：
+
+- **读是「沿链上溯」**，所以原型上后来加的方法立刻能被已有实例调用（原型的动态性）；**写是「就地自建」**，永远不会改到原型上。
+- 因为写是自建，所以「给实例赋值同名属性」等于给原型属性**遮蔽**了一层，`delete` 掉实例属性后原型属性会重新露出来。
+- 唯一的例外是**原型上的同名属性是只读访问器或 `writable: false`**：此时赋值会失败（严格模式抛 `TypeError`），而不会创建实例属性。
+- `in` 操作符走的是「读」这条路（原型链上找得到就 `true`），`hasOwnProperty()` 只看实例自身——两者组合才能区分属性来源。
+
+
+
 #### 4.3.3 理解属性删除与 in 操作符
 
 `delete` 只能删除**自有属性**，对原型上的属性无效。而 `in` 操作符只要属性能通过原型链访问到就返回 `true`：
@@ -660,6 +742,41 @@ alert(person1.friends);   // "Shelby,Court,Van"
 alert(person2.friends);   // "Shelby,Court,Van" ← 被污染
 alert(person1.friends === person2.friends);   // true
 ```
+
+```text
+引用类型放在原型上 → 所有实例指向同一份数据
+
+  Person.prototype.friends = ["Shelby", "Court"];   ← 只有这一份数组
+                    │
+        ┌───────────┴───────────┐
+        ▼                       ▼
+   person1.friends         person2.friends
+   （无自有属性，读时穿透）  （无自有属性，读时穿透）
+        │                       │
+        └──────► 同一个数组对象 ◄┘
+
+  person1.friends.push("Van")  →  改的是那唯一的一份
+  → person2.friends 也变成 "Shelby,Court,Van"
+
+  反之，基本值没问题：
+  person1.name = "Greg"  →  在 person1 上新建自有属性，遮蔽原型
+  → person2.name 仍是 "Nicholas"
+
+  组合模式的解法：把 friends 放进构造函数
+  ┌────────────────────────────┐   ┌────────────────────────────┐
+  │ person1                    │   │ person2                    │
+  │  name (自有)               │   │  name (自有)               │
+  │  friends → ["Shelby","Court"]│  │  friends → ["Shelby","Court"]│
+  └────────────────────────────┘   └────────────────────────────┘
+        两个独立数组，互不影响；方法仍共享在原型上
+```
+
+图解说明：
+
+- 规则只有一条：**原型上放方法和不变化的基本值，引用类型放构造函数**。
+- 基本值之所以安全，是因为写入会在实例上新建自有属性（遮蔽原型），而不会回写原型；引用类型之所以危险，是因为 `push`/`obj.x = ...` 这类操作**没有触发写入**，直接改了共享的那一份。
+- 区分「改内容」和「换引用」很关键：`person1.friends = [...]` 是换引用（安全），`person1.friends.push(...)` 是改内容（污染）。
+- 同理，`Date`、`RegExp`、嵌套对象放在原型上都会共享，需要各自一份的都必须进构造函数。
 
 ### 4.4 组合使用构造函数模式和原型模式
 
@@ -783,6 +900,39 @@ friend.sayName();   // "Nicholas"
 - 创建实例时**不使用 `new`**（用了也无害，构造函数显式返回对象）。
 - 这种模式下对象的类型同样无法通过 `instanceof` 识别。
 
+```mermaid
+flowchart TD
+    A[要批量创建相似对象] --> B{需要 instanceof 识别类型?}
+    B -->|不需要| C[工厂模式<br/>createPerson 返回普通对象]
+    B -->|需要| D{需要安全沙箱 / 私有数据?}
+    D -->|是| E[稳妥构造函数模式<br/>不用 new 不引用 this]
+    D -->|否| F{能给原生类型加方法?}
+    F -->|是| G[寄生构造函数模式<br/>new 调用但 return 其他对象]
+    F -->|否| H[组合模式<br/>构造函数放属性 原型放方法]
+    H --> I{希望构造函数是唯一入口?}
+    I -->|是| J[动态原型模式]
+    I -->|否| K[组合模式即可<br/>ES5 最常用]
+    H -. 只用原型 .-> L[原型模式<br/>引用类型会共享污染]
+    H -. 只用构造函数 .-> M[构造函数模式<br/>方法每实例重复创建]
+```
+
+图解说明：
+
+- 判断主线只有两条：**要不要类型识别**（`instanceof`）、**要不要隔离引用类型**。
+- 工厂模式最简单但对象没有类型；构造函数模式有类型却重复创建方法；原型模式省内存却共享引用类型——**组合模式把三者的优点合在了一起**。
+- 动态原型模式只是把「原型初始化」搬进构造函数，用 `typeof this.sayName !== "function"` 做一次性守卫，工程价值有限但面试常问。
+- 寄生构造函数与稳妥构造函数属于「特殊场景专用」，日常几乎用不到；前者给原生类型扩展方法，后者做私有数据封装。
+
+| 模式 | 类型识别（`instanceof`） | 方法是否共享 | 引用类型是否隔离 | 典型用途 |
+| --- | --- | --- | --- | --- |
+| 工厂模式 | ✗ | ✗ | ✓ | 简单脚本、无需类型 |
+| 构造函数模式 | ✓ | ✗ | ✓ | 需要类型的简单对象 |
+| 原型模式 | ✓ | ✓ | ✗ | 方法多、属性少且不变 |
+| **组合模式** | ✓ | ✓ | ✓ | **ES5 首选** |
+| 动态原型模式 | ✓ | ✓ | ✓ | 想把初始化收进构造函数 |
+| 寄生构造函数模式 | ✗ | ✗ | ✓ | 给原生类型扩展方法 |
+| 稳妥构造函数模式 | ✗ | ✗ | ✓ | 禁用 `this`/`new` 的安全环境 |
+
 ---
 
 ## 五、继承
@@ -819,6 +969,50 @@ alert(instance.getSubValue());     // false
 ```
 
 查找链为：`instance` → `SubType.prototype`（即一个 `SuperType` 实例） → `SuperType.prototype` → `Object.prototype`。
+
+```text
+原型链继承的连线图（SubType.prototype = new SuperType()）
+
+  ┌───────────────────────┐
+  │  instance             │  ← new SubType()
+  │  subproperty = false  │  （自有属性只有这一条）
+  └───────────┬───────────┘
+              │ [[Prototype]]
+              ▼
+  ┌───────────────────────────────────┐
+  │  SubType.prototype                │  ← 它其实是一个 SuperType 实例
+  │  property = true   （父类实例属性）│
+  │  getSubValue()                    │
+  └───────────┬───────────────────────┘
+              │ [[Prototype]]
+              ▼
+  ┌───────────────────────────────────┐
+  │  SuperType.prototype              │
+  │  constructor → SuperType          │
+  │  getSuperValue()                  │
+  └───────────┬───────────────────────┘
+              │ [[Prototype]]
+              ▼
+  ┌───────────────────────────────────┐
+  │  Object.prototype                 │  ← 所有引用类型的默认终点
+  │  toString() valueOf() hasOwnProperty() ...
+  └───────────┬───────────────────────┘
+              │ [[Prototype]] = null  ← 链到此为止
+
+  读取 instance.getSuperValue 的过程：
+    instance ✗ → SubType.prototype ✗ → SuperType.prototype ✓ 命中
+  写入 instance.property = false：
+    只在 instance 上新建自有属性，遮蔽链上同名的 property
+```
+
+图解说明：
+
+- 继承的关键动作只有一句：**把子类型的原型对象换成一个父类型的实例**，于是「父类实例属性 + 父类原型方法」整条链都挂在了子类型下面。
+- 副作用也在这里：`property = true` 这类**父类实例属性被放到了 `SubType.prototype` 上**，所有子类实例共享它——引用类型就因此互相污染。
+- 因为链的终点是 `Object.prototype`，所以任何自定义类型都自带 `toString()`、`valueOf()`、`hasOwnProperty()`。
+- `instanceof` 和 `isPrototypeOf()` 都是「沿着这条链找一遍」，所以 `instance instanceof SuperType` 为 `true` 并不是因为构造函数，而是因为链上出现了 `SuperType.prototype`。
+
+
 
 #### 5.1.1 别忘记默认的原型
 
@@ -1034,6 +1228,41 @@ instance.sayAge();    // 29
 
 > ES5 之前的写法可用 `function F(){}; F.prototype = superType.prototype; subType.prototype = new F();` 代替 `Object.create`，效果等价。
 
+```mermaid
+flowchart LR
+    subgraph 原型链继承
+        A1["SubType.prototype = new SuperType()"] --> A2["✓ 方法复用<br/>✗ 引用属性共享<br/>✗ 无法传参"]
+    end
+    subgraph 借用构造函数
+        B1["SuperType.call(this, name)"] --> B2["✓ 属性独立 可传参<br/>✗ 方法无法复用<br/>✗ 看不到父类原型方法"]
+    end
+    subgraph 组合继承
+        C1["call 借属性 + 原型链借方法"] --> C2["✓ 属性独立 ✓ 方法复用<br/>✗ 父构造函数调用两次"]
+    end
+    subgraph 寄生组合继承
+        D1["call 借属性 + Object.create 借原型"] --> D2["✓ 属性独立 ✓ 方法复用<br/>✓ 父构造函数只调用一次"]
+    end
+    A2 --> C1
+    B2 --> C1
+    C2 --> D1
+```
+
+图解说明：
+
+- 演进路线很清晰：**原型链**解决方法复用 → **借用构造函数**解决属性隔离与传参 → **组合继承**把两者叠加 → **寄生组合**去掉重复调用。
+- 判断一种继承好不好，看三点：父类引用类型属性是否隔离、父类原型方法能否复用、父类构造函数被调用几次。
+- 组合继承唯一的浪费是「多出的一份父类实例属性」，它们被子类实例的自有属性遮蔽，不影响正确性，只影响内存与性能。
+- 寄生组合继承用 `Object.create(superType.prototype)` 造一个「没有实例属性」的原型，链保持完整而父构造函数只跑一次。
+
+| 继承方式 | 引用类型属性 | 父类原型方法 | 父构造函数调用次数 | 能否传参 | 评价 |
+| --- | --- | --- | --- | --- | --- |
+| 原型链继承 | 共享（污染） | ✓ 可见 | 1（创建原型时） | ✗ 只能固定值 | 基础，缺陷明显 |
+| 借用构造函数 | 各自独立 | ✗ 不可见 | 1（每次 new 子类） | ✓ | 很少单独使用 |
+| 组合继承 | 各自独立 | ✓ 可见 | **2** | ✓ | ES5 常用 |
+| 原型式继承 | 共享（浅复制） | ✓ 可见 | 0 | ✗ | `Object.create()`，适合单对象 |
+| 寄生式继承 | 共享（浅复制） | ✓ 可见 | 0 | ✗ | 方法不可复用 |
+| **寄生组合式继承** | 各自独立 | ✓ 可见 | **1** | ✓ | **ES5 最理想** |
+
 ---
 
 ## 六、ES6 的 class 与这套机制的关系
@@ -1076,6 +1305,49 @@ alert(Object.getPrototypeOf(Student) === Person);   // true（静态方法也被
 - 用 `class` 定义的「私有字段」（`#field`）是真正的语言级私有，外部无法通过任何手段访问——这与本书时代的「下划线约定」或闭包模拟不同。
 
 以具体版本为准：老旧环境（IE 系列）不支持 `class`，实际项目中通常需要通过 Babel 等工具转译；转译后的代码正是上面几节讲的组合继承 / 寄生组合继承。
+
+```mermaid
+classDiagram
+    direction LR
+    class Person {
+        prototype
+        create(name)
+    }
+    class PersonProto {
+        constructor
+        sayName()
+    }
+    class Student {
+        prototype
+    }
+    class StudentProto {
+        constructor
+    }
+    class studentInstance {
+        name
+        grade
+    }
+    class ObjectProto {
+        toString()
+        hasOwnProperty()
+    }
+    Person --> PersonProto : prototype 指向
+    PersonProto --> Person : constructor 指回
+    Student --> StudentProto : prototype 指向
+    StudentProto --> Student : constructor 指回
+    studentInstance --> StudentProto : 原型指针
+    StudentProto --> PersonProto : 原型指针（extends）
+    PersonProto --> ObjectProto : 原型指针
+```
+
+图解说明：
+
+- `class Person {}` 在运行时只产生**两个对象**：构造函数 `Person` 本身，和 `Person.prototype`；`sayName()` 挂在后者上，所以所有实例共享同一份方法。
+- 实例 `s` 与 `Student` 构造函数之间**没有任何连线**，它只指向 `Student.prototype`——这与 ES5 时代的原型模型完全一致。
+- `extends` 建立的是 `Student.prototype → Person.prototype` 的连线，同时 `Object.getPrototypeOf(Student) === Person` 让静态方法也被继承（构造函数之间的「第二条链」）。
+- `super(name)` 在运行时就是一次 `Person.call(this, name)`；`class` 只是把这套原型操作包装成了更易读的语法。
+
+
 
 ---
 

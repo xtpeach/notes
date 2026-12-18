@@ -7,6 +7,45 @@ source: OneNote 本地全文索引导出
 
 # Linux<关闭防火墙>
 
+> **一句话**：「关防火墙」其实是两件事——`stop`（当前不拦）与 `disable`（开机不启），永久关闭必须两者都做；生产环境的正确姿势是保留防火墙、只放行端口。
+
+## 防火墙的分层结构
+
+```mermaid
+flowchart TD
+    subgraph 用户态 管理工具
+      F[firewalld<br/>zone / service 概念<br/>运行时热更新]
+      I[iptables<br/>表 → 链 → 规则]
+      N[nftables<br/>现代前端，一表管 v4+v6]
+      U[ufw<br/>Ubuntu 的简单封装]
+    end
+    subgraph 内核态
+      NF[netfilter 框架<br/>在网络栈上挂 hook 点]
+      H1[PREROUTING]
+      H2[INPUT]
+      H3[FORWARD]
+      H4[OUTPUT]
+      H5[POSTROUTING]
+      NF --> H1
+      NF --> H2
+      NF --> H3
+      NF --> H4
+      NF --> H5
+    end
+    F -->|调用| I
+    F -->|或调用| N
+    I --> NF
+    N --> NF
+    U --> I
+    U --> N
+```
+
+图解说明：
+
+- 真正决定「包放不放行」的是内核里的 **netfilter**；iptables / nftables / firewalld / ufw 都只是**写规则的界面**。
+- firewalld 自己不实现过滤，它在底层调用 iptables 或 nftables，因此 `firewall-cmd --reload` 可能覆盖你手工 `iptables -I` 加的规则。
+- 这也解释了为什么「不同发行版关防火墙的命令完全不同」——换的是前端，不是机制。
+
 ## 一、背景与适用场景
 
 在 Linux 运维和开发过程中，「关掉防火墙」是一个高频但也高风险的操作。常见需要关闭或调整防火墙的场景有：
@@ -46,7 +85,64 @@ Linux 的防火墙并不是一个单一软件，而是「内核态 + 用户态�
 
 SysVinit 时代同理：`service iptables stop` 是即时停止，`chkconfig iptables off` 是取消开机自启。
 
+```text
+报文在本机经过的链路（filter 表视角）
+
+   网卡收到包
+       │
+       ▼
+  ┌─────────────┐
+  │ PREROUTING  │  （nat 表主要在这里做 DNAT）
+  └──────┬──────┘
+         │ 路由判断：目标是本机吗？
+    ┌────┴─────────────┐
+    │是                │否（要转发给别的机器）
+    ▼                  ▼
+┌────────┐      ┌──────────┐
+│ INPUT  │      │ FORWARD  │  ← 本机只开服务时，FORWARD 通常用不到
+└───┬────┘      └────┬─────┘
+    │                │
+    ▼                ▼
+ 本机应用          ┌──────────────┐
+（监听端口）        │ POSTROUTING  │  （nat 表在这里做 SNAT/MASQUERADE）
+    │                └──────┬───────┘
+    ▼                       ▼
+┌────────┐                 网卡发出
+│ OUTPUT │  本机发出的包先过这里
+└────────┘
+
+链内匹配规则：自上而下逐条比对，命中即执行该规则的动作（ACCEPT / DROP / REJECT）
+             全部未命中 → 执行该链的默认策略（policy）
+             ⚠ 一旦前面有一条 -j DROP，后面的放行规则永远不会生效
+```
+
+图解说明：
+
+- 别人访问本机服务走 **INPUT** 链；本机主动外连走 **OUTPUT**；只有本机当路由器时 FORWARD 才有意义。
+- 规则是「自上而下、命中即返回」，所以「放行规则加在 DROP 之后」是最典型的「配了没用」原因。
+- `-I` 插到链首（优先级最高）、`-A` 追加到链尾，排查时用 `iptables -L -n -v --line-numbers` 看行号。
+
 所以原笔记里第 5 条「永久关闭后重启」的正确理解是：**先 stop + disable，然后重启机器验证**。原笔记标注为「暂时还没有试过」，这里补齐验证方法：重启后执行 `systemctl is-enabled firewalld`，输出 `disabled`；再执行 `systemctl is-active firewalld`，输出 `inactive`。
+
+### 3.1 stop 与 disable 的二维矩阵
+
+```mermaid
+stateDiagram-v2
+    [*] --> 运行中且自启
+    运行中且自启 --> 已停止但仍自启: systemctl stop firewalld<br/>（重启后自动恢复）
+    已停止但仍自启 --> 运行中且自启: systemctl start firewalld
+    运行中且自启 --> 运行中但不自启: systemctl disable firewalld<br/>（此刻仍在拦，重启后才彻底关）
+    运行中但不自启 --> 运行中且自启: systemctl enable firewalld
+    运行中但不自启 --> 已停止且不自启: systemctl stop<br/>或直接 disable --now
+    已停止但仍自启 --> 已停止且不自启: systemctl disable firewalld
+    已停止且不自启 --> [*]: 这才是「永久关闭」
+```
+
+图解说明：
+
+- 「当前是否运行」和「开机是否自启」是**两个独立维度**，只做其中一个都会留下「重启后复活」或「现在还在拦」的意外。
+- `systemctl disable` **不会**停掉正在运行的服务，这是最常见的误解；想一步到位用 `disable --now`。
+- 验证必须成对：`is-active`（当前）与 `is-enabled`（自启），只有两者分别是 `inactive` 与 `disabled` 才算真正关闭。
 
 ## 四、详细用法：按代际分类
 
@@ -160,6 +256,30 @@ service iptables save
 
 > `iptables -I` 是插入到链首（立即生效但优先级最高），`iptables -A` 是追加到链尾。改动只是内存中的规则，重启后丢失，必须 `service iptables save`（写入 `/etc/sysconfig/iptables`）或使用 `iptables-save > /etc/sysconfig/iptables` 持久化。
 
+### 4.4 放行端口的完整流程与「临时/永久」区别
+
+```mermaid
+flowchart TD
+    A[需要让外部访问 3306] --> B{先确认服务在监听吗?}
+    B -->|ss -lntp 显示 127.0.0.1:3306| B1[先改 bind-address=0.0.0.0<br/>这与防火墙无关]
+    B -->|0.0.0.0:3306| C{防火墙在跑吗?}
+    C -->|systemctl is-active = inactive| C1[防火墙没开<br/>问题在别处：SELinux / 安全组 / 路由]
+    C -->|active| D[临时放行验证<br/>firewall-cmd --add-port=3306/tcp]
+    D --> E{外部能连上吗?}
+    E -->|能| F[确认是防火墙问题<br/>改为永久放行]
+    E -->|不能| G[不是防火墙<br/>查 SELinux / 安全组 / 监听地址]
+    F --> H[firewall-cmd --permanent --add-port=3306/tcp]
+    H --> I[firewall-cmd --reload<br/>★ 只加 --permanent 不 reload 不生效]
+    I --> J[firewall-cmd --list-ports 复核]
+    J --> K[更安全：加 rich rule 限定来源网段]
+```
+
+图解说明：
+
+- 「先临时验证、再永久放行」比一上来就 `disable` 安全得多：既能确认问题归属，又不会让机器长时间裸奔。
+- `--permanent` 只写配置文件，**必须 `--reload` 才立即生效**；只执行 `--permanent` 那条是最常见的「success 但不生效」。
+- 最后一步用 rich rule 限定来源网段（如只允许运维网段访问 22），是生产环境的基本要求。
+
 ## 五、典型示例：排查「本机服务外部访问不到」
 
 场景：虚拟机（CentOS 7）里启动了 MySQL，宿主机 Navicat 连不上，怀疑防火墙。
@@ -199,6 +319,24 @@ firewall-cmd --list-ports
 6. **规则顺序敏感**。iptables 链是自上而下匹配，命中即返回；一旦前面有一条 `-j DROP`，后面放行规则永远不会生效。排查时用 `iptables -L -n -v --line-numbers`。
 7. **必须 root 权限**。原笔记已注明；实际执行可用 `sudo` 前缀，或先 `su -` 切换到 root。
 8. **忘记恢复**。临时 `stop` 后若忘记 `start`，机器重启前一直裸奔。养成用 `is-active` 复查的习惯。
+
+### 6.9 常见误区对比表
+
+| 误区 | 实际行为 | 正确做法 |
+| --- | --- | --- |
+| `systemctl disable firewalld` 就等于关闭防火墙 | 只取消开机自启，**当前服务仍在运行、仍在拦包** | `systemctl disable --now firewalld`，或 disable 后再 stop |
+| 加了 `--permanent` 规则就生效了 | 只写入配置，运行时规则未变 | 再执行 `firewall-cmd --reload`，并用 `--list-ports` 复核 |
+| 放行规则写在 DROP 规则后面也没关系 | 链是自上而下匹配，命中 DROP 即返回，后面的放行永不生效 | 用 `-I` 插到链首，或用 `--line-numbers` 调整顺序 |
+| firewalld 和 iptables 可以混着用 | firewalld 会在 reload/重启时重建规则，覆盖手工 iptables 规则 | 二选一；改用 firewalld 时清掉手工 iptables 规则 |
+| 关了防火墙外部就能访问 | 还可能卡在监听地址（127.0.0.1）、SELinux、云安全组 | 按「监听 → 防火墙 → SELinux → 安全组 → 路由」顺序排查 |
+| `ufw enable` 之后 SSH 肯定能连 | 未显式放行 22 可能把自己关在门外 | 先 `ufw allow 22/tcp` 再 enable |
+| 临时 stop 排查完就忘了恢复 | 机器在重启前一直无防护 | 用 `systemctl is-active` 复查，养成收尾检查习惯 |
+
+图解说明：
+
+- 前两行是「命令语义误解」，占实际故障的很大比例：`disable` 不停止、`--permanent` 不生效。
+- 第三、四行是「规则顺序与工具混用」，表现为「规则明明在却没用」。
+- 后三行是「把防火墙当成唯一原因」，实际链路还有监听地址、SELinux、云安全组多层。
 
 ## 七、firewalld 的区域（zone）与服务（service）机制
 
@@ -337,6 +475,31 @@ nftables 的优势：一张表里可以同时处理 IPv4 与 IPv6（`inet` 族�
 
 区分 `timeout` 与 `refused` 是排查的关键分叉点：**超时通常是被丢包（防火墙、路由、安全组），拒绝通常是目标端口没有服务在听**。
 
+### 11.1 从客户端现象反推问题层
+
+```mermaid
+flowchart TD
+    A[客户端连不上] --> B{报什么错?}
+    B -->|Connection timed out<br/>长时间无响应| C[报文被丢在某处]
+    C --> C1[主机防火墙 DROP<br/>iptables -L -n -v 看]
+    C --> C2[云安全组未放行<br/>主机内关防火墙也无效]
+    C --> C3[路由/网段不通<br/>ping / traceroute]
+    B -->|Connection refused<br/>立刻返回| D[报文到了主机，但端口没服务]
+    D --> D1[服务没启动<br/>systemctl status]
+    D --> D2[只监听 127.0.0.1<br/>ss -lntp 确认]
+    D --> D3[端口写错]
+    B -->|能连但行为异常| E{现象}
+    E -->|偶发超时| E1[规则顺序 / 来源限制<br/>rich rule 只放了某网段]
+    E -->|Permission denied| E2[SELinux 拦截<br/>getenforce / ausearch]
+    B -->|本机能连，外部不能| F[本机 curl localhost 正常<br/>→ 问题在网络层或防火墙，不在应用]
+```
+
+图解说明：
+
+- **timeout 与 refused 是最关键的分叉**：超时=包被丢弃（防火墙/安全组/路由），拒绝=包到了但没人监听（服务问题）。
+- 「本机能连、外部不能」这一条能立刻排除应用自身问题，把排查范围缩小到监听地址与网络路径。
+- SELinux 与云安全组是最容易被漏掉的两层：前者在内核里拦，后者根本在主机之外。
+
 ## 十二、临时关闭与永久关闭的命令速查
 
 最后给一张对照表，便于按环境快速取用（**所有命令均需 root 权限**）：
@@ -355,6 +518,47 @@ nftables 的优势：一张表里可以同时处理 IPv4 与 IPv6（`inet` 族�
 | 放行端口 | `iptables -I INPUT -p tcp --dport 3306 -j ACCEPT` + `service iptables save` | `firewall-cmd --permanent --add-port=3306/tcp` + `firewall-cmd --reload` |
 
 ## 十三、小结
+
+```mermaid
+mindmap
+  root((防火墙))
+    机制
+      内核 netfilter
+      链 INPUT FORWARD OUTPUT
+      自上而下命中即返回
+    前端演进
+      iptables CentOS6
+      firewalld CentOS7
+      nftables CentOS8
+      ufw Ubuntu
+    两个维度
+      stop 即时
+      disable 自启
+      永久关闭两者都做
+    推荐姿势
+      保留防火墙
+      放行端口
+      rich rule 限来源
+      permanent + reload
+    排查
+      timeout 丢包
+      refused 无监听
+      SELinux
+      云安全组
+    易错点
+      disable 不停止
+      permanent 不 reload
+      规则顺序
+      工具混用
+```
+
+图解说明：
+
+- 六个分支对应「原理 → 工具 → 命令语义 → 正确做法 → 排查 → 坑」，是一条完整的认知链。
+- 最需要形成肌肉记忆的是「两个维度」与「permanent + reload」，它们解释了绝大多数「我明明执行了」的问题。
+- 生产环境的标准答案是：保留防火墙 + 放行端口 + rich rule 限定来源，而不是关掉。
+
+
 
 - Linux 防火墙 = 内核 `netfilter` + 用户态前端；老系统用 `iptables` + `service/chkconfig`，CentOS 7+ 用 `firewalld` + `systemctl`，新内核上是 `nftables`。
 - **即时生效**看 `stop/start/restart`（`service` 或 `systemctl stop`），**永久生效**看自启（`chkconfig off` 或 `systemctl disable`），两者是独立维度，永久关闭必须两者都做。

@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Linux<增加 swap>
 
+> **一句话**：给机器加 swap 就是「`dd` 造文件 → `mkswap` 打标记 → `swapon` 注册给内核 → 写 `/etc/fstab` 持久化」四步，它是内存不足时的缓冲垫，不是内存的替代品。
+
 ## 一、背景与适用场景
 
 Swap（交换分区/交换文件）是磁盘上的一块空间，当物理内存（RAM）不足时，内核会把暂时不用的内存页（page）换出到 swap，从而腾出 RAM 给正在运行的进程使用。
@@ -30,6 +32,33 @@ Linux 内存管理以页（通常 4KB）为单位。内核把内存分为：
 - **文件页（file-backed page）**：对应磁盘上某个文件的缓存（page cache），回收时直接丢弃或回写文件，不需要 swap。
 
 只有匿名页（以及被 `mlock` 之外的情况）才需要 swap。所以 swap 的作用本质上是「给匿名页一个后备存储」。
+
+```text
+              物理内存 RAM（页框，4KB 一页）
+   ┌───────────────────────────────────────────────────┐
+   │  匿名页（堆/栈）        文件页（page cache）       │
+   │  ┌────┬────┬────┐      ┌────┬────┬────┬────┐     │
+   │  │ A1 │ A2 │ A3 │      │ F1 │ F2 │ F3 │ F4 │     │
+   │  └─┬──┴─┬──┴─┬──┘      └─┬──┴─┬──┴─┬──┴─┬──┘     │
+   └────┼────┼────┼───────────┼────┼────┼────┼────────┘
+        │    │    │           │    │    │    │
+  内存紧张时 │    │      回收时直接丢弃或回写原文件
+        │    │    │           │    │    │    │
+        ▼    ▼    ▼           ▼    ▼    ▼    ▼
+   ┌─────────────────┐   ┌────────────────────────────┐
+   │  swap 区域       │   │  磁盘上的原文件            │
+   │  (只有匿名页来)  │   │  (page cache 的后备)       │
+   └─────────────────┘   └────────────────────────────┘
+
+   匿名页没有磁盘后备 → 回收时只能写 swap → 没有 swap 就只能 OOM
+   文件页有磁盘后备 → 回收时丢弃即可 → 不占 swap 空间
+```
+
+图解说明：
+
+- 决定「要不要 swap」的唯一标准是：这页内存**有没有磁盘上的后备文件**。堆、栈这类匿名页没有，所以必须靠 swap。
+- 文件页（读过的文件内容缓存）回收时只是丢弃或回写，不占 swap——这也是「加了 swap 之后 `free` 的 available 变多」看起来有效、实际性能仍受磁盘拖累的原因。
+- 一旦匿名页被换出，再次访问要读回内存（swap in），这就是卡顿的来源；持续大量换入换出称为 thrashing（抖动）。
 
 ### 2.2 swappiness
 
@@ -66,9 +95,65 @@ sysctl -p
 - `swapon`：把该区域注册给内核，内核在 `/proc/swaps` 中记录它，此后换页就能用。
 - `swapoff`：注销该区域。内核会把其中的页**读回内存**再释放，所以如果内存不够，swapoff 可能失败或非常慢。
 
+```mermaid
+stateDiagram-v2
+    [*] --> 普通文件: dd / fallocate 创建
+    普通文件 --> 已格式化: mkswap 写入签名与 UUID
+    已格式化 --> 已启用: swapon 注册给内核
+    已启用 --> 已启用: 内核换页写入 / 读回
+    已启用 --> 已格式化: swapoff 注销（页读回内存）
+    已格式化 --> 普通文件: 重新 mkswap（会覆盖内容）
+    已启用 --> [*]: rm -f 删除文件（必须先 swapoff）
+    已格式化 --> [*]: rm -f 删除文件
+    note right of 已启用
+        此时 /proc/swaps 与 swapon --show 可见
+        free -m 的 Swap 行非 0
+    end note
+    note right of 已格式化
+        只是打了标记，未生效
+        此时 free -m 的 Swap 仍是 0
+    end note
+```
+
+图解说明：
+
+- 三个状态缺一不可：`mkswap` 只打标记（`free -m` 里 Swap 仍是 0），**必须再 `swapon` 才真正生效**——这是最常见的「我明明格式化了」误判。
+- 只有 `已格式化` 与 `普通文件` 状态可以安全删除；处于 `已启用` 时直接 `rm` 会让内核引用一块已消失的空间。
+- `swapoff` 是有代价的逆向操作：内核必须把 swap 里的页**全部读回内存**，内存不够时会失败（`Cannot allocate memory`）或极慢。
+
 ## 三、详细操作步骤（基于原笔记命令扩写）
 
 原笔记的四步流程完整保留如下，所有操作**必须以 root 用户执行**（或 `sudo`）。
+
+```mermaid
+flowchart TD
+    A[准备加 swap] --> B[df -h /var 确认剩余空间]
+    B --> C{空间够吗?}
+    C -->|不够| D[换分区 或 减小 count]
+    C -->|够| E[dd if=/dev/zero of=/var/swapfile<br/>bs=1024 count=2097152]
+    D --> E
+    E --> F[ls -lh /var/swapfile 核对实际大小]
+    F --> G[chmod 0600 /var/swapfile<br/>先收紧权限 再启用]
+    G --> H[mkswap /var/swapfile]
+    H --> I[swapon /var/swapfile]
+    I --> J{swapon --show 有输出?}
+    J -->|否| K[看报错：read swap header failed<br/>说明 mkswap 没成功]
+    J -->|是| L[free -m 确认 Swap 行]
+    L --> M[echo swap 条目 >> /etc/fstab]
+    M --> N[swapon -a 预检 fstab 无报错]
+    N --> O{需要调优?}
+    O -->|数据库/缓存| P[vm.swappiness=10 → sysctl -p]
+    O -->|构建机/桌面| Q[保持默认]
+    P --> R[完成 可选重启验证]
+    Q --> R
+    K --> H
+```
+
+图解说明：
+
+- 整条链上最容易漏的是 `chmod 0600` 与 `swapon -a` 预检：前者防敏感数据泄露，后者防 fstab 写错导致开机异常。
+- `ls -lh` 核对大小这一步不能省——`bs × count` 算错是最常见的错误，原笔记的「512M」与实际 2G 就是典型例子。
+- 顺序上建议**先 chmod 再 swapon**，避免出现一段权限过宽的窗口期。
 
 ### 步骤 1：用 dd 创建文件
 
@@ -178,6 +263,28 @@ echo "/var/swapfile   swap  swap  defaults  0  0" >> /etc/fstab
 | 4 挂载选项 | `defaults` | 默认选项（等价于 `rw,suid,dev,exec,auto,nouser,async`） |
 | 5 dump 备份 | `0` | 不参与 dump 备份 |
 | 6 fsck 检查顺序 | `0` | 不参与开机 fsck |
+
+```text
+/var/swapfile   swap  swap  defaults  0  0
+      │          │     │      │      │  └─ 字段6：fsck 顺序，swap 固定 0
+      │          │     │      │      └──── 字段5：dump 备份，swap 固定 0
+      │          │     │      └─────────── 字段4：挂载选项，defaults 或加 pri=10
+      │          │     └────────────────── 字段3：文件系统类型，固定写 swap
+      │          └──────────────────────── 字段2：挂载点，swap 没有挂载点，固定写 swap
+      └─────────────────────────────────── 字段1：设备/文件，可用 UUID= 或 LABEL=
+
+常见写错的样子（都会导致开机异常或 swap 不生效）：
+  /var/swapfile  swapfile  swap  defaults  0  0    ✗ 字段2 写成了 swapfile
+  /var/swapfile  swap  swap  defaults             ✗ 只写了 4 个字段
+  /home/swap     swap  swap  defaults  0  0        ✗ 路径与实际创建的文件不符（原笔记笔误）
+  UUID=3f2a...   swap  swap  defaults,pri=10  0  0 ✓ 用 UUID 更稳，避免设备名漂移
+```
+
+图解说明：
+
+- swap 行的字段 2、3 都固定是 `swap`，字段 5、6 都固定是 `0`——唯一有自由度的只有字段 1（用什么标识）和字段 4（选项）。
+- 字段 1 推荐写 UUID 或 LABEL：设备名（`/dev/sdb1`）在插拔磁盘、调整 SATA 顺序后可能变化，用 UUID 不会漂移。
+- 写完务必用 `swapon -a` 预检：它会按 fstab 尝试启用，有语法或路径错误会当场报出来，比重启后才发现安全得多。
 
 **验证 fstab 写法是否正确**（强烈建议做，避免写错导致开机失败）：
 
@@ -369,6 +476,32 @@ sar -S 1 5
 ```
 
 判断标准：`so`（换出）持续大于零说明系统在主动换页，内存不足；`si` 高说明大量数据从 swap 读回，性能已经受明显影响。
+
+```text
+vmstat 1 10 的关键两列怎么读（其余列先忽略）
+
+  r  b   swpd   free   buff  cache   si   so    bi    bo   in  cs us sy id wa st
+  1  0   2048  187000  12000 1032000   0    0     0     0  120  340  2  1 97  0  0
+                              ↑      ↑    ↑
+                          swpd    si   so
+                        已用swap  换入  换出（单位 KB/s）
+
+  健康：si=0  so=0        swap 有空间但内核不主动换页 → 内存够用
+  预警：so 持续 > 0      内核开始把页写进 swap → 内存开始吃紧
+  告警：si 持续 > 0      大量页从 swap 读回 → 性能已明显受损（卡顿）
+  严重：si/so 都很高     thrashing（抖动），系统接近假死
+
+  配套指标：
+    free -m 的 Swap used        → 累计换了多少出去
+    /proc/meminfo 的 SwapCached  → 已在 swap 里但又被读回缓存的页
+    swapon --show 的 USED       → 每个 swap 区域各自用了多少
+```
+
+图解说明：
+
+- `si`/`so` 是**速率**（每秒换入/换出量），`swpd` 是**累计量**：只看累计量会误判（曾经换过不代表现在紧张）。
+- `so > 0` 只是预警，`si > 0` 才是真正影响性能的信号——因为换入意味着有进程在等磁盘。
+- 采集脚本里用 `vmstat 1 10` 而不是 `vmstat`：前两行是自开机以来的平均值，会把结论带偏，应丢弃。
 
 ## 八、调优建议
 

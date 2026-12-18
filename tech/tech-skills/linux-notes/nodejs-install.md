@@ -9,6 +9,8 @@ source: OneNote 本地全文索引导出
 
 Nodejs 安装
 
+> **一句话**：Linux 上装 Node.js 就是「下载 → 解压 → 放到规范目录 → 让系统找得到（软链接或 PATH）→ 验证」五步，这套套路适用于任何只给二进制包的软件。
+
 我们在window上是直接下载exe，双击安装就可以了，而在linux上不太一样。我们先打开nodejs下载页面：http://nodejs.cn/download/，选择合适的linux版本编译包
 
 选择linux二进制编译包
@@ -127,6 +129,34 @@ npm   -version
 
 这个套路适用于任何"官方只给二进制包"的软件（Node.js、Go、JDK、Redis、Maven 等），掌握一次即可迁移。
 
+### 1.0 安装流程总览
+
+```mermaid
+flowchart TD
+    A["选择二进制包"] --> A1["确认架构 uname -m<br/>x86_64 → linux-x64<br/>aarch64 → linux-arm64"]
+    A1 --> A2["选 LTS 偶数主版本<br/>生产环境不要用 Current"]
+    A2 --> B["下载<br/>wget -c 地址（断点续传）"]
+    B --> B1["sha256sum 校验完整性"]
+    B1 --> C["解压<br/>tar -xJvf node-xxx-linux-x64.tar.xz"]
+    C --> C1["解压前先 tar -tf 看结构"]
+    C1 --> D["重命名去掉版本号<br/>mv node-v10.13.0-linux-x64 nodejs"]
+    D --> E["移到规范目录<br/>原文 /usr/sbin<br/>更规范 /opt 或 /usr/local"]
+    E --> F{"怎么让系统找到?"}
+    F -->|"软链接（原文方案）"| F1["ln -s /opt/nodejs/bin/node /usr/local/bin/<br/>node / npm / npx 各一条"]
+    F -->|"改 PATH（更易维护）"| F2["写 /etc/profile.d/nodejs.sh<br/>export PATH=$NODE_HOME/bin:$PATH"]
+    F1 --> G["验证<br/>node -v / npm -v"]
+    F2 --> G
+    G --> H["换目录再验证<br/>cd /tmp && node -v"]
+    H --> I["检查动态库<br/>ldd $(command -v node) | grep 'not found'"]
+```
+
+图解说明：
+
+- 五步里最容易出错的是第 4 步「让系统找得到」：`/usr/local/bin` 必须在 `PATH` 里，软链接目标必须用绝对路径。
+- 目录命名建议用 `nodejs` 而不是带版本号的全名 —— 升级时只需替换目录，链接与 PATH 都不用改。
+- 原文放 `/usr/sbin` 属于个人习惯，按 FHS 惯例第三方软件应放 `/opt` 或 `/usr/local`，避免与发行版包管理器管理的目录混淆。
+- 最后一步的 `ldd` 检查在老系统上很关键：glibc / libstdc++ 版本不够时，命令能链接上但一执行就报 `GLIBC_2.17 not found`。
+
 ### 1.1 Node.js 的组成
 
 解压后的 Node.js 目录结构大致如下：
@@ -164,6 +194,30 @@ node-v10.13.0-linux-x64/
 | **版本管理器（nvm）** | 用 nvm 安装并切换多个 Node.js 版本 | 多版本共存、切换方便、最常用 | 需要额外安装 nvm；每个用户独立安装 |
 
 **原文选择的是第一种**，这是"我要某个特定版本"时最直接的方式，也是理解 Linux 软件安装机制的最佳入门案例。
+
+```mermaid
+flowchart TD
+    Q["要装 Node.js"] --> C1{"需要指定精确版本?"}
+    C1 -->|"是，且要跨发行版通用"| M1["二进制包（原文方式）<br/>wget + tar + ln -s"]
+    C1 -->|"否"| C2{"机器是开发机还是生产机?"}
+    C2 -->|"开发机，多项目多版本"| M2["nvm<br/>每个用户独立安装，nvm use 切换"]
+    C2 -->|"生产机，单一版本"| C3{"能接受发行版源里的旧版本吗?"}
+    C3 -->|"能，图省事"| M3["包管理器<br/>yum install nodejs / apt install nodejs"]
+    C3 -->|"不能"| C4{"需要自定义编译选项吗?"}
+    C4 -->|"几乎不需要"| M1
+    C4 -->|"需要"| M4["源码编译<br/>./configure && make && make install"]
+    M1 --> R1["优点：版本可控、干净、通用<br/>缺点：升级与依赖靠自己"]
+    M2 --> R2["优点：多版本共存切换方便<br/>缺点：每用户独立，systemd 要写全路径"]
+    M3 --> R3["优点：一条命令，自动管依赖升级<br/>缺点：版本常很旧"]
+    M4 --> R4["优点：完全可控<br/>缺点：耗时长、依赖多、易出错"]
+```
+
+图解说明：
+
+- 四条路径的选择标准只有两个：**要不要精确版本**、**要不要多版本共存**。
+- 生产环境最常见的选择是「二进制包 + 软链接/PATH」，因为版本可控且不依赖发行版源的更新节奏。
+- 发行版源里的 Node.js 往往落后好几个 LTS 大版本（RHEL 7 源里可能还是 6.x 时代），这是「装完发现版本太旧」的根本原因。
+- 源码编译是最后手段：只有需要改编译选项时才值得付出几十分钟的编译时间和一堆依赖。
 
 ### 2.2 `/usr` 目录结构与"软件该放哪"
 
@@ -221,6 +275,38 @@ echo $PATH
 
 理解 `PATH` 后，就能明白软链接为什么有效：`/usr/local/bin` 在 `PATH` 里，而 `/usr/local/bin/node` 指向 `/usr/sbin/nodejs/bin/node`，所以在任意目录敲 `node` 都能找到。
 
+```text
+shell 执行 node 时的查找过程（PATH 从左到右，命中即停）
+
+  $ echo $PATH
+  /usr/local/sbin : /usr/local/bin : /usr/sbin : /usr/bin : /root/bin
+         │               │             │           │
+         │               │             │           └─ 有 /usr/bin/node 吗？没有
+         │               │             └───────────── 有 /usr/sbin/node 吗？没有
+         │               └─────────────────────────── 有 /usr/local/bin/node 吗？✓ 命中！
+         └─────────────────────────────────────────── 没有
+
+  命中的 /usr/local/bin/node 是什么？
+    $ ls -l /usr/local/bin/node
+    /usr/local/bin/node -> /usr/sbin/nodejs/bin/node      ← 软链接，指向真实文件
+    $ readlink -f /usr/local/bin/node
+    /usr/sbin/nodejs/bin/node                            ← 真正的可执行文件
+
+  ┌───────────────────────────┐      ┌──────────────────────────────┐
+  │ /usr/local/bin/node       │ ───▶ │ /usr/sbin/nodejs/bin/node    │
+  │ （软链接，在 PATH 里）     │      │ （真实文件，和 lib/ 同级）    │
+  └───────────────────────────┘      └──────────────────────────────┘
+                                       ↑ node 运行时还要找同级的 lib/、include/
+                                         所以不能把 node 单独拷到别处
+```
+
+图解说明：
+
+- `PATH` 是一串**有序**目录列表，shell 从左到右查找同名可执行文件，**找到第一个就停** —— 所以顺序决定优先级，`command -v node` 看到的就是实际生效的那个。
+- 软链接的作用是「在 `PATH` 里的目录中放一个指针」，访问时系统自动跳到真实文件，用户完全感知不到。
+- **不能直接把 `node` 拷进 `/usr/local/bin`**：`node` 运行时还需要同级的 `lib/`、`include/` 目录，单拷一个文件会找不到依赖资源；软链接保留了「可执行文件与同级目录在一起」的关系。
+- `npm` 和 `npx` 本身也是软链接（指向 `../lib/node_modules/npm/bin/` 下的 JS 脚本），它们的执行依赖同级的 `node` 与 `lib/`，所以同样不能单独拷走。
+
 **软链接与改 `PATH` 的对比**：
 
 | 方案 | 做法 | 优点 | 缺点 |
@@ -262,6 +348,36 @@ ln -s ../nodejs/bin/node /usr/local/bin/node
 
 **必须用绝对路径**，否则移动链接或切换工作目录后会失效。
 
+```text
+软链接在文件系统里的样子
+
+  真实目录（不在 PATH 里）                 PATH 里的目录
+  /opt/nodejs/                            /usr/local/bin/
+  ├── bin/                                ├── node ──┐
+  │   ├── node  ◄──────────────────────────┤         │
+  │   ├── npm   ◄──────────────────────────┤ npm  ───┤
+  │   └── npx   ◄──────────────────────────┤ npx  ───┤
+  ├── include/                             └─────────┼─── 都是指针，不是拷贝
+  ├── lib/                                            │
+  │   └── node_modules/npm/bin/npm-cli.js  ◄──────────┘
+  └── share/
+
+  三个链接指向真实文件；npm/npx 自身又指向 lib/node_modules 下的 JS 脚本
+
+  相对路径链接为什么危险：
+    ln -s ../nodejs/bin/node /usr/local/bin/node
+    链接内容是「../nodejs/bin/node」，解析时以「链接所在目录」为基准
+    → 一旦把链接移到别的目录，相对路径就指向了错误位置 → 悬空链接
+    绝对路径链接不存在这个问题
+```
+
+图解说明：
+
+- 软链接文件本身只存了一串「目标路径」字符串，体积几乎为零；访问时由内核自动跳转。
+- **绝对路径链接 vs 相对路径链接**：相对路径是以「链接自己所在的目录」为基准解析的，链接一旦被移动或所在目录结构变化就会失效。
+- 悬空链接（dangling link）的典型症状是 `ls` 显示红色闪烁、`node -v` 报 `command not found`，用 `readlink -f` 检查会没有输出。
+- 删除链接用 `rm /usr/local/bin/node`（**不要加 `-r`，不要加结尾斜杠**）—— 加结尾斜杠会被当作删除目录。
+
 查看与诊断：
 
 ```bash
@@ -299,6 +415,33 @@ Node.js 有两条发布线：
 - **Current（当前版）**：奇数主版本（如 11、13、15、17、19、21），生命周期短（通常 6 个月后即停止维护），用于尝鲜与测试。
 
 原文下载的是 **v10.13.0**，属于 Node.js 10 LTS 系列。**注意**：Node.js 10 已于 2021 年 4 月结束生命周期，不再接收安全更新；实际项目请选择仍在维护的 LTS 版本。**各版本的生命周期以 Node.js 官方发布页为准。**
+
+```text
+Node.js 的两条发布线
+
+  偶数主版本 → LTS（长期支持）
+    10 ─ 12 ─ 14 ─ 16 ─ 18 ─ 20 ─ 22 …
+    └── 先进 Current，成熟后转 LTS：活跃支持 + 维护支持
+        生产环境选这一条
+
+  奇数主版本 → Current（当前版）
+    11 ─ 13 ─ 15 ─ 17 ─ 19 ─ 21 …
+    └── 生命周期短（通常几个月后停止维护），用于尝鲜与测试
+
+  生命周期示意（单条 LTS 线）
+    发布 ──▶ Current 阶段 ──▶ LTS 活跃支持 ──▶ LTS 维护支持 ──▶ EOL（不再有安全补丁）
+                                    ↑                          ↑
+                              这段最适合生产              原文的 v10 已在这一段之后
+
+  判断方法：看主版本号奇偶；具体各版本的 EOL 时间以官方发布页为准
+```
+
+图解说明：
+
+- 奇偶规则是 Node.js 独有的版本策略：**偶数主版本最终会成为 LTS，奇数主版本是过渡性的 Current**。
+- 生产环境一律选 LTS，因为只有 LTS 才有长期的 bug 与安全修复；Current 版本几个月后就停止维护。
+- 原文的 v10.13.0 属于 Node.js 10 LTS，但该系列已 EOL（不再有安全补丁），实际项目应选仍在维护期的 LTS 版本。
+- 版本不是越新越好，而是「**仍在维护期 + 生态依赖跟得上**」才好；盲目追新可能遇到原生模块不兼容。
 
 **（2）架构选择**
 
@@ -896,6 +1039,32 @@ journalctl -u myapp -f
 
 用 systemd 托管比 `nohup node app.js &` 可靠得多：崩溃自动重启、开机自启、日志统一、便于监控。
 
+```mermaid
+flowchart LR
+    subgraph N["nohup 后台运行方式"]
+        N1["父 shell 退出 → 进程可能收到 SIGHUP"]
+        N2["崩溃后无人重启"]
+        N3["日志散落在 nohup.out"]
+        N4["重启机器后不自动启动"]
+    end
+    subgraph S["systemd 托管"]
+        S1["Restart=on-failure<br/>崩溃自动拉起"]
+        S2["RestartSec=5<br/>避免疯狂重启"]
+        S3["WantedBy=multi-user.target<br/>开机自启"]
+        S4["journalctl -u myapp -f<br/>日志统一收口"]
+        S5["User=appuser<br/>不用 root 跑服务"]
+        S6["Environment=PORT=3000<br/>环境变量集中管理"]
+    end
+    N -.换成.-> S
+```
+
+图解说明：
+
+- `nohup ... &` 只是「忽略 SIGHUP」，**没有任何守护能力**：进程崩了不会重启，机器重启不会自启，日志也散落在文件里。
+- systemd 的 `Restart=on-failure` + `RestartSec=5` 组合是生产标配：崩溃自动拉起，但留 5 秒间隔避免「启动即崩 → 疯狂重启」。
+- `User=appuser` 是安全要点：用 root 跑 Node.js 服务一旦被攻破，攻击者直接拿到 root。
+- `ExecStart` 里写 **node 的完整绝对路径**（如 `/opt/nodejs/bin/node`），因为 systemd 不加载用户 shell 的 `PATH`。
+
 ### 示例 5：用 nvm 管理多版本（对比方案）
 
 ```bash
@@ -921,6 +1090,33 @@ node -v
 
 nvm 的特点：每个用户独立安装（装在 `~/.nvm`），不影响系统全局；切换版本只需一条命令；适合开发机与多项目共存场景。**缺点**：需要为每个用户单独安装，CI/CD 与生产环境要额外处理；`systemd` 服务里要写明完整路径。
 
+```text
+nvm 的多版本共存机制（对比「二进制包 + 软链接」）
+
+  系统全局（原文方式）                nvm（每用户独立）
+  ┌───────────────────────────┐      ┌──────────────────────────────┐
+  │ /usr/local/bin/node       │      │ ~/.nvm/versions/node/        │
+  │      └─▶ /opt/nodejs/     │      │   ├── v18.20.0/bin/node      │
+  │           （只有 1 个版本） │      │   └── v20.11.1/bin/node      │
+  └───────────────────────────┘      │ ~/.nvm/alias/default → v20   │
+                                     └──────────────────────────────┘
+  升级 = 替换目录 + 重做链接         切换 = nvm use 18（只改当前 shell 的 PATH）
+                                     各项目可用 .nvmrc 锁定版本
+
+  切换时发生了什么：
+    nvm use 18
+      → 把 ~/.nvm/versions/node/v18.20.0/bin 插到当前 shell 的 PATH 最前面
+      → command -v node 立刻变成 v18 的 node
+      → 只影响当前 shell 会话；新开终端默认用 alias default 指定的版本
+```
+
+图解说明：
+
+- nvm 的「切换版本」本质就是**改当前 shell 的 `PATH`**，把目标版本的 `bin` 目录插到最前面 —— 和手动 `export PATH` 是同一个机制。
+- 因为只改当前会话，所以不同终端窗口可以用不同版本，这也是它适合多项目开发的原因。
+- `nvm alias default` 决定新开终端时的默认版本；项目根目录放 `.nvmrc` 可以让 `nvm use` 自动选版本。
+- 在 `systemd` 服务里 nvm 不生效（systemd 不加载用户 shell 环境），所以 `ExecStart` 必须写 `node` 的**完整绝对路径**。
+
 ### 示例 6：卸载与回滚
 
 ```bash
@@ -940,6 +1136,34 @@ ls /usr/sbin/nodejs 2>/dev/null || echo "目录已删除"
 # 5. 重新登录（或 source 相关文件）使环境变量变更生效
 ```
 
+升级与回滚的两条路径对比：
+
+```text
+方案 A：软链接（原文方案）
+  /usr/local/bin/node ──▶ /opt/nodejs/bin/node
+                            └── 目录名不带版本号，升级时整体替换
+  升级：下载新版 → 解压到 /opt/nodejs-new → 停服务 → mv 换目录 → 起服务
+  回滚：把旧目录换回来（前提是旧目录还在）
+  ⚠ 目录名若带版本号，升级要重做全部链接
+
+方案 B：PATH 脚本（更易维护）
+  /etc/profile.d/nodejs.sh
+    export NODE_HOME=/opt/nodejs
+    export PATH=$NODE_HOME/bin:$PATH
+  升级：替换 /opt/nodejs 目录内容 → 重新登录
+  回滚：改一行 NODE_HOME 指向旧目录 → 重新登录
+  ✓ 只改一个文件，bin 下所有命令自动跟着变
+
+两种方案共同的回滚前提：保留旧版本目录，不要删
+```
+
+图解说明：
+
+- 目录命名不带版本号（`nodejs` 而不是 `node-v10.13.0-linux-x64`）是**为升级留余地**：替换目录即可，链接与 PATH 都不用改。
+- 软链接方案每多一个命令就要多一条 `ln -s`，升级时容易漏；PATH 方案一次配置，`bin` 下所有命令自动生效。
+- 无论哪种方案，**回滚的前提都是旧目录还在** —— 升级时不要直接覆盖，先放新目录、验证通过再删旧的。
+- 升级 Node.js 大版本后要重新 `npm install`：原生模块（`node-gyp` 编译的）需要针对新版本的 ABI 重新编译。
+
 ## 五、常见问题与注意事项
 
 1. **`node: command not found`**
@@ -950,6 +1174,39 @@ ls /usr/sbin/nodejs 2>/dev/null || echo "目录已删除"
    - `PATH` 是否包含 `/usr/local/bin`：`echo $PATH`
    - 是否需要重新登录使 `/etc/profile.d` 生效
    - 是否用 root 装、却用普通用户登录（普通用户的 `PATH` 可能不含 `/usr/local/bin` 的情况较少，但自定义 profile 可能覆盖）
+
+```mermaid
+flowchart TD
+    A["node: command not found"] --> B["command -v node<br/>确认 shell 能不能找到"]
+    B --> C{"有输出吗?"}
+    C -->|"有，但不是预期的路径"| C1["which -a node 看所有同名<br/>PATH 顺序决定了用哪个"]
+    C -->|"无输出"| D["ls -l /usr/local/bin/node<br/>链接建了吗?"]
+    D --> E{"链接存在?"}
+    E -->|"不存在"| E1["补建链接<br/>ln -s 真实路径 /usr/local/bin/"]
+    E -->|"存在"| F["readlink -f /usr/local/bin/node<br/>解析到最终真实文件"]
+    F --> G{"解析出路径了吗?"}
+    G -->|"无输出 → 悬空链接"| G1["目标被移动/删除了<br/>重建链接指向正确位置"]
+    G -->|"有输出"| H["ls -l 真实文件<br/>目标确实存在吗?"]
+    H --> I{"存在?"}
+    I -->|"否"| G1
+    I -->|"是"| J["echo $PATH 看一眼<br/>/usr/local/bin 在里面吗?"]
+    J --> K{"在 PATH 里?"}
+    K -->|"不在"| K1["改用 PATH 方案<br/>写 /etc/profile.d/nodejs.sh 并 source"]
+    K -->|"在"| L["ls -l 目标文件<br/>有执行权限吗（x 位）?"]
+    L --> M{"有 x 位?"}
+    M -->|"没有"| M1["chmod +x 目标文件"]
+    M -->|"有"| N["ldd 目标文件<br/>看有没有 not found"]
+    N --> O{"有 not found?"}
+    O -->|"有"| O1["glibc / libstdc++ 太旧<br/>换 Node 版本或升级系统"]
+    O -->|"没有"| P["重新登录 / source 环境<br/>检查是否有同名包冲突"]
+```
+
+图解说明：
+
+- 排查顺序是「**从外到内**」：shell 能不能找到 → 链接在不在 → 链接指向哪 → 目标在不在 → PATH 对不对 → 权限 → 动态库。
+- `readlink -f` 无输出是**悬空链接**的标志：链接本身在，但目标已不存在（常见于升级时删掉了旧目录）。
+- 如果 `command -v node` 有输出但不是你想要的版本，说明机器上有多个 `node`，`PATH` 顺序决定了谁生效，用 `which -a node` 全看一遍。
+- `ldd ... | grep 'not found'` 是老系统上的关键一步：glibc/libstdc++ 版本不够时，命令能找到但一执行就报错。
 
 2. **软链接报 `File exists`**
    目标位置已有同名文件（可能是之前装过的旧版本）。用 `ln -sf` 强制覆盖，或先 `rm` 再建。

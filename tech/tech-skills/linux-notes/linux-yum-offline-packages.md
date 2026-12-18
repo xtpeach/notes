@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # Linux<yum离线包>
 
+> **一句话**：离线装包的三条路都是「先在有网机器上把 rpm 连同依赖捞全，再搬到内网用 yum 做本地安装」，难点只有一个——依赖的完整性。
+
 ## 一、背景：为什么要"离线包"
 
 yum（Yellowdog Updater, Modified）是 RHEL/CentOS 系列发行版的包管理器，它解决的核心问题是**依赖关系**：安装一个包时，自动找出并安装它所依赖的库与其他包。这种便利的前提是**能访问软件源（repository）**。
@@ -40,6 +42,30 @@ yum（Yellowdog Updater, Modified）是 RHEL/CentOS 系列发行版的包管理�
 
 yum 的依赖解析就是根据仓库的元数据做**可满足性求解**：找到一个包集合，使所有 `Requires` 都被满足且没有 `Conflicts`。理解这一点很重要——**依赖是能力（capability）而不是具体的包名**，所以同一个依赖可能由不同包提供。
 
+```mermaid
+flowchart TD
+    A[yum install httpd] --> B[读取各仓库 repodata 元数据]
+    B --> C[取 httpd 的 Requires 列表]
+    C --> D{每个能力是否已满足?}
+    D -->|已满足| E[跳过 不下载]
+    D -->|未满足| F[在元数据里找 Provides 匹配它的包]
+    F --> G{找到的包自己有新的 Requires?}
+    G -->|有| C
+    G -->|没有| H[加入待安装集合]
+    E --> I{还剩未解析的能力?}
+    H --> I
+    I -->|是| C
+    I -->|否| J[检查 Conflicts / Obsoletes]
+    J --> K[得到最终事务：装哪些包]
+    K --> L[下载 rpm → 调 rpm 安装]
+```
+
+图解说明：
+
+- 这是一个**递归展开**的过程：每拉进来一个新包，它自己的 `Requires` 又变成新的待解析项，直到整棵树闭合。
+- `D` 那个判断正是离线场景最容易翻车的地方——「已满足」是按**当前这台机器**的已装状态判断的，源机器装过的东西，目标机器未必装过。
+- `Provides` 匹配的是能力（如 `libcurl.so.4()(64bit)`），不是包名，所以同一条依赖可能由不同的包满足，解析结果也就会因仓库不同而不同。
+
 ### 2.2 软件源与元数据缓存
 
 yum 仓库的元数据（包列表、版本、依赖关系）存放在 `repodata/` 目录下。客户端执行 `yum install` 时的流程是：
@@ -52,6 +78,36 @@ yum 仓库的元数据（包列表、版本、依赖关系）存放在 `repodata
 
 第 5 步正是方法三的切入点：把 `keepcache` 改成 1，rpm 文件就留在缓存目录里，可以直接拿去离线使用。
 
+```text
+/var/cache/yum/                       ← yum 的本地缓存根目录
+└── x86_64/                           ← 架构
+    └── 7/                            ← 发行版大版本
+        ├── base/                     ← 仓库名（对应 yum.repos.d 里的 [base]）
+        │   ├── repodata/             ← 仓库元数据（包列表/依赖），从远端同步而来
+        │   │   ├── repomd.xml        ← 元数据索引
+        │   │   └── *-primary.xml.gz  ← 每个包的 Provides/Requires
+        │   └── packages/             ← 下载下来的 rpm（keepcache=0 时装完即删）
+        │       ├── httpd-2.4.6-97.el7.centos.x86_64.rpm
+        │       └── httpd-tools-2.4.6-97.el7.centos.x86_64.rpm
+        ├── updates/
+        └── epel/
+
+一次 yum install 的读/写路径：
+  远端 repodata ──下载──> 本地 repodata ──求解──> 待装包列表
+                                                     │
+                              下载 rpm ──────────────┘
+                                     │
+                        ┌────────────┴────────────┐
+                  keepcache=0                keepcache=1
+                  装完即删 rpm            rpm 留在 packages/ ← 方法三从这里捞
+```
+
+图解说明：
+
+- 目录是四层结构 `<架构>/<发行版版本>/<仓库名>/{repodata,packages}`，所以不同仓库的缓存互不干扰。
+- `repodata` 是**元数据**（谁依赖谁），`packages` 是**实体文件**；离线搬运只需要后者，前者由 `createrepo` 重新生成。
+- `keepcache` 决定的是最后一步「删不删 packages 里的 rpm」，这也是方法三能成立的全部依据。
+
 ### 2.3 三种方法的定位
 
 | 方法 | 工具 | 是否自动带依赖 | 适用场景 |
@@ -59,6 +115,29 @@ yum 仓库的元数据（包列表、版本、依赖关系）存放在 `repodata
 | 方法一 | `downloadonly` 插件 | 是（会解析依赖并一起下载） | 想要"装什么就下载什么"，行为与真实安装一致 |
 | 方法二 | `yumdownloader`（yum-utils） | 默认否；加 `--resolve` 才带依赖 | 灵活，最常用 |
 | 方法三 | yum 缓存 `keepcache` | 是 | 已经在联网机器上装过了，直接从缓存捞 |
+
+```mermaid
+flowchart TD
+    A[要在离线机器上装 X] --> B{源机器是否干净<br/>与目标机环境一致?}
+    B -->|一致| C{是否只装一两次?}
+    B -->|不一致/全新环境| D[repotrack X<br/>拉完整依赖闭包]
+    C -->|是| E[yum --downloadonly<br/>或 yumdownloader --resolve]
+    C -->|否 反复装| F[createrepo 做成内网源]
+    D --> G[搬运到目标机]
+    E --> G
+    G --> H{目标机装了哪些?}
+    H -->|少量包 一次性| I[yum localinstall *.rpm]
+    H -->|多台机器 长期| F
+    F --> J[yum install X<br/>回到标准流程]
+    I --> K[装完 rpm -qa 验证]
+    J --> K
+```
+
+图解说明：
+
+- 「源机器是否干净」是选工具的第一分叉：源机器装得越满，`--resolve` 漏包越多，`repotrack` 越保险。
+- 装一两次走 `localinstall` 就够了；要反复装或给多台机器装，越早做成内网源越省事，因为之后的升级也回到标准 yum 流程。
+- 决策树里没有 `rpm -ivh` 的位置——它只在依赖已经确认齐全、只需要绕开版本冲突时才作为兜底。
 
 ## 三、三种方法详解
 
@@ -140,6 +219,28 @@ ls -l ./
 # mailcap-2.1.41-2.el7.noarch.rpm
 ```
 
+```mermaid
+sequenceDiagram
+    participant U as 运维
+    participant Y as yum（有网机器）
+    participant R as 远端仓库
+    participant D as 本地目录 ./
+    U->>Y: yum -y install httpd --downloadonly --downloaddir=./
+    Y->>R: 拉取 repodata 元数据
+    R-->>Y: 包列表 + Provides/Requires
+    Note over Y: 完整依赖求解（与真装完全一致）
+    Y->>R: 下载 httpd / httpd-tools / mailcap
+    R-->>D: 写入 rpm 文件
+    Y-->>U: exiting because "Download Only" specified
+    Note over D: 只下载 不调 rpm 安装
+```
+
+图解说明：
+
+- 因为命令行里保留了 `install` 关键字，yum 走的是**和真实安装一模一样的求解路径**，所以下载结果就等于「真装一次需要的所有包」。
+- 已安装的依赖不会重复下载——这既是优点（包少、体积小），也是与 `repotrack` 的核心差异。
+- 最后一行 `exiting because "Download Only" specified` 是判断「确实只下载没安装」的标志；若看到 `Installed:` 字样说明 `--downloadonly` 没生效。
+
 ### 方法二：yum-utils 中的 yumdownloader
 
 #### 1. 安装 yum-utils
@@ -202,6 +303,35 @@ repotrack -p /home/ffmpeg ffmpeg-devel
 ```
 
 `yumdownloader --resolve` 与 `repotrack` 的差别：前者倾向于"相对当前系统需要新增的包"，后者倾向于"完整依赖闭包"。做离线交付时通常用 `repotrack` 更保险。
+
+```text
+依赖树（★ = 源机器上已安装，○ = 未安装）
+
+                    httpd
+                   /     \
+            httpd-tools   mailcap
+               /   \          \
+        libapr-1   libaprutil-1  /etc/mime.types(能力)
+           /  \        /
+      glibc★  libuuid★  expat★
+
+yumdownloader --resolve   →  只下「相对本机新增」的层：
+                             httpd, httpd-tools, mailcap
+                             （★ 的部分因为本机已装而被跳过）
+
+repotrack                  →  整棵依赖闭包全下：
+                             httpd, httpd-tools, mailcap,
+                             libapr-1, libaprutil-1, glibc, libuuid, expat
+                             （不管本机装没装）
+
+→ 源机器越「脏」，两者差距越大；目标机器越「干净」，越必须用 repotrack。
+```
+
+图解说明：
+
+- 图中带 ★ 的节点就是 `--resolve` 会漏掉的部分：解析器看到本机已满足就不再下载。
+- 目标机是全新最小化安装时，这些 ★ 包恰恰是最缺的，漏了就会在安装时报 `Failed dependencies`。
+- 结论不是「永远用 repotrack」——它会多下一堆目标机已有的包、体积更大；关键是**在尽量接近目标环境的机器上下载**。
 
 ### 方法三：利用 yum 的缓存功能
 
@@ -332,6 +462,28 @@ rpm --import /path/to/RPM-GPG-KEY-xxx
 
 `gpgcheck=0` 关闭校验只是为了省事，正式环境建议保持校验（`gpgcheck=1` + `gpgkey=file:///...`）。
 
+```mermaid
+flowchart LR
+    A[联网机 repotrack<br/>拿到全部 rpm] --> B[scp / 摆渡机<br/>拷到内网]
+    B --> C[mkdir -p /opt/localrepo<br/>cp *.rpm 进去]
+    C --> D[createrepo /opt/localrepo]
+    D --> E[生成 repodata/]
+    E --> F{给谁用?}
+    F -->|只有本机| G[baseurl=file:///opt/localrepo]
+    F -->|多台机器| H[nginx/httpd 暴露目录]
+    H --> I[baseurl=http://内网IP/localrepo]
+    G --> J[写 /etc/yum.repos.d/local.repo]
+    I --> J
+    J --> K[yum clean all && yum repolist]
+    K --> L[yum install httpd<br/>回到标准流程]
+```
+
+图解说明：
+
+- `createrepo` 是整条链的关键：它把「一堆散落的 rpm」变成「带依赖元数据的仓库」，没有它 yum 无法做解析。
+- `file://` 与 `http://` 只是分发方式不同，元数据格式完全一样；一旦走 HTTP，几十台机器共用一份源就成了可能。
+- 之后追加新包只需把 rpm 丢进目录再跑一次 `createrepo`（或 `--update`），客户端 `yum clean all` 后即可看到，不需要再逐台搬文件。
+
 ### 4.4 离线安装排错清单
 
 在离线机器上安装失败时，按下面的顺序排查效率最高：
@@ -358,6 +510,34 @@ file httpd-2.4.6-97.el7.centos.x86_64.rpm       # 确认是 RPM 归档而非损�
 ```
 
 `rpm -qpR`（`-q` 查询、`-p` 指定未安装的包文件、`-R` 列出依赖）是最常用的"看依赖"命令，配合 `rpm -q --provides` 就能判断某个依赖到底由哪个包提供。带着这组命令，基本可以应对绝大多数离线安装失败。
+
+```mermaid
+flowchart TD
+    A[离线安装失败] --> B{报错长什么样?}
+    B -->|Failed dependencies<br/>requires xxx| C[rpm -qpR 看缺什么能力]
+    B -->|NOKEY / 签名错误| D[rpm --import 导入公钥<br/>或临时 --nogpgcheck]
+    B -->|is not intended for<br/>this architecture| E[架构不匹配<br/>uname -m 核对]
+    B -->|conflicts with / 已装旧版| F[rpm -qa 查旧版本<br/>用 rpm -Uvh 升级]
+    B -->|文件损坏 / unexpected EOF| G[rpm -K 校验摘要<br/>重新传输]
+    C --> H{该能力由谁提供?}
+    H -->|目标机已有同名包| F
+    H -->|完全缺失| I[回联网机补下该包<br/>或改用 repotrack]
+    E --> J[yumdownloader --archlist 指定架构<br/>在同架构机器重下]
+    D --> K{来源是否可信?}
+    K -->|可信| L[导入公钥 保持 gpgcheck=1]
+    K -->|不可信| M[停止 别用 --nogpgcheck]
+    I --> N[yum localinstall ./*.rpm 复现完整报错]
+    F --> N
+    G --> N
+    J --> N
+    L --> N
+```
+
+图解说明：
+
+- 先按**报错文本**分类，比一上来就重下整批 rpm 效率高得多；不同报错指向完全不同的根因。
+- 缺依赖这一支最常见，解决动作不是「在目标机上硬装」，而是**回到联网机补包**（或干脆换成 `repotrack`）。
+- 遇到签名/校验类问题时，`--nogpgcheck` 只是排查手段；来源不可信时应直接停止，因为 rpm 包里的脚本会以 root 身份执行。
 
 ## 五、dnf 时代的差异（CentOS 8+ / RHEL 8+ / Rocky / AlmaLinux）
 

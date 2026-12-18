@@ -7,6 +7,8 @@ source: OneNote 本地全文索引导出
 
 # JavaScript<DOM>
 
+> **一句话**：DOM 就是浏览器把 HTML 解析成的一棵「对象树」，JavaScript 通过改这棵树来改页面；难点不在 API 本身，而在**动态集合**与**性能**。
+
 ## 一、背景：DOM 是什么
 
 DOM（文档对象模型）是针对 HTML 和 XML 文档的一个 API（应用程序编程接口）。DOM 描绘了一个层次化的节点树，允许开发人员添加、移除和修改页面的某一部分。DOM 脱胎于 Netscape 及微软公司创始的 DHTML（动态 HTML），但现在它已经成为表现和操作页面标记的真正的跨平台、语言中立的方式。
@@ -32,6 +34,29 @@ DOM 可以将任何 HTML 或 XML 文档描绘成一个由多层节点构成的�
 </html>
 ```
 
+```text
+上面的 HTML 被解析成的节点树（括号内是 nodeType / nodeName）
+
+                        Document（9，#document）
+                              │
+                        <html>（1，HTML）
+                       ╱                    ╲
+             <head>（1，HEAD）          <body>（1，BODY）
+                  │                          │
+         <title>（1，TITLE）             <p>（1，P）
+                  │                          │
+        Text（3，#text）             Text（3，#text）
+          "Sample Page"                 "Hello World!"
+
+  每一层都是「父 → 子」关系；换行缩进产生的空白也是 Text 节点（IE8- 除外）。
+```
+
+图解说明：
+
+- 树根是 Document 节点，它唯一的元素子节点 `<html>` 叫**文档元素**，其余内容都挂在它下面。
+- 元素节点负责结构，文本节点负责内容；元素可以有子节点，文本节点和注释节点没有子节点。
+- 空白字符是否生成文本节点在老浏览器里不一致，这是 `childNodes` 长度对不上的主要原因，遍历时应过滤 `nodeType === 1`。
+
 文档节点是每个文档的根节点。在这个例子中，文档节点只有一个子节点，即 `<html>` 元素，我们称之为**文档元素**。文档元素是文档的最外层元素，文档中的其他所有元素都包含在文档元素中。每个文档只能有一个文档元素。在 HTML 页面中，文档元素始终都是 `<html>` 元素；在 XML 中，没有预定义的元素，因此任何元素都可能成为文档元素。
 
 每一段标记都可以通过树中的一个节点来表示：HTML 元素通过**元素节点**表示，特性（attribute）通过**特性节点**表示，文档类型通过**文档类型节点**表示，而注释则通过**注释节点**表示。总共有 12 种节点类型，这些类型都继承自一个基类型。
@@ -54,6 +79,32 @@ DOM1 级定义了一个 Node 接口，该接口将由 DOM 中的所有节点类�
 - `Node.DOCUMENT_TYPE_NODE` (10)
 - `Node.DOCUMENT_FRAGMENT_NODE` (11)
 - `Node.NOTATION_NODE` (12)
+
+```mermaid
+mindmap
+  root((12 种节点类型<br/>都继承自 Node))
+    常用
+      ELEMENT_NODE 1 元素
+      TEXT_NODE 3 文本
+      DOCUMENT_NODE 9 文档
+      COMMENT_NODE 8 注释
+    结构类
+      ATTRIBUTE_NODE 2 特性
+      DOCUMENT_TYPE_NODE 10 文档类型
+      DOCUMENT_FRAGMENT_NODE 11 文档片段
+      PROCESSING_INSTRUCTION_NODE 7 处理指令
+    仅 XML
+      CDATA_SECTION_NODE 4
+      ENTITY_REFERENCE_NODE 5
+      ENTITY_NODE 6
+      NOTATION_NODE 12
+```
+
+图解说明：
+
+- 12 种类型里，日常开发真正会碰到的只有元素、文本、文档、注释四种，其余大多只在 XML 文档中才有意义。
+- 判定类型的最稳做法是比较数字（`nodeType === 1`），因为老 IE 不暴露 `Node` 构造函数，常量写法会报错。
+- 判断「能不能有子节点」看类型：Element / Document / DocumentFragment 可以，Text / Comment / Attr 不行。
 
 通过比较上面这些常量，可以很容易地确定节点的类型，例如：
 
@@ -145,6 +196,28 @@ if (someNode.nextSibling == null) {
 
 **注意**：虽然所有节点类型都继承自 Node，但并不是每种节点都有子节点（例如 Text、Comment、Attr 节点的 `childNodes.length` 为 0）。
 
+```text
+节点关系指针一览（以 ul 的三个 li 为例）
+
+                    <ul>  parentNode / ownerDocument = document
+                     │
+        firstChild ──┼─────────────────── lastChild
+                     ▼
+   previousSibling ◀▶ [li#1] ◀▶ [li#2] ◀▶ [li#3] ◀▶ nextSibling
+                          ▲           ▲
+                          └── childNodes（动态 NodeList，length = 3）
+
+  头节点 previousSibling === null；尾节点 nextSibling === null
+  只有 li#1 时，firstChild === lastChild；没有子节点时两者都是 null
+  往上：parentNode / ownerDocument；往下：childNodes / firstChild / lastChild
+```
+
+图解说明：
+
+- 横向靠 `previousSibling` / `nextSibling`，纵向靠 `parentNode` / `childNodes`，斜向靠 `firstChild` / `lastChild`。
+- 这些指针**全部是只读的**，所以改结构必须走 `appendChild()` 之类的操作方法。
+- `childNodes` 是动态查询结果，DOM 一变它就跟着变；需要稳定快照时应先转成数组。
+
 ### 2.4 操作节点
 
 因为关系指针都是只读的，所以 DOM 提供了一些操作节点的方法。其中，最常用的方法是 `appendChild()`，用于向 `childNodes` 列表的末尾添加一个节点。添加节点后，`childNodes` 的新增节点、父节点及以前的最后一个子节点的关系指针都会相应地得到更新。更新完成后，`appendChild()` 返回新增的节点。例子：
@@ -206,6 +279,28 @@ var formerLastChild = someNode.removeChild(someNode.lastChild);
 与使用 `replaceChild()` 方法一样，通过 `removeChild()` 移除的节点仍然为文档所有，只不过在文档中已经没有了自己的位置。
 
 前面介绍的四个方法操作的都是某个节点的子节点，也就是说，要使用这几个方法必须先取得父节点（使用 `parentNode` 属性）。另外，并不是所有类型的节点都有子节点，如果在不支持子节点的节点上调用了这些方法，将会导致错误发生。
+
+```mermaid
+flowchart TD
+    A["要改 DOM 结构"] --> B{"要做什么?"}
+    B -->|新增到末尾| C["parent.appendChild(new)"]
+    B -->|新增到指定位置| D["parent.insertBefore(new, ref)<br/>ref 为 null 时等价于 appendChild"]
+    B -->|替换| E["parent.replaceChild(new, old)<br/>返回被替换掉的 old"]
+    B -->|删除| F["parent.removeChild(node)<br/>必须通过父节点调用"]
+    C --> G{"节点已在文档中?"}
+    G -->|是| H["效果是『移动』而非复制"]
+    G -->|否| I["插入成功，返回该节点"]
+    D --> H
+    E --> J["被替换的节点仍在内存里<br/>但已无位置，成为游离节点"]
+    F --> K["被移除的节点同样游离<br/>仍可重新 appendChild"]
+    B -->|复制| L["node.cloneNode(deep)<br/>副本是孤儿，需自行插入"]
+```
+
+图解说明：
+
+- 四个操作方法的共同前提是**先拿到父节点**，因为它们都是「对某个节点的子节点」下手。
+- 传入一个已在文档中的节点时，`appendChild` / `insertBefore` 做的是移动，同一节点不能同时出现在两处。
+- `replaceChild` / `removeChild` 之后节点并未销毁，只是脱离文档树，仍可重新插入或解除引用。
 
 ### 2.5 其他方法
 
@@ -309,6 +404,24 @@ alert(radios.length);                                  // 2
 
 **输出说明**：前两行分别取得元素引用，第三个返回包含全部元素的集合，最后一个返回 2 个单选按钮。
 
+```mermaid
+flowchart LR
+    A["要查元素"] --> B{"按什么查?"}
+    B -->|id| C["getElementById(id)<br/>返回单个元素或 null<br/>大小写敏感"]
+    B -->|标签名| D["getElementsByTagName(tag)<br/>传 '*' 取全部元素<br/>返回动态集合"]
+    B -->|name 特性| E["getElementsByName(name)<br/>主要用于单选按钮组"]
+    C --> F["静态结果：只查一次"]
+    D --> G["动态集合：DOM 一改，结果跟着变"]
+    E --> G
+    G --> H["遍历前先缓存 length<br/>需要边遍历边改时先转数组"]
+```
+
+图解说明：
+
+- 只有 `getElementById` 返回单个元素，其余两个返回**动态集合**，两者在用法上不能混。
+- 动态集合意味着「取到的集合对象」和「集合里的元素」会随 DOM 变化而变，这是遍历时增删元素出 bug 的根源。
+- 现代开发中，`querySelector` / `querySelectorAll` 更通用；注意 `querySelectorAll` 返回的是**静态** NodeList。
+
 **注意**：`getElementsByTagName()` 返回的集合是**动态的**——后续 DOM 变化会反映到同一个集合对象上。循环中边遍历边增删元素是典型 bug 来源。另外，`getElementById()` 的参数必须与元素的 `id` 特性**严格区分大小写**（HTML 中 `id` 值是大小写敏感的），且页面上出现重复 `id` 时返回第一个，行为不可靠。
 
 ### 3.4 DOM 一致性检测
@@ -380,6 +493,29 @@ div.removeAttribute("id");              // 移除 id
 ```
 
 **特性（attribute）与属性（property）的区别**：特性是 HTML 标记上写的东西，属性是 DOM 对象上的成员。多数情况下二者同步，但并非全部：例如 `<input value="abc">` 的 `value` 特性只是初始值，用户输入后 `input.value` 属性会改变而特性不变；又如 `checked`、`selected`、`disabled` 这类布尔特性只关心「有无」。因此判断「有没有某个特性」应使用 `hasAttribute()` 或 `getAttribute() === null`，而不是判断属性是否为 `false`。
+
+```text
+特性（attribute，标记上写的） vs 属性（property，DOM 对象上的）
+
+  HTML 标记：<input id="ipt" value="abc" disabled>
+                      │              │
+       特性（attribute）│              │属性（property）
+       getAttribute()   ▼              ▼  input.value
+       "abc"（初始值，永不变）        "abc" → 用户输入后变成 "xyz"
+                                      disabled: true（布尔，只看有无）
+
+  多数情况二者同步：改 attribute 会反映到 property，反之亦然
+  不同步的典型：value / checked / selected / disabled 这类与「状态」相关的
+
+  判断有没有这个特性：hasAttribute() 或 getAttribute() === null
+  千万别用：if (el.disabled) 这类判断去推断特性是否存在（状态可能被脚本改过）
+```
+
+图解说明：
+
+- 特性是**初始声明**，属性是**当前状态**；一旦用户开始输入，属性就可能与特性分道扬镳。
+- 布尔特性只关心「有没有」，所以 `getAttribute("disabled")` 得到空字符串而不是 `"true"`。
+- `data-*` 自定义特性通过 `dataset` 读写，是唯一被规范正式承认的自定义特性形式。
 
 **自定义特性**：为了不与未来的标准特性冲突，HTML5 规定自定义特性应以 `data-` 开头，并且可以通过 `element.dataset` 方便地读写。
 
@@ -502,6 +638,23 @@ for (var i = 0; i < 100; i++) {
 ul.appendChild(fragment);         // 一次性插入文档树
 ```
 
+```mermaid
+flowchart LR
+    subgraph 慢["逐次插入文档（100 次重排）"]
+        A1["createElement"] --> A2["appendChild 到文档"] --> A3["触发布局计算"] --> A4["渲染"] --> A1
+    end
+    subgraph 快["先放进 DocumentFragment（0 次中间渲染）"]
+        B1["createElement"] --> B2["appendChild 到 fragment"] --> B1
+        B2 --> B3["一次性 appendChild 到文档"] --> B4["只触发 1 次布局与渲染"]
+    end
+```
+
+图解说明：
+
+- DocumentFragment 是「没有位置的容器」，往里塞节点不会触发任何渲染开销。
+- 真正的收益不是省了多少次 DOM 调用，而是**把 N 次布局/重绘合并成 1 次**。
+- 同样的思路还有：先 `removeChild` 脱离文档树 → 批量修改 → 再插回，以及用 `innerHTML` 一次拼好字符串。
+
 **输出说明**：循环结束后页面只发生一次结构更新，`#list` 中出现 100 个列表项。相比「每循环一次就 appendChild 到文档」，片段方案避免了 100 次中间的布局计算。
 
 ## 七、Attr 类型
@@ -591,6 +744,35 @@ for (var i = 0, len = divs.length; i < len; i++) {
   // ...
 }
 ```
+
+| 对比项 | NodeList | HTMLCollection |
+| --- | --- | --- |
+| 来源 | `childNodes`、`querySelectorAll()` | `children`、`getElementsByTagName()`、`document.forms` 等 |
+| 内容 | 任意节点（元素 + 文本 + 注释） | 仅元素节点 |
+| 是否动态 | `childNodes` 动态；`querySelectorAll()` **静态** | 始终动态 |
+| 访问方式 | 下标、`item(i)` | 下标、`item(i)`，还支持按 `id`/`name` 取项 |
+| 常用场景 | 遍历所有子节点 | 遍历元素子节点（避开空白文本节点） |
+
+```text
+同一段 HTML 下两种集合的差异
+
+  <ul id="list">
+    <li>a</li>
+    <li>b</li>
+  </ul>
+
+  list.childNodes  →  [Text("\n "), li, Text("\n "), li, Text("\n")]  length = 5
+  list.children    →  [li, li]                                          length = 2
+
+  遍历子元素时优先用 children / firstElementChild / nextElementSibling
+  必须遍历全部节点时才用 childNodes，并自行判断 nodeType
+```
+
+图解说明：
+
+- 最常见的困惑来源是 `childNodes` 里的空白文本节点：想遍历元素就该用 `children` 系列。
+- 「NodeList 一定是动态的」是错误印象：`querySelectorAll()` 返回的就是静态快照，改 DOM 后它不会变。
+- 动态集合的每一次 `length` / 下标访问都可能重新查询，所以循环里要先缓存。
 
 更稳妥的做法是：如果集合需要被「边遍历边修改」，先用 `Array.prototype.slice.call(divs, 0)` 复制成静态数组再操作。
 

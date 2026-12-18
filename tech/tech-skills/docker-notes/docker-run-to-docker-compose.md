@@ -9,6 +9,8 @@ source: OneNote 本地全文索引导出
 
 Docker run转 Docker-compose
 
+> **一句话**：转换的本质是「参数 → 字段」的机械映射（`--name`→`container_name`、`-p`→`ports`、`-v`→`volumes`、`-e`→`environment`、`--restart`→`restart`），工具能保证参数不丢，但语义正确性必须人工复核。
+
 composerize docker run -d --privileged -p 80:80 -p 443:443 -v /home/rancher_date:/var/lib/rancher/ -- restart=always --name rancher rancher/rancher:v2.7.0-rc1-linux-amd64
 
 ## 一、背景：为什么要把 docker run 换成 docker-compose
@@ -42,6 +44,67 @@ Docker Compose 的定位就是「用一份声明式的 YAML 文件描述一组�
 | Container（容器） | 服务实际跑起来的实例，`docker compose up --scale` 可以起多个 | 那个容器本身 |
 
 关键点：**服务是「模板」，容器是「实例」**。所以 `docker run --name` 对应的是 `container_name`，而不是服务名。服务名默认就是 compose 文件里的 key，容器名默认是 `<项目名>-<服务名>-<序号>`。
+
+```mermaid
+flowchart TD
+    P["Project（项目）<br/>目录 + compose.yaml<br/>项目名默认取目录名"] --> S1["Service: pgdb<br/>一份模板"]
+    P --> S2["Service: app<br/>一份模板"]
+    P --> S3["Service: web<br/>一份模板"]
+    S1 --> C1["Container pgdb-1"]
+    S2 --> C2["Container app-1"]
+    S2 --> C3["Container app-2<br/>--scale app=2"]
+    S3 --> C4["Container web-1"]
+    P --> N["默认网络 项目名_default<br/>服务名即 DNS 名"]
+    P --> V["命名卷 / 默认标签"]
+    C1 -.接入.-> N
+    C2 -.接入.-> N
+    C3 -.接入.-> N
+    C4 -.接入.-> N
+```
+
+图解说明：
+
+- 三层关系是 1:N:N：一个 Project 包含多个 Service，一个 Service 可以起多个 Container 实例。
+- 「服务名即主机名」是 Compose 最实用的副产品：`app` 里直接写 `DB_HOST=pgdb` 就能连上数据库，不需要 `--link`。
+- 写了 `container_name` 就等于把 Service 固定成单实例，`--scale` 会因重名失败——生产配置通常省略它。
+
+### 2.1.1 一份 compose 文件的结构树
+
+```text
+myproj/
+├── compose.yaml            # 主编排文件（v2 优先认这个名字）
+├── .env                    # 变量替换来源，Compose 自动加载
+├── docker-compose.yml      # 兼容 v1 的旧文件名（可与上面二选一）
+└── config/                 # 需要挂载进容器的配置
+
+compose.yaml 的骨架：
+services:                  # 必填：有哪些服务
+  app:                     # 服务名 = 容器名 DNS
+    image: ...             # 镜像 + tag
+    container_name: ...    # 固定容器名（写了就不能 scale）
+    build: ./dir           # 或从 Dockerfile 构建
+    command: [...]         # 覆盖镜像 CMD
+    entrypoint: [...]      # 覆盖镜像 ENTRYPOINT
+    environment: {K: V}    # 或 env_file:
+    ports: ["80:80"]       # 端口映射，务必加引号
+    volumes: ["/h:/c"]     # 挂载，宿主机路径用绝对路径
+    networks: [app-net]
+    depends_on: [db]
+    restart: unless-stopped
+    healthcheck: {...}
+    deploy:                # 资源限制（v3 / Swarm 语义）
+      resources: {limits: {...}}
+networks:                  # 顶层：声明自定义网络
+  app-net: {}
+volumes:                   # 顶层：声明命名卷
+  pgdata: {}
+```
+
+图解说明：
+
+- `services:` 是唯一必填的顶层段；`networks:` / `volumes:` 只有在服务里引用了同名对象时才需要声明。
+- 「顶层声明 + 服务内引用」是 Compose 的固定套路：**先声明后使用**，写错名字会直接报 `undefined network/volume`。
+- 目录名决定项目名，容器名、网络名、卷名都带这个前缀，所以**不同目录放两份 compose 文件就能在同一台机器上共存**。
 
 ### 2.2 命令行版本：v1 与 v2
 
@@ -78,6 +141,44 @@ Compose 有两代实现，这是转换时最常见的坑：
 | `--memory 512m` | `mem_limit`（v2 写法为 `deploy.resources.limits.memory`） | v3 文件里资源限制推荐写在 `deploy` 下，**以具体版本为准** |
 | `--health-cmd` 等 | `healthcheck:` | |
 | `--log-driver` / `--log-opt` | `logging:` | |
+
+```mermaid
+flowchart LR
+    subgraph RUN["docker run 一行命令"]
+        R1["--name rancher"]
+        R2["-p 80:80 -p 443:443"]
+        R3["-v /home/rancher_date:/var/lib/rancher/"]
+        R4["-e KEY=VAL"]
+        R5["--restart=always"]
+        R6["--privileged"]
+        R7["-d"]
+        R8["rancher/rancher:v2.7.0-rc1"]
+    end
+    subgraph CP["compose.yaml 的 services.rancher"]
+        C1["container_name: rancher"]
+        C2["ports: ['80:80','443:443']"]
+        C3["volumes: [/home/rancher_date:/var/lib/rancher/]"]
+        C4["environment: {KEY: VAL}"]
+        C5["restart: always"]
+        C6["privileged: true"]
+        C7["（无对应字段）<br/>up -d 本身就是后台"]
+        C8["image: rancher/rancher:v2.7.0-rc1"]
+    end
+    R1 --> C1
+    R2 --> C2
+    R3 --> C3
+    R4 --> C4
+    R5 --> C5
+    R6 --> C6
+    R7 --> C7
+    R8 --> C8
+```
+
+图解说明：
+
+- 映射几乎是线性的：**镜像名变成 `image`，其余每个长选项对应一个同名字段**，只有 `-d` 没有落脚点。
+- 唯一需要「换写法」的是带等号的参数：`--restart=always` 变成 `restart: always`（冒号 + 空格，没有等号）。
+- 容易漏的是 `docker run img cmd args` 里跟在镜像后面的那截，它既不是镜像也不是选项，要单独写进 `command:`。
 
 ## 三、详细用法
 
@@ -176,6 +277,29 @@ docker compose down
 7. **抽出命令** → `command:` / `entrypoint:`。这一步最容易被忽略，因为 `docker run img cmd args` 里的 `cmd args` 在 compose 里要单独写。
 8. **最后通读一遍**，用 `docker compose config` 打印渲染后的最终配置，和原命令逐项对照。
 
+```mermaid
+flowchart TD
+    A[拿到一条 docker run 命令] --> B[1 抽出镜像与 tag → image]
+    B --> C[2 抽出端口 → ports，加引号]
+    C --> D[3 抽出卷 → volumes，宿主机路径补成绝对路径]
+    D --> E[4 抽出环境变量 → environment，值加引号]
+    E --> F[5 抽出运行策略 → restart / privileged / user / working_dir]
+    F --> G[6 抽出网络与依赖 → networks / depends_on<br/>--link 改写成服务名互访]
+    G --> H[7 抽出镜像后的命令 → command / entrypoint]
+    H --> I[8 docker compose config 渲染并逐项对照原命令]
+    I --> J{与原命令一致?}
+    J -->|否| K[回到对应步骤修正]
+    K --> I
+    J -->|是| L[docker compose up -d<br/>ps / logs 验证行为]
+    L --> M[确认无误后再归档原命令]
+```
+
+图解说明：
+
+- 顺序是刻意排的：**从最容易识别的镜像开始，逐步吃掉参数**，避免在长命令里反复扫描。
+- 第 7 步（`command`）是漏项重灾区，因为参数藏在镜像名后面，形式上不像「选项」。
+- 最后一环 `docker compose config` 是校验关键：它会完成变量替换与路径补全，打印出真正提交给引擎的配置。
+
 ### 3.4 多容器场景：从「几条 run」到「一份 compose」
 
 这是转换真正的价值所在。下面演示把一个「应用 + PostgreSQL」的两条 run 命令合并成一份 compose：
@@ -220,6 +344,32 @@ services:
     restart: unless-stopped
 ```
 
+```mermaid
+sequenceDiagram
+    participant U as 用户
+    participant C as docker compose
+    participant D as pgdb 容器
+    participant A as app 容器
+    U->>C: docker compose up -d
+    C->>C: 创建网络 项目名_default
+    C->>D: 启动 pgdb（depends_on 声明它在前）
+    C->>A: 启动 app（容器进程已起）
+    Note over D: postgres 仍在初始化<br/>此时端口可能还不通
+    loop 每 interval 秒
+        C->>D: healthcheck: pg_isready
+        D-->>C: 退出码 0 → healthy
+    end
+    Note over A: 若用 condition: service_healthy<br/>则 app 会等到这一刻才启动
+    A->>D: DB_HOST=pgdb（服务名 DNS 解析）
+    D-->>A: 连接成功
+```
+
+图解说明：
+
+- `depends_on` 只保证**启动顺序**，不保证**就绪**；数据库启动到能接受连接之间有一段空窗。
+- 加 `healthcheck` + `depends_on: {pgdb: {condition: service_healthy}}` 才能把「先启动」升级成「先就绪」（该写法要求 compose 版本支持）。
+- 退一步的做法是在应用侧写连接重试——这比依赖编排层的就绪语义更可控，也是生产上的常见选择。
+
 要点：
 
 - **不再需要 `--link`**。Compose 会为项目创建默认桥接网络，同网络内的服务可以用「服务名」作为主机名互相解析（Docker 内置 DNS）。`--link` 属于历史遗留机制，新配置不推荐使用。
@@ -250,6 +400,31 @@ HTTP_PORT=80
 HTTPS_PORT=443
 RANCHER_DATA=/home/rancher_date
 ```
+
+```text
+  compose.yaml                        .env（与 compose.yaml 同目录）
+  image: rancher/rancher:${RANCHER_TAG}     RANCHER_TAG=v2.7.0-rc1-linux-amd64
+  ports: ["${HTTP_PORT}:80"]                HTTP_PORT=80
+  volumes: [${RANCHER_DATA}:/var/lib/rancher/]  RANCHER_DATA=/home/rancher_date
+            |                                         |
+            +------------> 变量替换 <-------------------+
+                          |
+                   docker compose config 渲染出最终值
+                          |
+        image: rancher/rancher:v2.7.0-rc1-linux-amd64
+        ports: ["80:80"]
+        volumes: [/home/rancher_date:/var/lib/rancher/]
+
+  未定义变量 → 默认替换成空字符串 + 警告（最隐蔽的坑）
+  ${VAR:?err} → 变量缺失直接报错退出（推荐用于必填项）
+  ${VAR:-default} → 缺失时用默认值
+```
+
+图解说明：
+
+- 变量替换发生在**提交给引擎之前**，所以 YAML 里看到的是模板，`docker compose config` 看到的才是最终生效值。
+- 未定义变量默认变成空串是最危险的：端口可能变成 `:80`、卷路径可能变成 `:/var/lib/rancher/`，命令照样能执行但语义完全错了。
+- 必填项用 `${VAR:?err}` 强制校验，可选项用 `${VAR:-default}` 兜底，这两种写法能挡掉绝大多数「跑起来才发现配置不对」的事故。
 
 用 `docker compose config` 可以确认变量是否被正确替换（未定义的变量默认会被替换成空字符串并给出警告，也可以用 `${VAR:?err}` 语法强制要求存在）。
 
@@ -304,6 +479,28 @@ docker compose config --quiet
 7. **compose v1 的 `version:` 字段**。v3 之后 `deploy` 相关字段（副本数、资源限制）在非 Swarm 模式下部分不生效，具体行为随版本变化，**以具体版本为准**。如果只在单机跑，直接写 `mem_limit`、`cpus` 这类字段通常更省事。
 8. **`docker compose` 不存在**。说明装的是老版本 Docker Engine 或只装了 v1，需要安装 Compose v2 插件，见本目录的《Docker-Compose 安装》笔记。
 9. **转换后不要急着删原命令**。建议先 `docker compose up -d` 跑通、`docker compose ps` 确认端口和卷一致、`docker compose logs` 确认应用正常，再把原命令归档。
+
+```mermaid
+flowchart TD
+    A[compose 启动/转换出问题] --> B{卡在哪一步?}
+    B -->|docker compose: command not found| C[没装 v2 插件<br/>见《docker-compose 安装》]
+    B -->|config 报 YAML 错误| D{具体症状}
+    D -->|缩进报错| E[检查是否用了 Tab / 层级错位]
+    D -->|端口被解析成数字| F[ports 统一加引号]
+    D -->|undefined network / volume| G[顶层 networks/volumes 没声明]
+    B -->|up 时端口 already allocated| H[宿主机端口被占<br/>docker ps 查占用方或改端口]
+    B -->|重启策略没生效| I{写成了哪种?}
+    I -->|-- restart=always 带空格| J[参数被当成镜像后参数<br/>改成 --restart=always / restart: always]
+    I -->|restart: always=| K[compose 字段不能带等号]
+    B -->|scale 报名字冲突| L[写了 container_name<br/>删掉才能多副本]
+    B -->|卷挂载后目录为空| M[宿主机相对路径基准变了<br/>compose 以文件所在目录为基准]
+```
+
+图解说明：
+
+- 排错先按「卡在哪一步」分叉：`config` 阶段是语法/字段问题，`up` 阶段是资源冲突或运行时问题。
+- `-- restart=always` 这种「看起来跑成功了但策略没生效」是最隐蔽的，验证方式是用 `docker inspect` 看 `RestartPolicy`。
+- 相对路径基准的变化（compose 以 compose 文件目录为基准，`docker run` 以当前工作目录为基准）是转换时最容易踩的坑，统一写绝对路径可规避。
 
 ## 六、小结
 
